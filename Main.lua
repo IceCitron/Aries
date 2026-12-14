@@ -17,6 +17,115 @@ if type(old_session)=="table" and type(old_session.stop)=="function" then
 end
 local session={active=true}
 shared_env.AriesSession=session
+-- Local bounded recorder: no network requests, global logs or account data.
+do
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="diagnostics-1",exports=0}
+    session.diagnostics=D
+    local function redact(str,needle)
+        if type(needle)~="string" or #needle<2 then return str end
+        local parts={}
+        local from=1
+        while true do
+            local first,last=str:find(needle,from,true)
+            if not first then parts[#parts+1]=str:sub(from);break end
+            parts[#parts+1]=str:sub(from,first-1)
+            parts[#parts+1]="[redacted]"
+            from=last+1
+        end
+        return table.concat(parts)
+    end
+    local function clean(v,depth)
+        local kind=type(v)
+        if kind=="number" then return v==v and math.abs(v)<1e100 and v or nil end
+        if kind=="boolean" then return v end
+        if kind=="string" then
+            local str=v:sub(1,2400)
+            str=redact(str,player.Name)
+            str=redact(str,player.DisplayName)
+            str=redact(str,tostring(player.UserId))
+            str=str:gsub("https?://[^%s]+","[url]")
+            return str:gsub("[^%w%p%s]","?")
+        end
+        if kind=="table" and depth<5 then
+            local out={}
+            local count=0
+            for k,x in pairs(v) do
+                if type(k)=="string" or type(k)=="number" then
+                    out[k]=clean(x,depth+1)
+                    count+=1
+                    if count>=100 then break end
+                end
+            end
+            return out
+        end
+        return nil
+    end
+    function D.vec(v)
+        if typeof(v)~="Vector3" then return nil end
+        return {x=math.round(v.X*100)/100,y=math.round(v.Y*100)/100,z=math.round(v.Z*100)/100}
+    end
+    function D.record(category,event,data)
+        if not D.enabled then return end
+        pcall(function()
+            local entry={seq=D.total+1,t=math.round((os.clock()-D.started)*1000)/1000,category=category,event=event,data=clean(data,0)}
+            if D.count<D.capacity then
+                D.buffer[(D.head+D.count-1)%D.capacity+1]=entry
+                D.count+=1
+            else
+                D.buffer[D.head]=entry
+                D.head=D.head%D.capacity+1
+                D.dropped+=1
+            end
+            D.total+=1
+        end)
+    end
+    function D.events(last)
+        local out={}
+        for i=math.max(0,D.count-(last or D.count)),D.count-1 do out[#out+1]=D.buffer[(D.head+i-1)%D.capacity+1] end
+        return out
+    end
+    function D.reset()
+        D.buffer={};D.head=1;D.count=0;D.total=0;D.dropped=0;D.started=os.clock()
+        D.record("session","cleared",{})
+    end
+    function D.trace(scope)
+        return function(err)
+            if D.enabled then
+                local trace
+                if debug and type(debug.traceback)=="function" then
+                    local ok,value=pcall(debug.traceback,tostring(err),2)
+                    if ok then trace=value end
+                end
+                D.record("error",scope,{message=tostring(err),trace=trace})
+            end
+            return err
+        end
+    end
+    function D.compute(path,origin,destination,source)
+        local capture=D.enabled
+        local started=os.clock()
+        if capture then D.record("path","compute_start",{source=source,origin=D.vec(origin),destination=D.vec(destination)}) end
+        local ok,err=pcall(function() path:ComputeAsync(origin,destination) end)
+        if capture and D.enabled then
+            local count
+            if ok and path.Status==Enum.PathStatus.Success then
+                local got,points=pcall(function() return path:GetWaypoints() end)
+                if got then count=#points end
+            end
+            D.record("path","compute_end",{source=source,elapsed_ms=math.round((os.clock()-started)*1000),ok=ok,status=ok and path.Status.Name or "error",waypoints=count,error=not ok and tostring(err) or nil,origin=D.vec(origin),destination=D.vec(destination)})
+        end
+        return ok,err
+    end
+    function D.report()
+        local snapshot={}
+        if D.snapshot then
+            local ok,value=pcall(D.snapshot)
+            if ok then snapshot=clean(value,0) else snapshot={error=clean(tostring(value),0)} end
+        end
+        return game:GetService("HttpService"):JSONEncode({schema=D.schema,build=D.build,generated_utc=os.date("!%Y-%m-%dT%H:%M:%SZ"),elapsed_s=math.round(os.clock()-D.started),recording=D.enabled,event_count=D.count,overwritten_events=D.dropped,total_events=D.total,snapshot=snapshot,events=D.events()})
+    end
+    D.record("session","startup",{build=D.build})
+end
 for _,previous in ipairs(pg:GetChildren()) do
     if previous.Name=="AriesUI" then previous:Destroy() end
 end
@@ -257,7 +366,7 @@ local function select_page(name)
     end
 end
 local function new_page(name)
-    local order=({Dashboard=1,Farming=2,Tokens=3,Planters=4,Hive=5,Quests=6,Settings=7,Config=8})[name] or 8
+    local order=({Dashboard=1,Farming=2,Tokens=3,Planters=4,Hive=5,Quests=6,Settings=7,Config=8,Diagnostics=9})[name] or 9
     local tab=make("TextButton",nav,{
         LayoutOrder=order,Size=UDim2.new(1,-2,0,42),Text=name,TextSize=12,
         TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
@@ -307,6 +416,7 @@ local navigation_status="Idle"
 local navigation_detail="Select a field and tap Walk"
 local route_cache={entries={},busy=false,epoch=0,warming=false,stats={hits=0,prepared=0,plans=0,replans=0,stalls=0}}
 local function cancel_navigation()
+    if route_cache.busy then session.diagnostics.record("navigation","cancel",{generation=generation,status=navigation_status}) end
     generation+=1
     if route_cache.busy then navigation_status="Cancelled" end
     route_cache.busy=false
@@ -482,12 +592,15 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         if humanoid.FloorMaterial==Enum.Material.Air then stall+=.6 end
         if now-progress_time>stall then
             route_cache.stats.stalls+=1
+            session.diagnostics.record("movement","stall",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),horizontal=flat,vertical=vertical,elapsed_ms=math.round((now-started)*1000),walk_speed=humanoid.WalkSpeed,state=humanoid:GetState().Name})
             return false
         end
         if now-last_command>3.5 then humanoid:MoveTo(point);last_command=now end
         task.wait(.05)
     end
-    return active() and close(2.5)
+    local reached=active() and close(2.5)
+    if not reached then session.diagnostics.record("movement","segment_end_failed",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),elapsed_ms=math.round((os.clock()-started)*1000)}) end
+    return reached
 end
 
 -- A straight walking shortcut must have continuous support, reasonable grade
@@ -529,6 +642,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
         local floor=surface_at(wp.Position,params)
         if floor and decorative_surface(floor.Instance) then
             navigation_detail="Rejected decorative route: "..floor.Instance.Name
+            session.diagnostics.record("path","decorative_rejection",{generation=current,index=i,point=session.diagnostics.vec(wp.Position)})
             return false
         end
         -- Native waypoints commonly describe the ground, while MoveTo
@@ -540,10 +654,16 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
     local index=1
     local connection=path.Blocked:Connect(function(blocked)
         if blocked>=index and (not blocked_index or blocked_index<index or blocked<blocked_index) then
+            session.diagnostics.record("path","blocked",{generation=current,blocked_index=blocked,current_index=index,position=session.diagnostics.vec(root.Position)})
             blocked_index=blocked
         end
     end)
-    local function finish(ok) connection:Disconnect();return ok end
+    local function finish(ok)
+        connection:Disconnect()
+        session.diagnostics.record("path","follow_end",{generation=current,ok=ok,index=index,total=#waypoints,position=session.diagnostics.vec(root.Position),destination=session.diagnostics.vec(destination)})
+        return ok
+    end
+    session.diagnostics.record("path","follow_start",{generation=current,total=#waypoints,destination=session.diagnostics.vec(destination)})
     while index<=#waypoints do
         if not navigation_active(current,humanoid) or (abort and abort()) then return finish(false) end
         if arrival and arrival() then return finish(true) end
@@ -571,6 +691,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
             end
             if not walk_segment(humanoid,root,point,current,timeout,blocked,3.5) then
                 if arrival and arrival() and navigation_active(current,humanoid) then return finish(true) end
+                session.diagnostics.record("path","waypoint_failed",{generation=current,index=next_index,action=wp.Action.Name,goal=session.diagnostics.vec(point),position=session.diagnostics.vec(root.Position)})
                 return finish(false)
             end
         end
@@ -1000,7 +1121,7 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         if reached or not navigation_active(current,humanoid) then break end
         navigation_status="Walking to Red Cannon"
         local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4})
-        local ok=pcall(function() path:ComputeAsync(root.Position,p) end)
+        local ok=session.diagnostics.compute(path,root.Position,p,"cannon")
         if ok and path.Status==Enum.PathStatus.Success and navigation_active(current,humanoid) then
             reached=follow_field_path(path,humanoid,root,p,current)
         elseif (root.Position-p).Magnitude<8 and navigation_active(current,humanoid) then
@@ -1117,7 +1238,7 @@ local function stage_native(humanoid,root,point,current,wide,abort)
     local path=PathfindingService:CreatePath({
         AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=wide and 8 or 4
     })
-    local ok=pcall(function() path:ComputeAsync(root.Position,point) end)
+    local ok=session.diagnostics.compute(path,root.Position,point,"stage")
     if not navigation_active(current,humanoid) or (abort and abort()) then path:Destroy();return false end
     local reached=false
     if ok and path.Status==Enum.PathStatus.Success then
@@ -1501,7 +1622,7 @@ function route_cache.plan(humanoid,root,points,current,limit,failed)
         route_cache.stats.plans+=1
         navigation_status="Planning native route "..attempted.."/"..limit
         local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=5})
-        local ok,err=pcall(function() path:ComputeAsync(origin,destination) end)
+        local ok,err=session.diagnostics.compute(path,origin,destination,"foreground")
         if not navigation_active(current,humanoid) then
             path:Destroy()
             if best then best.path:Destroy() end
@@ -1547,9 +1668,11 @@ local function navigate(target_override,label_override)
     local field_name=label_override or settings.field
     navigation_status="Finding "..field_name
     navigation_detail="Resolving live destination"
+    session.diagnostics.record("navigation","start",{generation=current,field=field_name,override=target_override~=nil})
     task.spawn(function()
         local owned_path
-        local ok,err=pcall(function()
+        local started_at=os.clock()
+        local ok,err=xpcall(function()
             local character=player.Character
             local humanoid=character and character:FindFirstChildOfClass("Humanoid")
             local root=character and character:FindFirstChild("HumanoidRootPart")
@@ -1561,6 +1684,7 @@ local function navigate(target_override,label_override)
             if not target or not target.Parent then navigation_status=target_error or "Field target unavailable";return end
             local is_rose=not target_override and field_name=="Rose Field"
             local points,cf,size=field_destinations(target,character,root,is_rose)
+            session.diagnostics.record("navigation","target_resolved",{generation=current,field=field_name,center=session.diagnostics.vec(cf.Position),size=session.diagnostics.vec(size),candidates=#points,origin=session.diagnostics.vec(root.Position)})
             local params=ground_params(character,root)
             local nav_started=os.clock()
             local failed={}
@@ -1704,7 +1828,7 @@ local function navigate(target_override,label_override)
                 navigation_status="No reachable path: "..field_name
                 navigation_detail=last_reason.." | "..string.format("%.1fs",os.clock()-nav_started)
             end
-        end)
+        end,session.diagnostics.trace("navigation"))
         if owned_path then owned_path:Destroy() end
         if current==generation then
             local timed_out=route_cache.deadline and os.clock()>=route_cache.deadline
@@ -1725,6 +1849,7 @@ local function navigate(target_override,label_override)
                     navigation_status="No reachable path: "..field_name
                 end
             end
+            session.diagnostics.record("navigation","end",{generation=current,field=field_name,status=navigation_status,detail=navigation_detail,elapsed_ms=math.round((os.clock()-started_at)*1000),plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls})
         end
     end)
     return current
@@ -1908,6 +2033,7 @@ local function release_collector()
     end
 end
 local function stop_farming()
+    if farm_running then session.diagnostics.record("farm","stop",{id=farm_generation,status=farm_status}) end
     session.farm_after_claim=false
     local was_running=farm_running
     farm_generation+=1
@@ -2125,7 +2251,7 @@ do
         if not clear_farm_walk(root,point,params) then
             local nav_id=generation
             local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4})
-            local ok=pcall(function() path:ComputeAsync(root.Position,point) end)
+            local ok=session.diagnostics.compute(path,root.Position,point,"anchor")
             local waypoints=ok and path.Status==Enum.PathStatus.Success and path:GetWaypoints() or nil
             path:Destroy()
             if not active(id,character,humanoid,root) or nav_id~=generation or not waypoints then return false end
@@ -2714,9 +2840,10 @@ do
             if module and module:IsA("ModuleScript") then
                 P.inventory_pending=true
                 P.inventory_started=now
+                session.diagnostics.record("planter","inventory_read_start",{})
                 task.defer(function()
                     if not session.active or not settings.planters then P.inventory_pending=false;return end
-                    local ok,stats=pcall(function() return require(module):Get() end)
+                    local ok,stats=xpcall(function() return require(module):Get() end,session.diagnostics.trace("planter_inventory"))
                     if not session.active then return end
                     local eggs=ok and type(stats)=="table" and stats.Eggs
                     if type(eggs)=="table" then
@@ -2731,6 +2858,7 @@ do
                     end
                     P.inventory_pending=false
                     P.inventory_retry=os.clock()+15
+                    session.diagnostics.record("planter","inventory_read_end",{ok=ok,available=P.inventory_data~=nil,elapsed_ms=math.round((os.clock()-now)*1000)})
                 end)
             end
         end
@@ -2757,6 +2885,7 @@ do
         if not settings.planters or not farm_active(id) or P.running or os.clock()<P.next_check then return nil end
         P.next_check=os.clock()+20
         local list=P.scan()
+        session.diagnostics.record("planter","job_scan",{field=field_name,harvest_only=harvest_only,count=list and #list,detail=P.scan_detail,uncertain=P.uncertain,travel=settings.planter_travel})
         if not list then P.status="Planter folder unavailable";return nil end
         local occupied,used,working={},{},{}
         local best_harvest,best_distance,ready_elsewhere,unknown= nil,nil,0,0
@@ -2922,6 +3051,7 @@ do
         end
         local function fail(reason)
             P.status=reason
+            session.diagnostics.record("planter","job_failed",{action=job.action,field=job.field,kind=job.kind,reason=reason,position=session.diagnostics.vec(root.Position)})
             P.blocked[job.field]=os.clock()+180
             P.next_check=math.max(P.next_check,os.clock()+120)
         end
@@ -2975,6 +3105,7 @@ do
             if not m or not m.growth or m.growth<P.harvest_at or flat(root.Position,m.pos)>6
                 or math.abs(root.Position.Y-m.pos.Y)>7 then fail("Harvest proximity/state unconfirmed");return end
             local sent,method=interact(m,root,active)
+            session.diagnostics.record("planter","harvest_interaction",{sent=sent,method=method,kind=m.kind,growth=m.growth,field=m.field,actor_available=m.actor~=nil})
             if not sent then fail(method or "Harvest action unavailable");return end
             P.status="Verifying harvest | "..method
             local verify_until=os.clock()+8
@@ -2984,6 +3115,7 @@ do
             P.harvested+=1
             P.last_fields[job.field]=os.clock()
             P.status="Harvested "..job.kind
+            session.diagnostics.record("planter","harvest_confirmed",{kind=job.kind,field=job.field})
             -- Walk across the local reward area; no remote collection or
             -- changes to the bee-only token priority catalog.
             for _,offset in ipairs({Vector3.zero,Vector3.new(4,0,0),Vector3.new(0,0,4),Vector3.new(-4,0,0),Vector3.new(0,0,-4)}) do
@@ -3024,6 +3156,7 @@ do
             if not confirmed then fail("Placement unconfirmed; no rapid retries");return end
             P.placed+=1
             P.status="Planted "..job.kind.." | "..job.field
+            session.diagnostics.record("planter","placement_confirmed",{kind=job.kind,field=job.field})
         end
         P.next_check=math.max(P.next_check,os.clock()+120)
     end
@@ -3055,6 +3188,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     if not cf then return "reenter",why or "Anchor unavailable" end
     if not farm_active(id) then return "failed","Stopped" end
     local pattern=make_farm_pattern(cf,size,params,root_height,ground_y)
+    session.diagnostics.record("farm","gather_ready",{id=id,field=field_name,region=region_state.label,pattern_points=#pattern,position=session.diagnostics.vec(root.Position),ground_y=ground_y,sprinkler=region_state.sprinkler_status})
     -- A missing roaming grid must not prevent collector activation.
     -- Try nearby floor samples and keep digging in place if none are safe.
     local function local_roam()
@@ -3125,7 +3259,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 P.next_check=now+2
             else
                 local harvest_only=now-gathering_since<30 or not confirmed_gain or now-last_gain>10
-                local ok,job=pcall(P.next_job,id,root,field_name,harvest_only)
+                local ok,job=xpcall(function() return P.next_job(id,root,field_name,harvest_only) end,session.diagnostics.trace("planter_scheduler"))
                 if not farm_active(id) then return "failed","Stopped" end
                 if not ok then
                     planter_service.status="Planter scan error: "..tostring(job):sub(1,100)
@@ -3147,6 +3281,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             if not main.Visible and pollen~=nil and now-last_gain>=9 and now-last_switch>=9 then
                 release_collector()
                 collector_mode=collector_mode=="tool" and "touch" or "tool"
+                session.diagnostics.record("collector","mode_switch",{mode=collector_mode,reason="no gain",pollen=pollen,seconds_without_gain=now-last_gain})
                 last_switch=now
             end
             local tool=character:FindFirstChildOfClass("Tool")
@@ -3192,6 +3327,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 target_point,target_token=nil,nil
                 consecutive_blocked=0
             elseif now>=target_deadline then
+                session.diagnostics.record("farm","target_timeout",{kind=target_token and "token" or "roam",position=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(target_point),distance=delta.Magnitude})
                 if target_token then ignored[target_token]=now+8 end
                 target_point,target_token=nil,nil
                 consecutive_blocked+=1
@@ -3221,6 +3357,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             if token and (not target_token or (token~=target_token and settings.token_priorities)) then
                 target_token,target_point,target_level=token,point,level
                 token_status=detail
+                session.diagnostics.record("farm","move_target",{kind="token",target=session.diagnostics.vec(point),priority=level})
                 target_deadline=now+5
                 if facing.gyro then facing.release() end
                 humanoid:MoveTo(point)
@@ -3234,6 +3371,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 pattern_index=pattern_index%#pattern+1
                 if (root.Position-p).Magnitude>=2 and clear_farm_walk(root,p,params) then
                     target_point=p
+                    session.diagnostics.record("farm","move_target",{kind="pattern",target=session.diagnostics.vec(p)})
                     target_deadline=now+math.clamp((root.Position-p).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,7)
                     if facing.gyro then facing.release() end
                     humanoid:MoveTo(p)
@@ -3244,10 +3382,12 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 local point=local_roam()
                 if point then
                     target_point=point
+                    session.diagnostics.record("farm","move_target",{kind="local",target=session.diagnostics.vec(point)})
                     target_deadline=now+5
                     if facing.gyro then facing.release() end
                     humanoid:MoveTo(point)
                 else
+                    session.diagnostics.record("farm","no_roam_target",{position=session.diagnostics.vec(root.Position),pattern_points=#pattern})
                     humanoid:MoveTo(root.Position)
                     next_roam_retry=now+2
                 end
@@ -3294,9 +3434,10 @@ local function start_farming()
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
     dig_method="Detecting collector"
     farm_status="Starting "..field_name
+    session.diagnostics.record("farm","start",{id=id,field=field_name})
     main.Visible=false
     task.spawn(function()
-        local ok,err=pcall(function()
+        local ok,err=xpcall(function()
             local recovery=0
             while farm_active(id) do
                 local character=player.Character
@@ -3325,6 +3466,7 @@ local function start_farming()
                     farm_status="Arrived | Starting collector"
                     if player.Character~=character or not root.Parent then farm_status="Character changed during travel";break end
                     local result,detail=gather_field(id,field_name,character,humanoid,root,target,region_state)
+                    session.diagnostics.record("farm","gather_end",{id=id,result=result,detail=result~="planter" and detail or nil})
                     if not farm_active(id) then return end
                     release_collector()
                     humanoid:MoveTo(root.Position)
@@ -3333,7 +3475,10 @@ local function start_farming()
                         local P=planter_service
                         P.running=id
                         P.next_check=math.max(P.next_check,os.clock()+120)
-                        local job_ok,job_err=pcall(P.perform,id,detail,character,humanoid,root)
+                        session.diagnostics.record("planter","job_start",{action=detail.action,field=detail.field,kind=detail.kind})
+                        local job_started=os.clock()
+                        local job_ok,job_err=xpcall(function() P.perform(id,detail,character,humanoid,root) end,session.diagnostics.trace("planter_job"))
+                        session.diagnostics.record("planter","job_end",{ok=job_ok,status=P.status,elapsed_ms=math.round((os.clock()-job_started)*1000)})
                         if P.running==id then P.running=nil end
                         if not farm_active(id) then return end
                         if route_cache.busy then cancel_navigation() end
@@ -3360,9 +3505,10 @@ local function start_farming()
                 end
                 task.wait(.15)
             end
-        end)
+        end,session.diagnostics.trace("farm"))
         if id~=farm_generation then return end
         if not ok then farm_status="Farm error: "..tostring(err):sub(1,160) end
+        session.diagnostics.record("farm","end",{id=id,ok=ok,status=farm_status})
         release_collector()
         farm_running=false
         settings.farming=false
@@ -3376,6 +3522,7 @@ local shutdown_started=false
 local function stop_aries()
     if shutdown_started then return end
     shutdown_started=true
+    session.diagnostics.record("session","shutdown",{})
     -- Flush before stop_aries resets the live boolean settings.
     config_store.close()
     session.active=false
@@ -3612,7 +3759,8 @@ function route_cache.warm(id,character,root,direction)
                 path=PathfindingService:CreatePath({
                     AgentRadius=2,AgentHeight=5,AgentCanJump=jump,WaypointSpacing=4
                 })
-                path:ComputeAsync(origin,destination)
+                local computed,compute_error=session.diagnostics.compute(path,origin,destination,"background")
+                if not computed then error(compute_error,0) end
                 if valid() and path.Status==Enum.PathStatus.Success then
                     local waypoints=path:GetWaypoints()
                     if #waypoints>1 then
@@ -3808,7 +3956,7 @@ local function claim_hive(startup)
                     local position=destination_part.Position+Vector3.new(0,destination_part.Size.Y/2+2.5,0)
                     hive_status="Walking to hive"
                     local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
-                    local computed=pcall(function() path:ComputeAsync(root.Position,position) end)
+                    local computed=session.diagnostics.compute(path,root.Position,position,"hive")
                     if not active() then path:Destroy();return end
                     if computed and path.Status==Enum.PathStatus.Success then
                         follow_field_path(path,humanoid,root,position,nav_id,target_changed)
