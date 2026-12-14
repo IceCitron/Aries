@@ -1358,7 +1358,7 @@ end
 
 local function stop_dig_test()
     dig_generation+=1
-    if settings.dig_test then release_touch() end
+    release_touch()
     settings.dig_test=false
     if dig_status~="Idle" then dig_status="Stopped" end
 end
