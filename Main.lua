@@ -38,7 +38,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={walking=false,farming=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=false,tokens=false,quests=false}
+local settings={walking=false,farming=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,quests=false}
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.3",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.4",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1077,12 +1077,12 @@ local function rose_approach(humanoid,root,target,cf,size,current)
     return inside(),last_reason
 end
 
-local function navigate()
+local function navigate(target_override,label_override)
     if not session.active then return end
     stop_hive_claim()
     cancel_navigation()
     local current=generation
-    local field_name=settings.field
+    local field_name=label_override or settings.field
     navigation_status="Finding "..field_name
     navigation_detail="Resolving field zone"
     task.spawn(function()
@@ -1098,8 +1098,9 @@ local function navigate()
                 navigation_detail="Anchored: "..tostring(root.Anchored).." | WalkSpeed: "..tostring(humanoid.WalkSpeed)
                 return
             end
-            local target,target_error=selected_field_target(root,field_name)
-            if not target then navigation_status=target_error or "Field target unavailable";return end
+            local target,target_error=target_override,nil
+            if not target then target,target_error=selected_field_target(root,field_name) end
+            if not target or not target.Parent then navigation_status=target_error or "Field target unavailable";return end
             local is_rose=field_name=="Rose Field"
             local points,cf,size=field_destinations(target,character,root,is_rose)
             local ramp_report=""
@@ -1200,84 +1201,323 @@ local function navigate()
             navigation_detail=tostring(err):sub(1,200)
         end
     end)
+    return current
 end
 
--- Farming uses ordinary equipped-tool activation; it does not invoke game remotes.
+-- Farm state machine: travel, gather, collect nearby tokens, convert, repeat.
+-- Actual movement and tool use are ordinary Humanoid and Tool operations.
 local farm_generation=0
 local farm_status="Idle"
 local farm_attempts=0
-local function stop_farming()
-    farm_generation+=1
-    farm_status="Stopped"
+local farm_cycles=0
+local farm_token_visits=0
+local farm_running=false
+local farm_tool=nil
+local token_status="Idle"
+local convert_at_owned_hive
+
+local function read_stat(name)
+    local stats=player:FindFirstChild("CoreStats")
+    local value=stats and stats:FindFirstChild(name)
+    if value and (value:IsA("IntValue") or value:IsA("NumberValue")) then return value.Value end
+    return nil
 end
-local function get_gathering_tool(character, humanoid)
+local function backpack_stats()
+    local pollen,capacity=read_stat("Pollen"),read_stat("Capacity")
+    if capacity and capacity<=0 then capacity=nil end
+    if not capacity then
+        local character=player.Character
+        local progress=character and character:FindFirstChild("ProgressLabel",true)
+        if progress and progress:IsA("TextLabel") then
+            local _,max=progress.Text:match("([%d,]+)%s*/%s*([%d,]+)%s*$")
+            if max then capacity=tonumber((max:gsub(",",""))) end
+            if not capacity then
+                local amount=progress.Text:match("/%s*([%d,]+)%s*$")
+                if amount then capacity=tonumber((amount:gsub(",",""))) end
+            end
+        end
+    end
+    if capacity and capacity<=0 then capacity=nil end
+    return pollen,capacity,read_stat("Honey")
+end
+local function release_collector()
+    if farm_tool then
+        local tool=farm_tool
+        farm_tool=nil
+        pcall(function() tool:Deactivate() end)
+    end
+end
+local function stop_farming()
+    local was_running=farm_running
+    farm_generation+=1
+    farm_running=false
+    settings.farming=false
+    release_collector()
+    if was_running then cancel_navigation() end
+    farm_status="Stopped"
+    token_status="Idle"
+end
+local function farm_active(id)
+    return session.active and farm_running and settings.farming and id==farm_generation
+end
+local function get_gathering_tool(character,humanoid)
     local tool=character:FindFirstChildOfClass("Tool")
     if tool then return tool end
-    local backpack=player:FindFirstChildOfClass("Backpack")
-    local candidate=backpack and backpack:FindFirstChildOfClass("Tool")
+    local bag=player:FindFirstChildOfClass("Backpack")
+    local candidate=bag and bag:FindFirstChildOfClass("Tool")
     if candidate then
         humanoid:EquipTool(candidate)
         return character:FindFirstChildOfClass("Tool")
     end
     return nil
 end
+local function wait_farm_navigation(id,nav_id,timeout)
+    if not nav_id then return false,"Navigation unavailable" end
+    local deadline=os.clock()+timeout
+    while farm_active(id) and generation==nav_id and os.clock()<deadline do
+        if navigation_status=="Destination reached" then return true end
+        local status=navigation_status:lower()
+        if status:find("no reachable",1,true) or status:find("not found",1,true)
+            or status:find("unavailable",1,true) or status:find("missing",1,true)
+            or status:find("navigation error",1,true) or status:find("no walkable",1,true) then
+            return false,navigation_status
+        end
+        task.wait(.25)
+    end
+    if farm_active(id) and generation==nav_id then cancel_navigation() end
+    return false,"Navigation cancelled or timed out"
+end
+local function inside_farm(cf,size,point,margin)
+    local p=cf:PointToObjectSpace(point)
+    return math.abs(p.X)<=math.max(1,size.X*.5-margin)
+        and math.abs(p.Z)<=math.max(1,size.Z*.5-margin)
+        and math.abs(p.Y)<=math.max(6,size.Y/2+3)
+end
+local function farm_floor(cf,size,point,params,root_height)
+    local hit=workspace:Raycast(Vector3.new(point.X,cf.Position.Y+8,point.Z),
+        Vector3.new(0,-17,0),params)
+    if not hit or hit.Normal.Y<.55 or decorative_surface(hit.Instance)
+        or math.abs(hit.Position.Y-cf.Position.Y)>5 then return nil end
+    local p=hit.Position+Vector3.new(0,root_height,0)
+    if inside_farm(cf,size,p,2.5) then return p end
+end
+local function clear_farm_walk(root,target,params)
+    local delta=target-root.Position
+    if math.abs(delta.Y)>5 then return false end
+    local direction=Vector3.new(delta.X,0,delta.Z)
+    if direction.Magnitude<.5 then return true end
+    return not workspace:Blockcast(CFrame.new(root.Position),Vector3.new(2.5,2.4,2.5),delta,params)
+end
+local function make_farm_pattern(cf,size,params,root_height)
+    local points={}
+    local rows=math.clamp(math.ceil(size.Z/13),3,8)
+    local cols=math.clamp(math.ceil(size.X/13),3,8)
+    for row=1,rows do
+        local z=((row-1)/(rows-1)-.5)*math.max(1,size.Z-10)
+        for i=1,cols do
+            local col=row%2==1 and i or cols-i+1
+            local x=((col-1)/(cols-1)-.5)*math.max(1,size.X-10)
+            local p=farm_floor(cf,size,cf:PointToWorldSpace(Vector3.new(x,0,z)),params,root_height)
+            if p then table.insert(points,p) end
+        end
+    end
+    return points
+end
+local function nearest_farm_token(cf,size,root,params,root_height,ignored)
+    local folder=workspace:FindFirstChild("Collectibles")
+    if not folder then return nil,nil,"Collectibles unavailable" end
+    local best,best_position,best_distance
+    for _,item in ipairs(folder:GetChildren()) do
+        if item:IsA("BasePart") and (ignored[item] or 0)<=os.clock()
+            and item.Transparency<1 and inside_farm(cf,size,item.Position,3) then
+            -- Restrict candidates to visible, plausibly local/public tokens.
+            local owner=item:FindFirstChild("Owner")
+            local other=owner and owner:IsA("ObjectValue") and owner.Value~=nil and owner.Value~=player
+            local named_for_other=false
+            if item.Name~="C" and item.Name~=player.Name then
+                named_for_other=Players:FindFirstChild(item.Name)~=nil
+            end
+            local decal=item:FindFirstChildWhichIsA("Decal",true)
+            local visible=decal and decal.Transparency<.75
+            local distance=(item.Position-root.Position).Magnitude
+            if visible and not other and not named_for_other and distance<=32
+                and (not best_distance or distance<best_distance) then
+                local p=farm_floor(cf,size,item.Position,params,root_height)
+                if p and clear_farm_walk(root,p,params) then
+                    best,best_position,best_distance=item,p,distance
+                end
+            end
+        end
+    end
+    return best,best_position,best and "Nearby token" or "Scanning field"
+end
+local function gather_field(id,field_name,character,humanoid,root,target)
+    local cf,size=zone_bounds(target)
+    local params=ground_params(character,root)
+    local floor=workspace:Raycast(root.Position,Vector3.new(0,-10,0),params)
+    local root_height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
+    if not inside_farm(cf,size,root.Position,0) then return "reenter","Outside field" end
+    local pattern=make_farm_pattern(cf,size,params,root_height)
+    if #pattern==0 then return "failed","No grounded farming points" end
+    local ignored=setmetatable({},{__mode="k"})
+    local pattern_index=1
+    local closest=math.huge
+    for index,p in ipairs(pattern) do
+        local distance=(p-root.Position).Magnitude
+        if distance<closest then closest=distance;pattern_index=index end
+    end
+    local target_point,target_token
+    local target_deadline=0
+    local next_token_scan=0
+    local next_swing=0
+    local deactivate_at=0
+    local last_gain=os.clock()
+    local last_pollen,_,last_honey=backpack_stats()
+    local next_status=0
+    local consecutive_blocked=0
+    while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
+        local now=os.clock()
+        if settings.field~=field_name then return "failed","Field changed" end
+        if not inside_farm(cf,size,root.Position,0) then return "reenter","Left field boundary" end
+        local pollen,capacity,honey=backpack_stats()
+        if pollen and capacity and pollen>=capacity then return "full","Backpack full" end
+        if settings.convert and (pollen==nil or capacity==nil) then
+            return "failed","Pollen/capacity unavailable; disable Auto Convert to test gathering"
+        end
+        if (pollen and last_pollen and pollen~=last_pollen) or (honey and last_honey and honey>last_honey) then
+            last_gain=now
+        end
+        last_pollen,last_honey=pollen,honey
+
+        if farm_tool and now>=deactivate_at then release_collector() end
+        if now>=next_swing then
+            local tool=get_gathering_tool(character,humanoid)
+            if not tool then return "failed","Equip a pollen collector" end
+            local ok,err=pcall(function() tool:Activate() end)
+            if not ok then return "failed","Collector error: "..tostring(err):sub(1,80) end
+            farm_tool=tool
+            farm_attempts+=1
+            deactivate_at=now+.12
+            next_swing=now+.55
+        end
+
+        if target_token and (not target_token.Parent or not settings.tokens) then
+            if not target_token.Parent then farm_token_visits+=1 end
+            target_point,target_token=nil,nil
+        end
+        if target_point then
+            local delta=root.Position-target_point
+            if Vector2.new(delta.X,delta.Z).Magnitude<1.8 and math.abs(delta.Y)<3.5 then
+                if target_token then
+                    ignored[target_token]=now+5
+                    farm_token_visits+=1
+                end
+                target_point,target_token=nil,nil
+                consecutive_blocked=0
+            elseif now>=target_deadline then
+                if target_token then ignored[target_token]=now+8 end
+                target_point,target_token=nil,nil
+                consecutive_blocked+=1
+            end
+        end
+        if settings.tokens and not target_token and now>=next_token_scan then
+            next_token_scan=now+.45
+            local token,point,detail=nearest_farm_token(cf,size,root,params,root_height,ignored)
+            token_status=detail
+            if token then
+                target_token,target_point=token,point
+                target_deadline=now+5
+                humanoid:MoveTo(point)
+            end
+        elseif not settings.tokens then token_status="Disabled" end
+        if not target_point then
+            for _=1,#pattern do
+                local p=pattern[pattern_index]
+                pattern_index=pattern_index%#pattern+1
+                if (root.Position-p).Magnitude>=2 and clear_farm_walk(root,p,params) then
+                    target_point=p
+                    target_deadline=now+math.clamp((root.Position-p).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,7)
+                    humanoid:MoveTo(p)
+                    break
+                end
+            end
+            if not target_point then
+                consecutive_blocked+=1
+                if consecutive_blocked>=8 then return "reenter","Field movement blocked" end
+            end
+        end
+        if now>=next_status then
+            next_status=now+.5
+            local prefix=target_token and "Walking to token" or "Gathering"
+            farm_status=prefix.." | "..field_name.." | "..farm_attempts.." swings"
+            if now-last_gain>18 and pollen~=nil then farm_status=farm_status.." | No stat gain detected" end
+        end
+        task.wait(.08)
+    end
+    return "failed","Character or field unavailable"
+end
+
 local function start_farming()
     if not session.active then return end
     stop_farming()
-    local farm_id=farm_generation
-    farm_attempts=0
+    settings.farming=true
+    settings.walking=false
+    farm_running=true
+    local id=farm_generation
+    local field_name=settings.field
+    farm_attempts,farm_cycles,farm_token_visits=0,0,0
+    farm_status="Starting "..field_name
     task.spawn(function()
-        local character=player.Character or player.CharacterAdded:Wait()
-        if farm_id~=farm_generation then return end
-        local humanoid=character:FindFirstChildOfClass("Humanoid")
-        if not humanoid then farm_status="Humanoid unavailable"; return end
-
-        -- Navigate once, then operate the equipped collector tool.
-        farm_status="Walking to field"
-        navigate()
-        local deadline=os.clock()+310
-        while farm_id==farm_generation and session.active and os.clock()<deadline do
-            if navigation_status=="Destination reached" then break end
-            if navigation_status:find("missing") or navigation_status:find("unavailable")
-                or navigation_status:find("not supported") or navigation_status:find("No BaseParts")
-                or navigation_status:find("No reachable path") or navigation_status:find("No walkable ground")
-                or navigation_status:find("Field not found") or navigation_status:find("Navigation error") then
-                farm_status="Navigation failed: "..navigation_status
-                return
+        local ok,err=pcall(function()
+            local recovery=0
+            while farm_active(id) do
+                local character=player.Character
+                local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+                local root=character and character:FindFirstChild("HumanoidRootPart")
+                if not humanoid or not root or humanoid.Health<=0 then farm_status="Character unavailable";break end
+                local pollen,capacity=backpack_stats()
+                if pollen and capacity and pollen>=capacity then
+                    if not settings.convert then farm_status="Backpack full | Auto Convert disabled";break end
+                    if not convert_at_owned_hive then farm_status="Conversion unavailable";break end
+                    local converted,reason=convert_at_owned_hive(id)
+                    if not farm_active(id) then return end
+                    if not converted then farm_status=reason;break end
+                    farm_cycles+=1
+                    recovery=0
+                else
+                    local target,reason=selected_field_target(root,field_name)
+                    if not target then farm_status=reason or "Field unavailable";break end
+                    local cf,size=zone_bounds(target)
+                    if not inside_farm(cf,size,root.Position,0) then
+                        farm_status="Walking to "..field_name
+                        local reached,why=wait_farm_navigation(id,navigate(),310)
+                        if not farm_active(id) then return end
+                        if not reached then farm_status="Navigation failed: "..why;break end
+                    end
+                    local result,detail=gather_field(id,field_name,character,humanoid,root,target)
+                    if not farm_active(id) then return end
+                    release_collector()
+                    humanoid:MoveTo(root.Position)
+                    if result=="full" then recovery=0
+                    elseif result=="reenter" then
+                        recovery+=1
+                        if recovery>2 then farm_status=detail;break end
+                        farm_status="Recovering field position"
+                        local reached,why=wait_farm_navigation(id,navigate(),310)
+                        if not farm_active(id) then return end
+                        if not reached then farm_status=why;break end
+                    else farm_status=detail;break end
+                end
+                task.wait(.15)
             end
-            task.wait(.3)
-        end
-        if farm_id~=farm_generation then return end
-        if navigation_status~="Destination reached" then
-            farm_status="Could not reach field: "..navigation_status
-            return
-        end
-
-        while farm_id==farm_generation and settings.farming and session.active do
-            character=player.Character
-            humanoid=character and character:FindFirstChildOfClass("Humanoid")
-            if not humanoid or humanoid.Health<=0 then
-                farm_status="Character unavailable"
-                break
-            end
-            local tool=get_gathering_tool(character,humanoid)
-            if not tool then
-                farm_status="No Tool equipped; equip a collector"
-                break
-            end
-            local ok,err=pcall(function() tool:Activate() end)
-            if not ok then
-                farm_status="Activation error: "..tostring(err):sub(1,80)
-                break
-            end
-            farm_attempts+=1
-            farm_status="Activating "..tool.Name.." ("..farm_attempts..")"
-            task.wait(.55) -- avoid rapid activation; actual cooldown is game-specific
-            pcall(function() tool:Deactivate() end)
-        end
-        if farm_id==farm_generation and farm_status:find("Activating") then
-            farm_status="Stopped"
-        end
+        end)
+        if id~=farm_generation then return end
+        if not ok then farm_status="Farm error: "..tostring(err):sub(1,160) end
+        release_collector()
+        farm_running=false
+        settings.farming=false
+        token_status="Idle"
+        cancel_navigation()
     end)
 end
 
@@ -1478,6 +1718,60 @@ local function get_owned_hive()
     return nil
 end
 
+-- Single conversion request, only at the player's confirmed owned hive.
+-- Pollen changes are observed rather than assuming that the request succeeded.
+convert_at_owned_hive=function(id)
+    local hive=get_owned_hive()
+    if not hive then return false,"Claim a hive before Auto Convert" end
+    local pad=hive_claim_pad(hive)
+    if not pad then return false,"Owned hive platform unavailable" end
+    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+    local remote=events and events:FindFirstChild("PlayerHiveCommand")
+    if not remote or not remote:IsA("RemoteEvent") then return false,"Hive conversion event unavailable" end
+    farm_status="Returning to owned hive"
+    local reached,reason=wait_farm_navigation(id,navigate(pad,"Owned hive"),310)
+    if not farm_active(id) then return false,"Cancelled" end
+    if not reached then return false,"Hive route failed: "..reason end
+    local character=player.Character
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not root or not pad.Parent or not hive_owned_by_player(hive) then return false,"Hive ownership unavailable" end
+    local delta=root.Position-pad.Position
+    if Vector2.new(delta.X,delta.Z).Magnitude>7 or math.abs(delta.Y)>10 then
+        return false,"Not close enough to owned hive"
+    end
+    local before=read_stat("Pollen")
+    if before==nil then return false,"Pollen stat unavailable" end
+    if before<=0 then return true,"Backpack empty" end
+    -- Avoid toggling an already active conversion if it is visibly progressing.
+    farm_status="Checking conversion"
+    task.wait(1.2)
+    if not farm_active(id) then return false,"Cancelled" end
+    local current_pollen=read_stat("Pollen")
+    if current_pollen==nil then return false,"Pollen stat unavailable" end
+    if current_pollen>=before then
+        if not hive_owned_by_player(hive) then return false,"Hive ownership changed" end
+        local ok=pcall(function() remote:FireServer("ToggleHoneyMaking") end)
+        if not ok then return false,"Conversion request failed" end
+    end
+    farm_status="Making honey"
+    local deadline=os.clock()+600
+    local last_progress=os.clock()
+    local last=current_pollen
+    while farm_active(id) and os.clock()<deadline do
+        if not settings.convert then return false,"Auto Convert disabled" end
+        if player.Character~=character or not hive_owned_by_player(hive) then return false,"Hive or character changed" end
+        local now=read_stat("Pollen")
+        if now==nil then return false,"Pollen stat unavailable" end
+        if now<=0 then return true,"Conversion complete" end
+        if now<last then last_progress=os.clock() end
+        if os.clock()-last_progress>35 then return false,"Conversion not progressing; check hive Make Honey action" end
+        last=now
+        farm_status="Making honey | "..string.format("%.0f",now).." pollen left"
+        task.wait(.5)
+    end
+    return false,"Conversion cancelled or timed out"
+end
+
 local function request_hive_claim(hive,current)
     if current~=hive_generation or not session.active then return end
     if hive_owned_by_player(hive) then
@@ -1599,6 +1893,7 @@ local function claim_hive()
     end)
 end
 
+local toggle_views={}
 local function toggle(parent,title,key,callback)
     local frame,text=card(parent,title)
     text.Size=UDim2.new(1,-76,1,0)
@@ -1614,11 +1909,16 @@ local function toggle(parent,title,key,callback)
         BackgroundColor3=colors.background
     })
     rounded(knob,20)
+    local function sync()
+        button.BackgroundColor3=settings[key] and colors.accent or colors.disabled
+        knob.Position=UDim2.fromOffset(settings[key] and 25 or 3,3)
+    end
+    toggle_views[key]=sync
+    sync()
     button.Activated:Connect(function()
         settings[key]=not settings[key]
-        animate(button,{BackgroundColor3=settings[key] and colors.accent or colors.disabled})
-        animate(knob,{Position=UDim2.fromOffset(settings[key] and 25 or 3,3)})
         if callback then callback(settings[key]) end
+        sync()
     end)
 end
 local dashboard=new_page("Dashboard")
@@ -1627,8 +1927,9 @@ local tokens=new_page("Tokens")
 local quests=new_page("Quests")
 local options=new_page("Settings")
 local hives=new_page("Hive")
-card(dashboard,"Honey: not connected")
-card(dashboard,"Pollen: not connected")
+local _,honey_label=card(dashboard,"Honey: reading stats")
+local _,pollen_label=card(dashboard,"Pollen: reading stats")
+local _,cycle_label=card(dashboard,"Farm cycles: 0")
 local _,timer=card(dashboard,"Session: 00:00:00")
 local _,status=card(dashboard,"Navigation: Idle")
 local _,selected_field_status=card(dashboard,"Field: "..settings.field)
@@ -1702,6 +2003,7 @@ for index,field_name in ipairs(field_names) do
     rounded(option,7)
     field_options[index]=option
     option.Activated:Connect(function()
+        if settings.field~=field_name and farm_running then stop_farming() end
         field_index=index
         settings.field=field_name
         refresh_field_options()
@@ -1745,10 +2047,12 @@ walk_button.Activated:Connect(function()
 end)
 
 toggle(farming,"Walk to selected field","walking",function(enabled)
-    if enabled then navigate()
+    if enabled then
+        if farm_running then stop_farming() end
+        navigate()
     else cancel_navigation(); navigation_status="Idle" end
 end)
-toggle(farming,"Auto Farm (activate collector)","farming",function(enabled)
+toggle(farming,"Auto Farm (gather + roam)","farming",function(enabled)
     if enabled then start_farming() else stop_farming() end
 end)
 toggle(farming,"Jump shortcuts","jump_routes")
@@ -1848,8 +2152,10 @@ stop_claim_button.Activated:Connect(function()
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end)
 card(hives,"Selects the free hive nearest Red Cannon")
-toggle(farming,"Auto Convert (UI only)","convert")
-toggle(tokens,"Collect Tokens (UI only)","tokens")
+toggle(farming,"Auto Convert at owned hive","convert")
+toggle(tokens,"Collect nearby field tokens","tokens")
+local _,token_live=card(tokens,"Tokens: Idle",64)
+token_live.TextWrapped=true
 toggle(quests,"Auto Quests (UI only)","quests")
 local terminate_settings=make("TextButton",options,{
     Size=UDim2.new(1,-6,0,44),
@@ -1863,7 +2169,7 @@ rounded(terminate_settings,9)
 terminate_settings.Activated:Connect(stop_aries)
 card(options,"Project: ARIES")
 card(options,"Theme: Light Monochrome")
-card(options,"Mode: Field collector test")
+card(options,"Mode: Field farming cycle")
 local launcher=make("TextButton",gui,{
     Position=UDim2.fromOffset(14,65),
     Size=UDim2.fromOffset(84,36),
@@ -1919,6 +2225,13 @@ task.spawn(function()
         selected_field_status.Text="Field: "..settings.field
         farm_status_label.Text="Farming: "..farm_status
         hive_status_label.Text="Hive: "..hive_status
+        local pollen,capacity,honey=backpack_stats()
+        local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
+        honey_label.Text="Honey: "..number_text(honey)
+        pollen_label.Text="Pollen: "..number_text(pollen).." / "..number_text(capacity)
+        cycle_label.Text="Farm cycles: "..farm_cycles.." | Swings: "..farm_attempts
+        token_live.Text="Tokens: "..token_status.." | Visits: "..farm_token_visits
+        for _,sync in pairs(toggle_views) do sync() end
         task.wait(.25)
     end
 end)
