@@ -31,7 +31,7 @@ local colors={
     border=Color3.fromRGB(218,218,221)
 }
 local field_names={
-    "Nearest Flower","Sunflower Field","Dandelion Field","Mushroom Field",
+    "Sunflower Field","Dandelion Field","Mushroom Field",
     "Blue Flower Field","Clover Field","Spider Field","Bamboo Field",
     "Strawberry Field","Pineapple Patch","Pumpkin Patch","Cactus Field",
     "Rose Field","Pine Tree Forest","Stump Field","Mountain Top Field",
@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.2",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v3.3",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -175,41 +175,12 @@ local function cancel_navigation()
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end
 
-local function find_flower_collection()
-    local zones=workspace:FindFirstChild("Zones")
-    local flowers=zones and zones:FindFirstChild("Flowers")
-    if flowers then return flowers end
-    -- This is intentionally a fallback for remakes; no original BSS map path is assumed.
-    return workspace:FindFirstChild("Flowers")
-end
-
-local function nearest_flower(root,folder)
-    local nearest,distance
-    for _,descendant in ipairs(folder:GetDescendants()) do
-        if descendant:IsA("BasePart") then
-            local d=(Vector3.new(descendant.Position.X,root.Position.Y,descendant.Position.Z)-root.Position).Magnitude
-            if not distance or d<distance then
-                nearest=descendant
-                distance=d
-            end
-        end
-    end
-    return nearest
-end
-
 local function normalize_name(value)
     return string.lower(value):gsub("[^%a%d]","")
 end
 
 -- Resolve named field zones first, rather than matching arbitrary map decorations.
 local function selected_field_target(root,field_name)
-    if field_name=="Nearest Flower" then
-        local flowers=find_flower_collection()
-        if not flowers then return nil,"No Flowers container found" end
-        local part=nearest_flower(root,flowers)
-        if not part then return nil,"No flower parts found" end
-        return part
-    end
     local desired=normalize_name(field_name)
     local short=desired:gsub("field$",""):gsub("patch$",""):gsub("forest$","")
     local containers={}
@@ -816,25 +787,96 @@ local _,status=card(dashboard,"Navigation: Idle")
 local _,selected_field_status=card(dashboard,"Field: "..settings.field)
 local _,farm_status_label=card(dashboard,"Farming: Idle")
 local _,hive_status_label=card(dashboard,"Hive: Idle")
-local select_card,select_title=card(farming,"Selected field",82)
+-- Mobile field dropdown. The Farming page scrolls the expanded list,
+-- so there is no competing nested scrolling region.
+local farming_layout=farming:FindFirstChildOfClass("UIListLayout")
+farming_layout.SortOrder=Enum.SortOrder.LayoutOrder
+for _,child in ipairs(farming:GetChildren()) do
+    if child:IsA("TextLabel") then child.LayoutOrder=-100 end
+end
+
+local select_card,select_title=card(farming,"Selected field",90)
+select_card.LayoutOrder=-90
 select_title.Size=UDim2.new(1,-24,0,32)
 local field_button=make("TextButton",select_card,{
-    Position=UDim2.fromOffset(10,37),
-    Size=UDim2.new(1,-20,0,34),
+    Position=UDim2.fromOffset(10,36),
+    Size=UDim2.new(1,-20,0,44),
     BackgroundColor3=colors.accent,
     TextColor3=colors.background,
     Font=Enum.Font.GothamMedium,
     TextSize=12,
-    Text=field_names[field_index].."  >"
+    Text=settings.field.."  ▾",
+    AutoButtonColor=false
 })
 rounded(field_button,8)
+
+local row_height=44
+local row_gap=4
+local list_height=#field_names*row_height+(#field_names-1)*row_gap
+local field_menu=make("Frame",select_card,{
+    Position=UDim2.fromOffset(10,88),
+    Size=UDim2.new(1,-20,0,list_height),
+    BackgroundTransparency=1,
+    Visible=false
+})
+make("UIListLayout",field_menu,{
+    SortOrder=Enum.SortOrder.LayoutOrder,
+    Padding=UDim.new(0,row_gap)
+})
+local field_options={}
+local dropdown_open=false
+local function set_dropdown(open)
+    dropdown_open=open
+    field_menu.Visible=open
+    select_card.Size=UDim2.new(1,-6,0,open and (98+list_height) or 90)
+    field_button.Text=settings.field..(open and "  ▴" or "  ▾")
+end
+
+local function refresh_field_options()
+    for index,button in ipairs(field_options) do
+        local selected=index==field_index
+        button.BackgroundColor3=selected and colors.accent or colors.background
+        button.TextColor3=selected and colors.background or colors.text
+        button.Text=(selected and "✓  " or "")..field_names[index]
+    end
+end
+
+for index,field_name in ipairs(field_names) do
+    local option=make("TextButton",field_menu,{
+        LayoutOrder=index,
+        Size=UDim2.new(1,0,0,row_height),
+        BackgroundColor3=colors.background,
+        TextColor3=colors.text,
+        Font=Enum.Font.GothamMedium,
+        TextSize=13,
+        Text=field_name,
+        AutoButtonColor=false
+    })
+    rounded(option,7)
+    field_options[index]=option
+    option.Activated:Connect(function()
+        field_index=index
+        settings.field=field_name
+        refresh_field_options()
+        set_dropdown(false)
+        -- A selection alone does not start or redirect movement.
+        farming.CanvasPosition=Vector2.zero
+    end)
+end
 field_button.Activated:Connect(function()
-    field_index=field_index%#field_names+1
-    settings.field=field_names[field_index]
-    field_button.Text=settings.field.."  >"
-    -- Selection does not move the character until Walk / Auto Farm is started.
+    set_dropdown(not dropdown_open)
 end)
+farming:GetPropertyChangedSignal("Visible"):Connect(function()
+    if not farming.Visible then set_dropdown(false) end
+end)
+main:GetPropertyChangedSignal("Visible"):Connect(function()
+    if not main.Visible then set_dropdown(false) end
+end)
+refresh_field_options()
+set_dropdown(false)
+
 local walk_button=make("TextButton",farming,{
+    LayoutOrder=-80,
     Size=UDim2.new(1,-6,0,40),
     BackgroundColor3=colors.accent,
     TextColor3=colors.background,
