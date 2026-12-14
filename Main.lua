@@ -443,7 +443,7 @@ end
 
 local function at_position(root,point,radius)
     local delta=root.Position-point
-    return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=7
+    return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=4.5
 end
 
 local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance)
@@ -464,7 +464,6 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
     local started=os.clock()
     local progress_time=started
     local best_flat,best_vertical=distance()
-    local last_position=root.Position
     local last_command=started
     humanoid:MoveTo(point)
     -- Position progress is authoritative. MoveToFinished can belong to an
@@ -474,12 +473,10 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         if close(2.2) then return true end
         local now=os.clock()
         local flat,vertical=distance()
-        local movement=(root.Position-last_position).Magnitude
         if flat<best_flat-.4 or (flat<=best_flat+.75 and vertical<best_vertical-.45) then
             progress_time=now
             best_flat,best_vertical=flat,vertical
         end
-        if movement>.75 then last_position=root.Position end
         local stall=math.clamp(1.4+12/math.max(humanoid.WalkSpeed,1),2,3.5)
         if humanoid.FloorMaterial==Enum.Material.Air then stall+=.6 end
         if now-progress_time>stall then
@@ -539,11 +536,13 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
             and floor.Position+Vector3.new(0,height,0) or wp.Position
     end
     local blocked_index=nil
-    local connection=path.Blocked:Connect(function(index)
-        if not blocked_index or index<blocked_index then blocked_index=index end
+    local index=1
+    local connection=path.Blocked:Connect(function(blocked)
+        if blocked>=index and (not blocked_index or blocked_index<index or blocked<blocked_index) then
+            blocked_index=blocked
+        end
     end)
     local function finish(ok) connection:Disconnect();return ok end
-    local index=1
     while index<=#waypoints do
         if not navigation_active(current,humanoid) or (abort and abort()) then return finish(false) end
         if arrival and arrival() then return finish(true) end
@@ -1113,6 +1112,7 @@ local function stage_native(humanoid,root,point,current,wide)
     local cache_key=key(origin)..">"..key(point)..":"..tostring(settings.jump_routes)..":"..tostring(wide==true)
     local failed_at=native_failures.entries[cache_key]
     if failed_at and os.clock()-failed_at<12 then return false end
+    route_cache.stats.plans+=1
     local path=PathfindingService:CreatePath({
         AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=wide and 8 or 4
     })
@@ -1665,9 +1665,19 @@ local function navigate(target_override,label_override)
                     local _,reason=rose_approach(humanoid,root,target,cf,size,current)
                     last_reason=reason
                 else
-                    navigation_status="Planning elevation transitions"
-                    local _,reason=climb_ramps(humanoid,root,cf,current,true)
-                    last_reason=reason
+                    local used_ramps={}
+                    for transition=1,3 do
+                        if not active() then return end
+                        navigation_status="Elevation transition "..transition.."/3"
+                        local before=root.Position
+                        local advanced,reason=climb_ramps(humanoid,root,cf,current,true,used_ramps)
+                        last_reason=reason
+                        if not active() then return end
+                        if done("Elevation route") then return end
+                        if not advanced or (root.Position-before).Magnitude<3 then break end
+                        if native_pass(2) then return end
+                        if math.abs(root.Position.Y-cf.Position.Y)<=8 then break end
+                    end
                 end
                 if not active() then return end
                 if done("Elevation route") or native_pass(3) then return end
@@ -3633,14 +3643,11 @@ local function claim_hive(startup)
                     hive_status="Walking to hive"
                     local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
                     local computed=pcall(function() path:ComputeAsync(root.Position,position) end)
-                    if not active() then return end
+                    if not active() then path:Destroy();return end
                     if computed and path.Status==Enum.PathStatus.Success then
-                        for _,waypoint in ipairs(path:GetWaypoints()) do
-                            if not active() or target_changed() then break end
-                            if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
-                            if not walk_segment(humanoid,root,waypoint.Position,nav_id,8,target_changed) then break end
-                        end
+                        follow_field_path(path,humanoid,root,position,nav_id,target_changed)
                     end
+                    path:Destroy()
                     if not active() then return end
                     if not target_changed() and not at_position(root,position,3.5) then
                         hive_status="Stepping onto claim platform"
