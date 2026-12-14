@@ -80,7 +80,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v1.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v1.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -156,7 +156,7 @@ end
 local function nearest_flower(root,folder)
     local nearest,distance
     for _,descendant in ipairs(folder:GetDescendants()) do
-        if descendant:IsA("BasePart") and descendant.Name:lower():find("flower") then
+        if descendant:IsA("BasePart") then
             local d=(Vector3.new(descendant.Position.X,root.Position.Y,descendant.Position.Z)-root.Position).Magnitude
             if not distance or d<distance then
                 nearest=descendant
@@ -202,7 +202,7 @@ local function navigate()
         end
         local target=nearest_flower(root,flowers)
         if not target then
-            navigation_status="No flower parts under "..flowers:GetFullName()
+            navigation_status="No BaseParts under "..flowers:GetFullName()
             return
         end
         -- Pathfinding destinations must be on navigable ground, not above flower petals.
