@@ -38,7 +38,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",planters=false,quests=false}
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -126,7 +126,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.2",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.3",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2147,6 +2147,408 @@ local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground
     end
     return best,best_position,best and (best_name.." | Weight "..best_level) or "Scanning field",best_level
 end
+-- Planter jobs are executed by the existing farm worker, never a second
+-- movement loop. Only visible/local planter state and the local inventory
+-- are read. Unknown ownership, inventory or growth prevents an action.
+local planter_service={status="Off",next_check=0,placed=0,harvested=0,last_fields={},blocked={},levels={},rows={},
+    target=80,harvest_at=100,limit=3,kind="Auto reusable",wanted={}}
+do
+    local P=planter_service
+    P.types={
+        {"Comforting","8137322789",{"Dandelion Field","Bamboo Field","Pine Tree Forest"}},
+        {"Motivating","8137317537",{"Mushroom Field","Spider Field","Stump Field","Rose Field"}},
+        {"Refreshing","8137318809",{"Blue Flower Field","Strawberry Field","Coconut Field"}},
+        {"Satisfying","8137320184",{"Sunflower Field","Pineapple Patch","Pumpkin Patch"}},
+        {"Invigorating","8137321630",{"Clover Field","Cactus Field","Mountain Top Field","Pepper Patch"}}
+    }
+    P.kinds={"Auto reusable","Plastic Planter","Candy Planter","Red Clay Planter","Blue Clay Planter",
+        "Tacky Planter","Pesticide Planter","Heat-Treated Planter","Hydroponic Planter","Petal Planter","Planter Of Plenty"}
+    local by_field,by_icon,by_kind={},{},{}
+    for _,entry in ipairs(P.types) do
+        P.wanted[entry[1]]=true
+        by_icon[entry[2]]=entry[1]
+        for _,field in ipairs(entry[3]) do by_field[field]=entry[1] end
+    end
+    for i=2,#P.kinds do by_kind[normalize_name(P.kinds[i])]=P.kinds[i] end
+    for _,name in ipairs({"Paper Planter","Ticket Planter","Festive Planter","Sticker Planter"}) do
+        by_kind[normalize_name(name)]=name
+    end
+    local preferred={
+        Comforting={"Hydroponic Planter","Blue Clay Planter","Tacky Planter"},
+        Refreshing={"Pesticide Planter","Hydroponic Planter","Blue Clay Planter"},
+        Satisfying={"Petal Planter","Tacky Planter"},
+        Motivating={"Heat-Treated Planter","Candy Planter","Red Clay Planter","Pesticide Planter"},
+        Invigorating={"Heat-Treated Planter","Red Clay Planter","Pesticide Planter"}
+    }
+    local function value(obj,key)
+        local v=obj:GetAttribute(key)
+        local child=obj:FindFirstChild(key)
+        if v==nil and child and child:IsA("ValueBase") then v=child.Value end
+        return v
+    end
+    local function own(obj)
+        for _,key in ipairs({"Owner","OwnerUserId","Player","UserId"}) do
+            local v=value(obj,key)
+            if v~=nil and v~="" and v~=0 then
+                return v==player or v==player.Name or v==player.UserId or v==tostring(player.UserId)
+            end
+        end
+        return nil
+    end
+    local function flat(a,b)
+        return Vector2.new(a.X-b.X,a.Z-b.Z).Magnitude
+    end
+    local function find_field(pos)
+        local zones=workspace:FindFirstChild("FlowerZones")
+        if not zones then return nil end
+        local best,best_y
+        for _,zone in ipairs(zones:GetChildren()) do
+            if by_field[zone.Name] and (zone:IsA("BasePart") or zone:IsA("Model")) then
+                local cf,size=zone_bounds(zone)
+                local q=cf:PointToObjectSpace(pos)
+                if math.abs(q.X)<=size.X*.5 and math.abs(q.Z)<=size.Z*.5
+                    and math.abs(q.Y)<=12 and (not best_y or math.abs(q.Y)<best_y) then
+                    best,best_y=zone.Name,math.abs(q.Y)
+                end
+            end
+        end
+        return best
+    end
+    function P.nectar()
+        local levels={}
+        local screen=pg:FindFirstChild("ScreenGui")
+        local grids=0
+        if screen then
+            for _,grid in ipairs(screen:GetChildren()) do
+                if grid.Name=="TileGrid" then
+                    grids+=1
+                    for _,tile in ipairs(grid:GetChildren()) do
+                        local icon=tile:FindFirstChild("Icon",true)
+                        local id=icon and (icon:IsA("ImageLabel") or icon:IsA("ImageButton")) and token_asset(icon.Image)
+                        local name=id and by_icon[id]
+                        if name then
+                            local bar=tile:FindFirstChild("Bar",true)
+                            local percent
+                            for _,obj in ipairs(tile:GetDescendants()) do
+                                if obj:IsA("TextLabel") then
+                                    local n=tonumber(obj.Text:match("^%s*(%d+%.?%d*)%%%s*$"))
+                                    if n then percent=math.clamp(n,0,100);break end
+                                end
+                            end
+                            if percent==nil and bar and bar:IsA("GuiObject")
+                                and bar.Size.Y.Offset==0 and bar.Size.Y.Scale>=0 and bar.Size.Y.Scale<=1 then
+                                percent=math.floor(bar.Size.Y.Scale*100+.5)
+                            end
+                            levels[name]=percent~=nil and percent or false
+                        end
+                    end
+                end
+            end
+        end
+        if grids>0 then
+            for _,entry in ipairs(P.types) do
+                if levels[entry[1]]==nil then levels[entry[1]]=0 end
+            end
+        end
+        P.levels=levels
+        return levels
+    end
+    function P.scan()
+        local folder=workspace:FindFirstChild("Planters")
+        local result,models,bulbs={},{},{}
+        if not folder then P.rows={};return nil end
+        for _,obj in ipairs(folder:GetChildren()) do
+            if obj:IsA("Model") then
+                local soil=obj:FindFirstChild("Soil",true)
+                local kind=by_kind[normalize_name(obj.Name)]
+                if soil and soil:IsA("BasePart") and kind then
+                    models[#models+1]={model=obj,soil=soil,kind=kind,pos=soil.Position,owner=own(obj)}
+                end
+            elseif obj:IsA("BasePart") then
+                local attach=obj:FindFirstChild("Gui Attach")
+                local display=attach and attach:FindFirstChild("Planter Gui")
+                local bar=display and display:FindFirstChild("Bar")
+                local text=bar and bar:FindFirstChild("TextLabel")
+                local n=text and text:IsA("TextLabel") and tonumber(text.Text:match("%((%d+%.?%d*)%%%)"))
+                if n and n>=0 and n<=100 and own(obj)~=false then
+                    bulbs[#bulbs+1]={obj=obj,pos=obj.Position,growth=n,owner=own(obj)}
+                end
+            end
+        end
+        -- The local player's planter bulb exposes the growth GUI. Match it
+        -- to one nearby pot only; reject ambiguous matches or other owners.
+        local matches={}
+        for _,bulb in ipairs(bulbs) do
+            local nearest,dist,second
+            for _,m in ipairs(models) do
+                if m.owner~=false then
+                    local d=flat(m.pos,bulb.pos)
+                    if math.abs(m.pos.Y-bulb.pos.Y)<=12 and d<=6 then
+                        if not dist or d<dist then second=dist;nearest,dist=m,d
+                        elseif not second or d<second then second=d end
+                    end
+                end
+            end
+            if nearest and (not second or second-dist>=1.5) then
+                if matches[nearest] then matches[nearest]=false else matches[nearest]=bulb end
+            end
+        end
+        local uncertain=false
+        for _,m in ipairs(models) do
+            local bulb=matches[m]
+            if bulb==false then uncertain=true end
+            if m.owner==true or (bulb and m.owner~=false) then
+                local growth=bulb and bulb.growth
+                local gp=value(m.model,"GrowthPercent")
+                if growth==nil and type(gp)=="number" and gp>=0 and gp<=1 then growth=gp*100 end
+                m.growth=growth
+                m.bulb=bulb and bulb.obj
+                m.field=find_field(m.pos)
+                m.nectar=m.field and by_field[m.field]
+                m.actor=value(m.model,"ActorID") or (m.bulb and value(m.bulb,"ActorID"))
+                if type(m.actor)~="number" and type(m.actor)~="string" then m.actor=nil end
+                result[#result+1]=m
+            end
+        end
+        -- A local growth indicator that cannot be matched means active-slot
+        -- accounting is not reliable enough to place another planter.
+        for _,bulb in ipairs(bulbs) do
+            local found=false
+            for _,m in ipairs(result) do if m.bulb==bulb.obj then found=true;break end end
+            if not found then uncertain=true end
+        end
+        P.rows=result
+        P.uncertain=uncertain
+        return result
+    end
+    local function inventory()
+        local module=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
+        if not module or not module:IsA("ModuleScript") then return nil end
+        local ok,stats=pcall(function() return require(module):Get() end)
+        return ok and type(stats)=="table" and type(stats.Eggs)=="table" and stats.Eggs or nil
+    end
+    local function count_owned(eggs,kind)
+        local key=kind:gsub(" Planter$","").."Planter"
+        if kind=="Planter Of Plenty" then key="Planter Of Plenty" end
+        for _,k in ipairs({key,kind,kind:gsub(" ",""),"PlanterOfPlenty"}) do
+            if k~="PlanterOfPlenty" or kind=="Planter Of Plenty" then
+                local n=eggs[k]
+                if type(n)=="number" and n>0 then return n end
+            end
+        end
+        return 0
+    end
+    function P.next_job(id,root)
+        if not settings.planters or not farm_active(id) or os.clock()<P.next_check then return nil end
+        P.next_check=os.clock()+20
+        local list=P.scan()
+        local levels=P.nectar()
+        if not list then P.status="Planter folder unavailable";return nil end
+        local occupied,used,working={},{},{}
+        for _,m in ipairs(list) do
+            if m.field then occupied[m.field]=true end
+            used[m.kind]=true
+            if m.nectar then working[m.nectar]=true end
+            if m.field and m.growth and m.growth>=P.harvest_at and (P.blocked[m.field] or 0)<=os.clock() then
+                return {action="harvest",field=m.field,model=m.model,kind=m.kind}
+            end
+        end
+        if P.uncertain then P.status="Planter ownership/slot count uncertain";return nil end
+        if #list>=P.limit then P.status="Growing | "..#list.."/"..P.limit.." slots";return nil end
+        local eggs=inventory()
+        if not farm_active(id) or not settings.planters then return nil end
+        if not eggs then P.status="Inventory unavailable; no placement";return nil end
+        local best,best_score
+        for _,entry in ipairs(P.types) do
+            local nectar=entry[1]
+            local level=levels[nectar]
+            if P.wanted[nectar] and not working[nectar] and (type(level)~="number" or level<P.target) then
+                local options={}
+                if P.kind~="Auto reusable" then options[1]=P.kind
+                else
+                    options[#options+1]="Planter Of Plenty"
+                    for _,kind in ipairs(preferred[nectar] or {}) do options[#options+1]=kind end
+                    for i=2,#P.kinds do options[#options+1]=P.kinds[i] end
+                end
+                local kind
+                for _,name in ipairs(options) do
+                    if not used[name] and count_owned(eggs,name)>0 then kind=name;break end
+                end
+                if kind then
+                    for _,field in ipairs(entry[3]) do
+                        if not occupied[field] and (P.blocked[field] or 0)<=os.clock() then
+                            local zone=selected_field_target(root,field)
+                            if zone then
+                                local cf=zone_bounds(zone)
+                                local age=os.clock()-(P.last_fields[field] or -1e9)
+                                local recent=age<3600 and 120*(1-age/3600) or 0
+                                local score=(type(level)=="number" and level or 50)*2+
+                                    flat(root.Position,cf.Position)*.04+math.abs(root.Position.Y-cf.Position.Y)*.1+recent
+                                if not best_score or score<best_score then
+                                    best,best_score={action="plant",field=field,kind=kind,nectar=nectar},score
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not best then P.status="No eligible reusable planter / nectar target" end
+        return best
+    end
+    local function get_current(job)
+        local list=P.scan()
+        if not list then return nil end
+        for _,m in ipairs(list) do if m.model==job.model and m.field==job.field then return m end end
+    end
+    local function wait_route(id,nav_id,character)
+        local until_time=os.clock()+210
+        while settings.planters and farm_active(id) and player.Character==character
+            and generation==nav_id and os.clock()<until_time do
+            if navigation_status=="Destination reached" then return true end
+            if not route_cache.busy then break end
+            task.wait(.2)
+        end
+        if generation==nav_id then cancel_navigation() end
+        return false
+    end
+    local function interact(m,root)
+        local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+        local collect=events and events:FindFirstChild("PlanterModelCollect")
+        if m.actor~=nil and collect and collect:IsA("RemoteEvent") then
+            return pcall(function() collect:FireServer(m.actor) end)
+        end
+        local prompt=m.model:FindFirstChildWhichIsA("ProximityPrompt",true)
+        if not prompt and m.bulb then prompt=m.bulb:FindFirstChildWhichIsA("ProximityPrompt",true) end
+        if prompt and prompt.Enabled and (root.Position-m.pos).Magnitude<=math.min(8,prompt.MaxActivationDistance)
+            and prompt.HoldDuration<=.1 then
+            return pcall(function() prompt:InputHoldBegin();prompt:InputHoldEnd() end)
+        end
+        -- Mobile interaction button, only if the game's visible UI explicitly
+        -- identifies it as a planter harvest/collection action.
+        local screen=pg:FindFirstChild("ScreenGui")
+        if not screen or main.Visible then return false end
+        local chosen
+        for _,obj in ipairs(screen:GetDescendants()) do
+            if obj:IsA("TextButton") and obj.Visible and obj.Active and obj.AbsoluteSize.X>10 and obj.AbsoluteSize.Y>10 then
+                local name=normalize_name(obj.Text)
+                if name=="harvestplanter" or name=="collectplanter" then
+                    if chosen then return false end
+                    local visible=true
+                    local ancestor=obj.Parent
+                    while ancestor and ancestor~=screen do
+                        if ancestor:IsA("GuiObject") and not ancestor.Visible then visible=false;break end
+                        ancestor=ancestor.Parent
+                    end
+                    if visible then chosen=obj end
+                end
+            end
+        end
+        if not chosen then return false end
+        local pos=chosen.AbsolutePosition+chosen.AbsoluteSize*.5
+        local vim=game:GetService("VirtualInputManager")
+        return pcall(function()
+            vim:SendTouchEvent(2,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
+            vim:SendTouchEvent(2,Enum.UserInputState.End.Value,pos.X,pos.Y)
+        end)
+    end
+    function P.perform(id,job,character,humanoid,root)
+        local function active()
+            return farm_active(id) and settings.planters and player.Character==character and root.Parent and humanoid.Health>0
+        end
+        local function fail(reason)
+            P.status=reason
+            P.blocked[job.field]=os.clock()+180
+            P.next_check=os.clock()+20
+        end
+        if not active() then return end
+        P.status=(job.action=="plant" and "Planting " or "Harvesting ")..job.kind.." | "..job.field
+        farm_status=P.status
+        local zone=selected_field_target(root,job.field)
+        if not zone then fail("Planter field unavailable");return end
+        local cf,size=zone_bounds(zone)
+        if not inside_farm(cf,size,root.Position,0) then
+            if not wait_route(id,navigate(nil,job.field),character) then
+                if active() then fail("Planter route failed: "..job.field) end
+                return
+            end
+        end
+        if not active() then return end
+        if not inside_farm(cf,size,root.Position,0) then fail("Not inside planter field");return end
+        if job.action=="harvest" then
+            local m=get_current(job)
+            if not m or not m.growth or m.growth<P.harvest_at then fail("Harvest state changed");return end
+            local params=ground_params(character,root)
+            local floor=workspace:Raycast(root.Position,Vector3.new(0,-10,0),params)
+            local height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
+            local approach=farm_floor(cf,size,m.pos,params,height,root.Position.Y-height)
+            if flat(root.Position,m.pos)>5 then
+                if not approach then fail("No grounded planter approach");return end
+                local nav_id=generation
+                if not stage_native(humanoid,root,approach,nav_id) then
+                    if active() then fail("Planter approach failed") end
+                    return
+                end
+            end
+            if not active() then return end
+            humanoid:MoveTo(root.Position)
+            m=get_current(job)
+            if not m or not m.growth or m.growth<P.harvest_at or flat(root.Position,m.pos)>6
+                or math.abs(root.Position.Y-m.pos.Y)>7 then fail("Harvest proximity/state unconfirmed");return end
+            local sent=interact(m,root)
+            if not sent then fail("No confirmed harvest interaction; collect manually");return end
+            local deadline=os.clock()+8
+            while active() and m.model.Parent and os.clock()<deadline do task.wait(.2) end
+            if not active() then return end
+            if m.model.Parent then fail("Harvest unconfirmed");return end
+            P.harvested+=1
+            P.last_fields[job.field]=os.clock()
+            P.status="Harvested "..job.kind
+            -- Walk across the local reward area; no remote collection or
+            -- changes to the bee-only token priority catalog.
+            for _,offset in ipairs({Vector3.zero,Vector3.new(4,0,0),Vector3.new(0,0,4),Vector3.new(-4,0,0),Vector3.new(0,0,-4)}) do
+                if not active() then break end
+                local p=farm_floor(cf,size,m.pos+offset,params,height,root.Position.Y-height)
+                if p and clear_farm_walk(root,p,params) then walk_segment(humanoid,root,p,generation,3,nil,3) end
+            end
+        else
+            local list=P.scan()
+            if not list or P.uncertain or #list>=P.limit then fail("Planter slots changed");return end
+            for _,m in ipairs(list) do
+                if m.field==job.field or m.kind==job.kind then fail("Field or planter already occupied");return end
+            end
+            local eggs=inventory()
+            if not active() then return end
+            if not eggs or count_owned(eggs,job.kind)<1 then fail("Planter inventory changed");return end
+            if not P.wanted[job.nectar] then fail("Nectar target disabled");return end
+            if not inside_farm(cf,size,root.Position,2) or humanoid.FloorMaterial==Enum.Material.Air then
+                fail("No grounded planting spot");return
+            end
+            local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+            local remote=events and events:FindFirstChild("PlayerActivesCommand")
+            if not remote or not remote:IsA("RemoteEvent") then fail("Planting action unavailable");return end
+            humanoid:MoveTo(root.Position)
+            local sent=pcall(function() remote:FireServer({Name=job.kind}) end)
+            if not sent then fail("Planting request failed");return end
+            local deadline=os.clock()+8
+            local confirmed=false
+            repeat
+                local updated=P.scan()
+                for _,m in ipairs(updated or {}) do
+                    if m.field==job.field and m.kind==job.kind then confirmed=true;break end
+                end
+                if confirmed or not active() then break end
+                task.wait(.25)
+            until os.clock()>=deadline
+            if not active() then return end
+            if not confirmed then fail("Placement unconfirmed; no rapid retries");return end
+            P.placed+=1
+            P.status="Planted "..job.kind.." | "..job.field
+        end
+        P.next_check=os.clock()+20
+    end
+end
+
 local function gather_field(id,field_name,character,humanoid,root,target,region_state)
     local full_cf,full_size=zone_bounds(target)
     local cf,size=full_cf,full_size
@@ -2204,6 +2606,11 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if not inside_farm(cf,size,root.Position,0) then return "reenter","Left "..(region_state.label or "field").." boundary" end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity then return "full","Backpack full" end
+        if settings.planters and now>=planter_service.next_check then
+            local job=planter_service.next_job(id,root)
+            if not farm_active(id) then return "failed","Stopped" end
+            if job then return "planter",job end
+        end
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
         if settings.convert and now>=next_warm and route_cache.warm then
             next_warm=now+12
@@ -2357,6 +2764,10 @@ local function start_farming()
                     release_collector()
                     humanoid:MoveTo(root.Position)
                     if result=="full" then recovery=0
+                    elseif result=="planter" then
+                        planter_service.perform(id,detail,character,humanoid,root)
+                        if not farm_active(id) then return end
+                        recovery=0
                     elseif result=="reenter" then
                         recovery+=1
                         if recovery>2 then farm_status=detail;break end
@@ -2863,59 +3274,124 @@ local options=new_page("Settings")
 local hives=new_page("Hive")
 local config=new_page("Config")
 do
+    local P=planter_service
     local planters=new_page("Planters")
-    -- Nectar field mapping and native icons from the public NectarTypes metadata.
-    -- Ant Field is not a selectable farming field.
-    local nectar_types={
-        {"Comforting","8137322789",{"Dandelion Field","Bamboo Field","Pine Tree Forest"}},
-        {"Motivating","8137317537",{"Mushroom Field","Spider Field","Stump Field","Rose Field"}},
-        {"Refreshing","8137318809",{"Blue Flower Field","Strawberry Field","Coconut Field"}},
-        {"Satisfying","8137320184",{"Sunflower Field","Pineapple Patch","Pumpkin Patch"}},
-        {"Invigorating","8137321630",{"Clover Field","Cactus Field","Mountain Top Field","Pepper Patch"}}
-    }
-    local _,current=card(planters,"Selected field nectar: —",48)
-    current.LayoutOrder=0
-    local heading=label(planters,"Nectar sources",UDim2.new(1,-6,0,25))
+    toggle(planters,"Auto planters (with Auto Farm)","planters",function(enabled)
+        P.next_check=0
+        P.status=enabled and "Waiting for Auto Farm" or "Off"
+    end)
+    local _,current=card(planters,"Planters: Idle",64)
+    local function selector(title,values,initial,set)
+        local index=initial
+        local button=make("TextButton",planters,{
+            Size=UDim2.new(1,-6,0,44),BackgroundColor3=colors.card,TextColor3=colors.text,
+            Font=Enum.Font.GothamMedium,TextSize=12,TextWrapped=true,AutoButtonColor=false,
+            BorderSizePixel=0
+        })
+        rounded(button,10)
+        make("UIStroke",button,{Color=colors.border,Thickness=1})
+        local function refresh() button.Text=title..": "..tostring(values[index]).."  v" end
+        refresh()
+        button.Activated:Connect(function()
+            index=index%#values+1
+            set(values[index])
+            P.next_check=0
+            refresh()
+        end)
+    end
+    selector("Planter",P.kinds,1,function(v) P.kind=v end)
+    selector("Active slots",{1,2,3},3,function(v) P.limit=v end)
+    selector("Nectar target",{60,70,80,90,100},3,function(v) P.target=v end)
+    selector("Harvest growth %",{90,95,100},3,function(v) P.harvest_at=v end)
+    local heading=label(planters,"Nectar levels & targets",UDim2.new(1,-6,0,28))
     heading.TextColor3=colors.muted
     heading.TextSize=12
     local rows={}
-    for index,entry in ipairs(nectar_types) do
-        local frame,name=card(planters,entry[1].." Nectar",100)
-        name.Position=UDim2.fromOffset(60,7)
-        name.Size=UDim2.new(1,-72,0,24)
+    for index,entry in ipairs(P.types) do
+        local frame,name=card(planters,entry[1].." Nectar",120)
+        name.Position=UDim2.fromOffset(58,5)
+        name.Size=UDim2.new(1,-120,0,29)
         name.Font=Enum.Font.GothamBold
+        name.TextSize=12
         local icon=make("ImageLabel",frame,{
-            Position=UDim2.fromOffset(10,11),Size=UDim2.fromOffset(40,40),
-            BackgroundTransparency=1,Image="rbxassetid://"..entry[2],
-            ScaleType=Enum.ScaleType.Fit,Active=false
+            Position=UDim2.fromOffset(9,8),Size=UDim2.fromOffset(39,39),
+            BackgroundTransparency=1,Image="rbxassetid://"..entry[2],ScaleType=Enum.ScaleType.Fit,Active=false
         })
-        local fields=label(frame,table.concat(entry[3],", "),UDim2.new(1,-72,0,60))
-        fields.Position=UDim2.fromOffset(60,32)
+        local enabled=make("TextButton",frame,{
+            Position=UDim2.new(1,-53,0,8),Size=UDim2.fromOffset(43,28),
+            Font=Enum.Font.GothamMedium,TextSize=11,BorderSizePixel=0,AutoButtonColor=false
+        })
+        rounded(enabled,7)
+        local function sync()
+            local active=P.wanted[entry[1]]
+            enabled.Text=active and "ON" or "OFF"
+            enabled.BackgroundColor3=active and colors.accent or colors.disabled
+            enabled.TextColor3=active and colors.background or colors.text
+        end
+        enabled.Activated:Connect(function()
+            P.wanted[entry[1]]=not P.wanted[entry[1]]
+            P.next_check=0
+            sync()
+        end)
+        sync()
+        local amount=label(frame,"Unknown",UDim2.new(1,-72,0,21))
+        amount.Position=UDim2.fromOffset(58,32)
+        amount.TextSize=12
+        amount.TextColor3=colors.muted
+        local track=make("Frame",frame,{
+            Position=UDim2.fromOffset(12,58),Size=UDim2.new(1,-24,0,7),
+            BackgroundColor3=colors.disabled,BorderSizePixel=0,ClipsDescendants=true
+        })
+        rounded(track,4)
+        local fill=make("Frame",track,{
+            Size=UDim2.fromScale(0,1),BackgroundColor3=colors.accent,BorderSizePixel=0
+        })
+        rounded(fill,4)
+        local fields=label(frame,table.concat(entry[3],", "),UDim2.new(1,-24,0,42))
+        fields.Position=UDim2.fromOffset(12,70)
         fields.TextColor3=colors.muted
         fields.TextSize=11
         fields.TextWrapped=true
         fields.TextYAlignment=Enum.TextYAlignment.Top
-        rows[index]={frame=frame,name=name,entry=entry}
+        rows[index]={entry=entry,frame=frame,amount=amount,fill=fill}
     end
-    local _,note=card(planters,"Nectar collection: manual",42)
-    note.TextColor3=colors.muted
-    note.TextSize=12
+    local heading2=label(planters,"Active planters",UDim2.new(1,-6,0,28))
+    heading2.TextSize=12
+    heading2.TextColor3=colors.muted
+    local active_rows={}
+    for i=1,3 do
+        local _,text=card(planters,"Empty / not detected",64)
+        text.TextSize=12
+        active_rows[i]=text
+    end
+    local _,summary=card(planters,"Placed: 0 | Harvested: 0",48)
     local function refresh()
-        local selected=nil
+        local levels=P.nectar()
+        local active=P.scan()
         for _,row in ipairs(rows) do
-            local match=table.find(row.entry[3],settings.field)~=nil
-            row.name.Text=row.entry[1].." Nectar"..(match and "  *" or "")
+            local level=levels[row.entry[1]]
+            local known=type(level)=="number"
+            row.amount.Text=known and (tostring(level).."% of 24h") or "Level unavailable"
+            row.fill.Size=UDim2.fromScale(known and math.clamp(level/100,0,1) or 0,1)
             local border=row.frame:FindFirstChildOfClass("UIStroke")
-            if border then border.Color=match and colors.accent or colors.border end
-            if match then selected=row.entry[1] end
+            if border then border.Color=table.find(row.entry[3],settings.field) and colors.accent or colors.border end
         end
-        current.Text=selected and ("Selected field: "..selected.." Nectar") or "Selected field nectar: unknown"
+        for i,text in ipairs(active_rows) do
+            local m=active and active[i]
+            text.Text=m and (m.kind.." | "..(m.field or "Unknown field").."\nGrowth: "..(m.growth and string.format("%.1f%%",m.growth) or "unknown"))
+                or (active and "Empty / not detected" or "Planter data unavailable")
+        end
+        current.Text=not settings.planters and "Auto planters: Off"
+            or (not farm_running and "Enable Auto Farm to run planter jobs" or P.status)
+        summary.Text="Placed: "..P.placed.." | Harvested: "..P.harvested
     end
-    refresh()
     task.spawn(function()
         while session.active and gui.Parent do
-            if main.Visible and planters.Visible then refresh() end
-            task.wait(1)
+            if main.Visible and planters.Visible then
+                local ok,err=pcall(refresh)
+                if not ok then current.Text="Planter monitor: "..tostring(err):sub(1,100) end
+            end
+            task.wait(2)
         end
     end)
 end
