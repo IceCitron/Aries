@@ -39,6 +39,102 @@ local field_names={
 }
 local field_index=1
 local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",planters=false,quests=false}
+-- Local, versioned preferences. Never execute configuration as Lua.
+-- Keep runtime actions off on startup; a saved preference is not a command.
+local config_store={schema=1,status="Defaults",dirty=false,scheduled=false,closed=false}
+do
+    local C=config_store
+    local http=game:GetService("HttpService")
+    local filename="Aries_config_"..tostring(player.UserId)..".json"
+    local backup=filename..".bak"
+    local allowed={"jump_routes","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","planters","quests"}
+    local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
+    local function decode(raw)
+        if type(raw)~="string" or #raw>65536 then return nil end
+        local ok,data=pcall(function() return http:JSONDecode(raw) end)
+        if ok and type(data)=="table" and data.schema==C.schema and type(data.settings)=="table" then return data end
+        return nil
+    end
+    local function read(path)
+        if type(readfile)~="function" then return nil end
+        local ok,raw=pcall(readfile,path)
+        if not ok then return nil end
+        return decode(raw),raw
+    end
+    C.available=type(readfile)=="function" and type(writefile)=="function"
+    C.data={}
+    if C.available then
+        local data,raw=read(filename)
+        if data then
+            C.data=data;C.last_good=raw;C.status="Loaded local config"
+        else
+            data,raw=read(backup)
+            if data then
+                C.data=data;C.last_good=raw;C.status="Recovered backup config"
+            else
+                C.status="No valid saved config; defaults"
+            end
+        end
+    else
+        C.status="Local file API unavailable"
+    end
+    local saved=C.data.settings
+    if type(saved)=="table" then
+        for _,key in ipairs(allowed) do
+            if type(saved[key])=="boolean" then settings[key]=saved[key] end
+        end
+        if type(saved.field)=="string" and table.find(field_names,saved.field) then
+            field_index=table.find(field_names,saved.field)
+            settings.field=saved.field
+        end
+        if type(saved.quadrant)=="number" and saved.quadrant>=0 and saved.quadrant<=4 and saved.quadrant%1==0 then
+            settings.quadrant=saved.quadrant
+        end
+        if table.find(sprinkler_types,saved.sprinkler_type) then settings.sprinkler_type=saved.sprinkler_type end
+    end
+    function C.settings_snapshot()
+        local out={field=settings.field,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
+        for _,key in ipairs(allowed) do out[key]=settings[key] end
+        return out
+    end
+    function C.flush(force)
+        if C.closed or not C.available or not C.snapshot or (not C.dirty and not force) then return false end
+        local ok,raw=pcall(function() return http:JSONEncode(C.snapshot()) end)
+        if not ok or not decode(raw) then C.status="Config serialization failed";return false end
+        if C.last_good==raw and not force then C.dirty=false;return true end
+        -- Preserve the last valid copy before replacing the primary file.
+        if C.last_good then
+            local backup_ok=pcall(writefile,backup,C.last_good)
+            if not backup_ok then C.status="Config backup failed; previous file kept";return false end
+        end
+        local written=pcall(writefile,filename,raw)
+        local valid,verified=read(filename)
+        if not written or not valid or verified~=raw then
+            C.status="Config write failed; backup retained"
+            return false
+        end
+        C.last_good=raw
+        C.dirty=false
+        C.status="Saved locally"
+        return true
+    end
+    function C.changed(immediate)
+        if C.closed or not C.available then return end
+        C.dirty=true
+        if immediate then C.flush(false);return end
+        if C.scheduled then return end
+        C.scheduled=true
+        task.delay(.7,function()
+            C.scheduled=false
+            if session.active and not C.closed then C.flush(false) end
+        end)
+    end
+    function C.close()
+        if C.closed then return end
+        C.flush(false)
+        C.closed=true
+    end
+end
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -126,7 +222,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.3",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.4",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2073,8 +2169,11 @@ local token_enabled={}
 for _,entry in ipairs(token_entries) do
     local id=entry[1]
     token_catalog[id]=entry
-    token_priority[id]=entry[4]
-    token_enabled[id]=true
+    local saved=type(config_store.data.tokens)=="table" and config_store.data.tokens[id]
+    local weight=type(saved)=="table" and saved.weight
+    token_priority[id]=type(weight)=="number" and weight==weight and math.abs(weight)<math.huge
+        and math.clamp(math.floor(weight+.5),1,200) or entry[4]
+    token_enabled[id]=not (type(saved)=="table" and saved.enabled==false)
     for _,alias in ipairs(entry[5] or {}) do token_catalog[alias]=entry end
 end
 local function token_decal(item)
@@ -2168,6 +2267,19 @@ do
         P.wanted[entry[1]]=true
         by_icon[entry[2]]=entry[1]
         for _,field in ipairs(entry[3]) do by_field[field]=entry[1] end
+    end
+    local saved=config_store.data.planters
+    if type(saved)=="table" then
+        if table.find(P.kinds,saved.kind) then P.kind=saved.kind end
+        if table.find({1,2,3},saved.limit) then P.limit=saved.limit end
+        if table.find({60,70,80,90,100},saved.target) then P.target=saved.target end
+        if table.find({90,95,100},saved.harvest_at) then P.harvest_at=saved.harvest_at end
+        if type(saved.wanted)=="table" then
+            for _,entry in ipairs(P.types) do
+                local name=entry[1]
+                if type(saved.wanted[name])=="boolean" then P.wanted[name]=saved.wanted[name] end
+            end
+        end
     end
     for i=2,#P.kinds do by_kind[normalize_name(P.kinds[i])]=P.kinds[i] end
     for _,name in ipairs({"Paper Planter","Ticket Planter","Festive Planter","Sticker Planter"}) do
@@ -2549,6 +2661,19 @@ do
     end
 end
 
+function config_store.snapshot()
+    local tokens={}
+    for _,entry in ipairs(token_entries) do
+        local id=entry[1]
+        tokens[id]={weight=token_priority[id],enabled=token_enabled[id]}
+    end
+    local P=planter_service
+    local wanted={}
+    for _,entry in ipairs(P.types) do wanted[entry[1]]=P.wanted[entry[1]] end
+    return {schema=config_store.schema,settings=config_store.settings_snapshot(),tokens=tokens,
+        planters={kind=P.kind,limit=P.limit,target=P.target,harvest_at=P.harvest_at,wanted=wanted}}
+end
+
 local function gather_field(id,field_name,character,humanoid,root,target,region_state)
     local full_cf,full_size=zone_bounds(target)
     local cf,size=full_cf,full_size
@@ -2799,6 +2924,8 @@ local shutdown_started=false
 local function stop_aries()
     if shutdown_started then return end
     shutdown_started=true
+    -- Flush before stop_aries resets the live boolean settings.
+    config_store.close()
     session.active=false
     if shared_env.AriesSession==session then shared_env.AriesSession=nil end
 
@@ -3262,6 +3389,7 @@ local function toggle(parent,title,key,callback)
     sync()
     button.Activated:Connect(function()
         settings[key]=not settings[key]
+        if key~="farming" and key~="dig_test" then config_store.changed(true) end
         if callback then callback(settings[key]) end
         sync()
     end)
@@ -3295,14 +3423,15 @@ do
         button.Activated:Connect(function()
             index=index%#values+1
             set(values[index])
+            config_store.changed(true)
             P.next_check=0
             refresh()
         end)
     end
-    selector("Planter",P.kinds,1,function(v) P.kind=v end)
-    selector("Active slots",{1,2,3},3,function(v) P.limit=v end)
-    selector("Nectar target",{60,70,80,90,100},3,function(v) P.target=v end)
-    selector("Harvest growth %",{90,95,100},3,function(v) P.harvest_at=v end)
+    selector("Planter",P.kinds,table.find(P.kinds,P.kind) or 1,function(v) P.kind=v end)
+    selector("Active slots",{1,2,3},table.find({1,2,3},P.limit) or 3,function(v) P.limit=v end)
+    selector("Nectar target",{60,70,80,90,100},table.find({60,70,80,90,100},P.target) or 3,function(v) P.target=v end)
+    selector("Harvest growth %",{90,95,100},table.find({90,95,100},P.harvest_at) or 3,function(v) P.harvest_at=v end)
     local heading=label(planters,"Nectar levels & targets",UDim2.new(1,-6,0,28))
     heading.TextColor3=colors.muted
     heading.TextSize=12
@@ -3330,6 +3459,7 @@ do
         end
         enabled.Activated:Connect(function()
             P.wanted[entry[1]]=not P.wanted[entry[1]]
+            config_store.changed(true)
             P.next_check=0
             sync()
         end)
@@ -3862,6 +3992,7 @@ do
             end
             field_index=index
             settings.field=field_name
+            if changed then config_store.changed(true) end
             refresh_field_options()
             set_dropdown(false)
             farming.CanvasPosition=Vector2.zero
@@ -3939,24 +4070,27 @@ do
     })
     rounded(quadrant,8)
     local names={"Auto","NW","NE","SW","SE"}
+    quadrant.Text="Quadrant: "..names[settings.quadrant+1].."  v"
     quadrant.Activated:Connect(function()
         settings.quadrant=(settings.quadrant+1)%5
         quadrant.Text="Quadrant: "..names[settings.quadrant+1].."  v"
+        config_store.changed(true)
         changed()
     end)
     toggle(farming,"Auto Sprinklers","sprinklers",changed)
     local types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
-    local type_index=1
+    local type_index=table.find(types,settings.sprinkler_type) or 1
     local selector=make("TextButton",farming,{
         Size=UDim2.new(1,-6,0,40),BackgroundColor3=colors.card,
         TextColor3=colors.text,Font=Enum.Font.GothamMedium,TextSize=12,
-        Text="Sprinkler: Auto  v",AutoButtonColor=false,TextWrapped=true
+        Text="Sprinkler: "..settings.sprinkler_type.."  v",AutoButtonColor=false,TextWrapped=true
     })
     rounded(selector,8)
     selector.Activated:Connect(function()
         type_index=type_index%#types+1
         settings.sprinkler_type=types[type_index]
         selector.Text="Sprinkler: "..settings.sprinkler_type.."  v"
+        config_store.changed(true)
         changed()
     end)
 end
@@ -4090,6 +4224,7 @@ do
         if not drag then return end
         tokens.ScrollingEnabled=drag.was_scrolling
         drag=nil
+        if config_store.dirty then config_store.flush(false) end
     end
     local function update_drag(x)
         if not drag then return end
@@ -4187,7 +4322,11 @@ do
             knob.BackgroundColor3=fill.BackgroundColor3
         end
         local function set_weight(weight)
-            token_priority[id]=math.clamp(math.floor(weight+.5),1,200)
+            local next_weight=math.clamp(math.floor(weight+.5),1,200)
+            if token_priority[id]~=next_weight then
+                token_priority[id]=next_weight
+                config_store.changed(false)
+            end
             refresh()
         end
         hit.InputBegan:Connect(function(input)
@@ -4206,6 +4345,7 @@ do
         end)
         enabled.Activated:Connect(function()
             token_enabled[id]=not token_enabled[id]
+            config_store.changed(true)
             refresh()
         end)
         refresh()
@@ -4236,6 +4376,30 @@ do
     end)
 end
 toggle(quests,"Auto Quests (UI only)","quests")
+do
+    local _,state=card(config,"Config: "..config_store.status,58)
+    local _,info=card(config,"Preferences auto-save on this device. Auto Farm and Digging Test start off.",64)
+    info.TextColor3=colors.muted
+    info.TextSize=12
+    local save=make("TextButton",config,{
+        Size=UDim2.new(1,-6,0,44),BackgroundColor3=colors.accent,
+        TextColor3=colors.background,Font=Enum.Font.GothamBold,TextSize=12,
+        Text="Save configuration now",BorderSizePixel=0
+    })
+    rounded(save,9)
+    save.Activated:Connect(function()
+        config_store.flush(true)
+        state.Text="Config: "..config_store.status
+    end)
+    task.spawn(function()
+        while session.active and gui.Parent do
+            -- Retry a failed write at a low rate; no per-frame disk writes.
+            if config_store.dirty and not config_store.scheduled then config_store.flush(false) end
+            if config.Visible then state.Text="Config: "..config_store.status end
+            task.wait(3)
+        end
+    end)
+end
 local terminate_settings=make("TextButton",options,{
     Size=UDim2.new(1,-6,0,44),
     BackgroundColor3=colors.accent,
@@ -4285,6 +4449,7 @@ local release=UIS.InputEnded:Connect(function(input)
     if input==dragging then dragging=nil end
 end)
 gui.Destroying:Connect(function()
+    config_store.close()
     route_cache.clear()
     release_touch()
     stop_dig_test()
