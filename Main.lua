@@ -6,6 +6,17 @@ local TweenService=game:GetService("TweenService")
 local UIS=game:GetService("UserInputService")
 local player=Players.LocalPlayer
 local pg=player:WaitForChild("PlayerGui")
+-- Make script instances independently stoppable across reloads.
+local shared_env=(_G or {})
+pcall(function()
+    if type(getgenv)=="function" then shared_env=getgenv() end
+end)
+local old_session=shared_env.AriesSession
+if type(old_session)=="table" and type(old_session.stop)=="function" then
+    pcall(old_session.stop)
+end
+local session={active=true}
+shared_env.AriesSession=session
 for _,previous in ipairs(pg:GetChildren()) do
     if previous.Name=="AriesUI" then previous:Destroy() end
 end
@@ -99,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.3",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.4",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -234,7 +245,7 @@ local function walk_direct(humanoid,root,destination,current)
     navigation_status="Direct walking fallback"
     humanoid:MoveTo(destination)
     local start=os.clock()
-    while current==generation and humanoid.Health>0 and os.clock()-start<12 do
+    while current==generation and session.active and humanoid.Health>0 and os.clock()-start<12 do
         if (Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(destination.X,0,destination.Z)).Magnitude<6 then
             navigation_status="Destination reached"
             return true
@@ -246,12 +257,13 @@ local function walk_direct(humanoid,root,destination,current)
 end
 
 local function navigate()
+    if not session.active then return end
     cancel_navigation()
     local current=generation
     navigation_status="Finding "..settings.field
     task.spawn(function()
         local character=player.Character or player.CharacterAdded:Wait()
-        if current~=generation then return end
+        if current~=generation or not session.active then return end
         local humanoid=character:FindFirstChildOfClass("Humanoid")
         local root=character:FindFirstChild("HumanoidRootPart")
         if not humanoid or not root then
@@ -330,6 +342,7 @@ local function get_gathering_tool(character, humanoid)
     return nil
 end
 local function start_farming()
+    if not session.active then return end
     stop_farming()
     local farm_id=farm_generation
     farm_attempts=0
@@ -343,7 +356,7 @@ local function start_farming()
         farm_status="Walking to field"
         navigate()
         local deadline=os.clock()+35
-        while farm_id==farm_generation and os.clock()<deadline do
+        while farm_id==farm_generation and session.active and os.clock()<deadline do
             if navigation_status=="Destination reached" then break end
             if navigation_status:find("missing") or navigation_status:find("unavailable")
                 or navigation_status:find("not supported") or navigation_status:find("No BaseParts")
@@ -359,7 +372,7 @@ local function start_farming()
             return
         end
 
-        while farm_id==farm_generation and settings.farming do
+        while farm_id==farm_generation and settings.farming and session.active do
             character=player.Character
             humanoid=character and character:FindFirstChildOfClass("Humanoid")
             if not humanoid or humanoid.Health<=0 then
@@ -391,6 +404,8 @@ local shutdown_started=false
 local function stop_aries()
     if shutdown_started then return end
     shutdown_started=true
+    session.active=false
+    if shared_env.AriesSession==session then shared_env.AriesSession=nil end
 
     -- Invalidate running movement/farming coroutines before removing the interface.
     for key,value in pairs(settings) do
@@ -410,6 +425,7 @@ local function stop_aries()
     farm_status="Stopped"
     gui:Destroy()
 end
+session.stop=stop_aries
 stop_button.Activated:Connect(stop_aries)
 -- Persistent emergency shutdown remains visible even when the main window is hidden.
 local terminate_button=make("TextButton",gui,{
@@ -437,59 +453,76 @@ local function stop_hive_claim()
     hive_status="Stopped"
 end
 local function find_hive_destination(root)
-    local best_part,best_prompt,best_score
+    -- Only a visible, enabled CLAIM HIVE prompt is sufficiently clear evidence
+    -- that a hive might be available. Never select arbitrary honeycomb geometry.
+    local best_part,best_prompt,best_distance
+    local checked=0
     for _,item in ipairs(workspace:GetDescendants()) do
-        if item:IsA("BasePart") then
-            local name=item.Name:lower()
-            local ancestry=""
-            local ancestor=item.Parent
-            for _=1,4 do
-                if not ancestor or ancestor==workspace then break end
-                ancestry=ancestry.." "..ancestor.Name:lower()
-                ancestor=ancestor.Parent
-            end
-            local related=(name.." "..ancestry)
-            local is_hive=related:find("hive") or related:find("honeycomb")
-            local is_claim=(name:find("claim") or name:find("pad") or name:find("platform"))
-            local prompt=item:FindFirstChildWhichIsA("ProximityPrompt")
-            local prompt_is_claim=prompt and
-                ((prompt.ActionText.." "..prompt.ObjectText):lower():find("claim"))
-            if is_hive or prompt_is_claim then
-                local distance=(root.Position-item.Position).Magnitude
-                local score=-(distance/10)
-                if is_claim and is_hive then score+=120 end
-                if prompt_is_claim then score+=150 end
-                if name:find("honeycomb") then score-=100 end
-                if item.CanCollide then score+=15 end
-                if item.Size.X>=3 and item.Size.Z>=3 then score+=15 end
-                if not best_score or score>best_score then
-                    best_score=score
-                    best_part=item
-                    best_prompt=prompt_is_claim and prompt or nil
+        if item:IsA("ProximityPrompt") and item.Enabled then
+            local action=(item.ActionText or ""):lower()
+            local caption=(item.ObjectText or ""):lower()
+            local parent=item.Parent
+            local parent_name=parent and parent.Name:lower() or ""
+            local context=action.." "..caption.." "..parent_name
+            if action:find("claim") and
+                (context:find("hive") or context:find("honeycomb")) then
+                checked+=1
+                local part=parent and (parent:IsA("BasePart") and parent
+                    or parent:FindFirstAncestorWhichIsA("BasePart"))
+                if not part and parent and parent:IsA("Model") then
+                    part=parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart",true)
+                end
+                if part then
+                    -- Reject occupied prompts when ownership metadata is visible.
+                    local occupied=false
+                    local scope=parent
+                    for _=1,3 do
+                        if not scope then break end
+                        local owner=scope:FindFirstChild("Owner") or scope:FindFirstChild("ClaimedBy")
+                        if owner and ((owner:IsA("ObjectValue") and owner.Value~=nil)
+                            or (owner:IsA("StringValue") and owner.Value~="")
+                            or (owner:IsA("IntValue") and owner.Value~=0)) then
+                            occupied=true
+                            break
+                        end
+                        if scope:GetAttribute("Claimed")==true or scope:GetAttribute("Occupied")==true then
+                            occupied=true
+                            break
+                        end
+                        scope=scope.Parent
+                    end
+                    if not occupied then
+                        local distance=(root.Position-part.Position).Magnitude
+                        if not best_distance or distance<best_distance then
+                            best_part,best_prompt,best_distance=part,item,distance
+                        end
+                    end
                 end
             end
         end
     end
-    return best_part,best_prompt
+    return best_part,best_prompt,checked
 end
 
 local function claim_hive()
+    if not session.active then return end
     stop_hive_claim()
     local current=hive_generation
     hive_status="Finding available hive"
     task.spawn(function()
         local character=player.Character or player.CharacterAdded:Wait()
-        if current~=hive_generation then return end
+        if current~=hive_generation or not session.active then return end
         local humanoid=character:FindFirstChildOfClass("Humanoid")
         local root=character:FindFirstChild("HumanoidRootPart")
         if not humanoid or not root then hive_status="Character unavailable"; return end
-        local destination_part,prompt=find_hive_destination(root)
+        local destination_part,prompt,possible_prompts=find_hive_destination(root)
         if not destination_part then
-            hive_status="No hive object found"
+            hive_status="No verifiable unclaimed hive prompt ("..possible_prompts.." claim prompts)"
             return
         end
         hive_status=prompt and "Claim prompt found" or "Hive found; interaction unverified"
         -- Aim for the TOP CENTER of the claim platform, not the hive wall.
+        -- Move only when a valid claim prompt was found, and stop within range.
         local position=destination_part.Position+
             Vector3.new(0,destination_part.Size.Y/2+2.5,0)
         hive_status="Target: "..destination_part:GetFullName()
@@ -514,7 +547,7 @@ local function claim_hive()
         if horizontal_distance()>3.5 then
             hive_status="Stepping onto claim platform"
             local started=os.clock()
-            while current==hive_generation and os.clock()-started<9 do
+            while current==hive_generation and session.active and os.clock()-started<9 do
                 humanoid:MoveTo(position)
                 if horizontal_distance()<=3.5 then break end
                 task.wait(.35)
@@ -709,7 +742,7 @@ end)
 local started=os.clock()
 select_page("Dashboard")
 task.spawn(function()
-    while gui.Parent do
+    while gui.Parent and session.active do
         local seconds=math.floor(os.clock()-started)
         timer.Text=string.format("Session: %02d:%02d:%02d",
             math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
