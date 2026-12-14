@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.2",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.3",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -250,7 +250,7 @@ local function surface_at(point,params)
     return workspace:Raycast(point+Vector3.new(0,4,0),Vector3.new(0,-12,0),params)
 end
 
-local function field_destinations(target,character,root)
+local function field_destinations(target,character,root,entrance_first)
     local cf,size=zone_bounds(target)
     local points,seen={},{}
     local params=RaycastParams.new()
@@ -261,6 +261,7 @@ local function field_destinations(target,character,root)
     end
     params.FilterDescendantsInstances=excluded
     pcall(function() params.RespectCanCollide=true end)
+    params.CollisionGroup=root.CollisionGroup
     local function add_point(p)
         local key=math.floor(p.X+.5)..":"..math.floor(p.Y+.5)..":"..math.floor(p.Z+.5)
         if not seen[key] then seen[key]=true;table.insert(points,p) end
@@ -269,19 +270,36 @@ local function field_destinations(target,character,root)
         local p=cf:PointToWorldSpace(Vector3.new(x,0,z))
         local origin=Vector3.new(p.X,cf.Position.Y+size.Y/2+8,p.Z)
         local hit=workspace:Raycast(origin,Vector3.new(0,-math.max(28,size.Y+20),0),params)
-        -- Navigation mesh endpoints should be above a real floor, not on
-        -- the upper face of an invisible field-volume marker.
-        if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>.5 and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(12,size.Y/2+5) then
-            add_point(hit.Position+Vector3.new(0,1.5,0))
-            add_point(hit.Position+Vector3.new(0,3,0))
+        -- For entrance-first routes, require a real surface at field height.
+        if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>.5 and math.abs(hit.Position.Y-cf.Position.Y)<= (entrance_first and 5 or math.max(12,size.Y/2+5)) then
+            add_point(hit.Position+Vector3.new(0,2.5,0))
+            if not entrance_first then
+                add_point(hit.Position+Vector3.new(0,1.5,0))
+            end
         end
-        add_point(Vector3.new(p.X,cf.Position.Y,p.Z))
-        add_point(Vector3.new(p.X,cf.Position.Y-size.Y/2+2.5,p.Z))
+        if not entrance_first then
+            add_point(Vector3.new(p.X,cf.Position.Y,p.Z))
+            add_point(Vector3.new(p.X,cf.Position.Y-size.Y/2+2.5,p.Z))
+        end
     end
-    sample(0,0)
-    local dx,dz=size.X*.30,size.Z*.30
-    sample(dx,0);sample(-dx,0);sample(0,dz);sample(0,-dz)
-    sample(dx,dz);sample(dx,-dz);sample(-dx,dz);sample(-dx,-dz)
+    if entrance_first then
+        local dx,dz=size.X*.43,size.Z*.43
+        for _,fraction in ipairs({-.65,0,.65}) do
+            sample(dx,dz*fraction)
+            sample(-dx,dz*fraction)
+            sample(dx*fraction,dz)
+            sample(dx*fraction,-dz)
+        end
+        sample(0,0)
+        table.sort(points,function(a,b)
+            return (a-root.Position).Magnitude<(b-root.Position).Magnitude
+        end)
+    else
+        sample(0,0)
+        local dx,dz=size.X*.30,size.Z*.30
+        sample(dx,0);sample(-dx,0);sample(0,dz);sample(0,-dz)
+        sample(dx,dz);sample(dx,-dz);sample(-dx,dz);sample(-dx,-dz)
+    end
     return points,cf,size
 end
 
@@ -727,7 +745,7 @@ local function stage_checkpoints(target,character,root)
     for _,object in ipairs(workspace:GetDescendants()) do
         if object:IsA("Model") or object:IsA("BasePart") then
             local n=normalize_name(object.Name)
-            if n:match("^%d+beegate$") or n:match("^beegate%d+$") or n:match("^gate%d+$") then
+            if n:match("^%d+beegate$") or n:match("^beegate%d+$") or n:match("^gate%d+$") or n=="honeybeegate" then
                 local cf,size=zone_bounds(object)
                 if math.max(size.X,size.Z)<100 then
                     local base=cf.Position-Vector3.new(0,size.Y/2,0)
@@ -859,7 +877,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
     return inside(),"Checkpoint stage limit reached"
 end
 
--- Discover sloped blue walking surfaces and named ramp geometry.
+-- Discover walkable slopes of any color and named ramp geometry.
 -- Use real raycast hits to trace an uphill centerline, not model pivots.
 local function discover_ramps(humanoid,root)
     local ramps={}
@@ -867,10 +885,10 @@ local function discover_ramps(humanoid,root)
     for _,part in ipairs(workspace:GetDescendants()) do
         if part:IsA("BasePart") and part.CanCollide and not decorative_surface(part) then
             local name=normalize_name(part.Name)
-            local color=part.Color
-            local blue=color.B>color.R*1.12 and color.B>color.G*1.04
-            local inclined=math.abs(part.CFrame.UpVector.Y)<.97 or part:IsA("WedgePart")
-            if (name:find("ramp",1,true) or (blue and inclined)) and
+            local parent_name=part.Parent and normalize_name(part.Parent.Name) or ""
+            local inclined=math.abs(part.CFrame.UpVector.Y)<.985 or part:IsA("WedgePart") or part:IsA("CornerWedgePart")
+            if (name:find("ramp",1,true) or name:find("slope",1,true)
+                or parent_name:find("ramp",1,true) or parent_name:find("slope",1,true) or inclined) and
                 math.max(part.Size.X,part.Size.Z)>=8 and (part.Position-root.Position).Magnitude<700 then
                 -- Try both local horizontal axes, accepting only a continuous slope.
                 for _,axis in ipairs({"X","Z"}) do
@@ -918,33 +936,48 @@ local function discover_ramps(humanoid,root)
     return ramps
 end
 
-local function climb_ramps(humanoid,root,cf,current)
+local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
     local ramps=discover_ramps(humanoid,root)
-    local used={}
+    local used=visited or {}
     local params=ground_params(humanoid.Parent,root)
     local floor=surface_at(root.Position,params)
     local root_height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
     local climbed=0
     for _=1,5 do
         if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        if root.Position.Y>=cf.Position.Y-7 then return climbed>0,"Reached target elevation" end
+        if not bidirectional and root.Position.Y>=cf.Position.Y-7 then return climbed>0,"Reached target elevation" end
         local candidates={}
         for _,ramp in ipairs(ramps) do
-            local d=ramp.low-root.Position
-            if not used[ramp.part] and math.abs(d.Y+root_height)<=15 and d.Magnitude<230
-                and ramp.high.Y+root_height>root.Position.Y+1.5
-                and ramp.high.Y<=cf.Position.Y+8 then
-                table.insert(candidates,{ramp=ramp,score=d.Magnitude+
-                    (ramp.high-cf.Position).Magnitude*.18})
+            if not used[ramp.part] then
+                local function consider(entry,exit,reverse)
+                    local start=entry+Vector3.new(0,root_height,0)
+                    local finish=exit+Vector3.new(0,root_height,0)
+                    local d=start-root.Position
+                    local elevation_gain=math.abs(root.Position.Y-cf.Position.Y)-math.abs(finish.Y-cf.Position.Y)
+                    local distance_gain=(root.Position-cf.Position).Magnitude-(finish-cf.Position).Magnitude
+                    local useful
+                    if bidirectional then
+                        useful=elevation_gain>1.5 or (distance_gain>12 and math.abs(finish.Y-cf.Position.Y)<18)
+                    else
+                        useful=finish.Y>root.Position.Y+1.5 and exit.Y<=cf.Position.Y+8
+                    end
+                    if useful and math.abs(d.Y)<=15 and d.Magnitude<230 then
+                        table.insert(candidates,{ramp=ramp,entry=entry,reverse=reverse,
+                            score=d.Magnitude+(finish-cf.Position).Magnitude*.30-elevation_gain*.65})
+                    end
+                end
+                consider(ramp.low,ramp.high,false)
+                if bidirectional then consider(ramp.high,ramp.low,true) end
             end
         end
         table.sort(candidates,function(a,b) return a.score<b.score end)
         local advanced=false
         for i=1,math.min(#candidates,4) do
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            local ramp=candidates[i].ramp
+            local candidate=candidates[i]
+            local ramp=candidate.ramp
             used[ramp.part]=true
-            local entrance=ramp.low+Vector3.new(0,root_height,0)
+            local entrance=candidate.entry+Vector3.new(0,root_height,0)
             navigation_status="Approaching ramp"
             navigation_detail=ramp.part:GetFullName()
             local reached=(root.Position-entrance).Magnitude<=4 or stage_native(humanoid,root,entrance,current)
@@ -953,18 +986,23 @@ local function climb_ramps(humanoid,root,cf,current)
             end
             if reached and navigation_active(current,humanoid) and (root.Position-entrance).Magnitude<=6 then
                 local complete=true
-                for index,p in ipairs(ramp.points) do
+                for index=1,#ramp.points do
                     if not navigation_active(current,humanoid) then return false,"Cancelled" end
+                    local p=ramp.points[candidate.reverse and (#ramp.points-index+1) or index]
                     local hit=surface_at(p,params)
                     if not hit or hit.Instance~=ramp.part then complete=false;break end
-                    navigation_status="Climbing ramp "..index.."/"..#ramp.points
+                    navigation_status=(candidate.reverse and "Descending ramp " or "Climbing ramp ")..index.."/"..#ramp.points
                     navigation_detail=ramp.part:GetFullName()
                     humanoid.Jump=false
                     if not walk_segment(humanoid,root,p+Vector3.new(0,root_height,0),current,5,nil,2) then
                         complete=false;break
                     end
                 end
-                if complete then climbed+=1;advanced=true;break end
+                if complete then
+                    climbed+=1;advanced=true
+                    if bidirectional then return true,"Ramp traversed: "..ramp.part:GetFullName() end
+                    break
+                end
             end
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
             humanoid:MoveTo(root.Position)
@@ -972,6 +1010,71 @@ local function climb_ramps(humanoid,root,cf,current)
         if not advanced then break end
     end
     return climbed>0,"Ramp scan: "..#ramps.." candidates; "..climbed.." climbed"
+end
+
+-- Rose is in the 15-bee zone, but the final approach can require a
+-- different slope from the main blue uphill route. Replan at every landing.
+local function rose_approach(humanoid,root,target,cf,size,current)
+    local function inside()
+        local p=cf:PointToObjectSpace(root.Position)
+        local params=ground_params(humanoid.Parent,root)
+        local hit=workspace:Raycast(root.Position,Vector3.new(0,-8,0),params)
+        return math.abs(p.X)<=size.X*.49 and math.abs(p.Z)<=size.Z*.49
+            and math.abs(p.Y)<=6 and hit~=nil and not decorative_surface(hit.Instance)
+            and math.abs(hit.Position.Y-cf.Position.Y)<=5
+            and humanoid.FloorMaterial~=Enum.Material.Air
+    end
+    local gate_visited={}
+    local ramp_visited={}
+    local last_reason="No reachable Rose entrance"
+    for stage=1,5 do
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        if inside() then return true,"Rose Field reached" end
+        local points=field_destinations(target,humanoid.Parent,root,true)
+        for index,point in ipairs(points) do
+            if not navigation_active(current,humanoid) then return false,"Cancelled" end
+            navigation_status="Rose entrance "..index.."/"..#points
+            navigation_detail="Trying a grounded field entrance"
+            if stage_native(humanoid,root,point,current) and inside() then
+                return true,"Rose Field reached through entrance "..index
+            end
+        end
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        -- If below the 15-bee area, try the actual gate approaches first.
+        local advanced=false
+        if root.Position.Y<cf.Position.Y-12 then
+            local gates={}
+            for _,cp in ipairs(stage_checkpoints(target,humanoid.Parent,root)) do
+                local n=normalize_name(cp.name)
+                if (n:find("15beegate",1,true) or n:find("honeybeegate",1,true)
+                    or n:find("beegate15",1,true) or n:find("gate15",1,true))
+                    and not gate_visited[cp.key] and (cp.p-root.Position).Magnitude>6 then
+                    table.insert(gates,cp)
+                end
+            end
+            table.sort(gates,function(a,b)
+                return (a.p-root.Position).Magnitude<(b.p-root.Position).Magnitude
+            end)
+            for i=1,math.min(#gates,4) do
+                if not navigation_active(current,humanoid) then return false,"Cancelled" end
+                local cp=gates[i]
+                gate_visited[cp.key]=true
+                navigation_status="Rose route: 15-bee gate"
+                navigation_detail=cp.name
+                if stage_native(humanoid,root,cp.p,current) then advanced=true;break end
+            end
+        end
+        if not advanced then
+            local before=root.Position
+            navigation_status="Rose route: scanning slopes"
+            local climbed,reason=climb_ramps(humanoid,root,cf,current,true,ramp_visited)
+            if not navigation_active(current,humanoid) then return false,"Cancelled" end
+            last_reason=reason
+            advanced=climbed and (root.Position-before).Magnitude>3
+        end
+        if not advanced then break end
+    end
+    return inside(),last_reason
 end
 
 local function navigate()
@@ -997,9 +1100,21 @@ local function navigate()
             end
             local target,target_error=selected_field_target(root,field_name)
             if not target then navigation_status=target_error or "Field target unavailable";return end
-            local points,cf,size=field_destinations(target,character,root)
+            local is_rose=field_name=="Rose Field"
+            local points,cf,size=field_destinations(target,character,root,is_rose)
             local ramp_report=""
-            if cf.Position.Y-root.Position.Y>15 then
+            if is_rose then
+                local reached,reason=rose_approach(humanoid,root,target,cf,size,current)
+                if not navigation_active(current,humanoid) then return end
+                if reached then
+                    humanoid:MoveTo(root.Position)
+                    navigation_status="Destination reached"
+                    navigation_detail=reason
+                    return
+                end
+                ramp_report=reason
+                points,cf,size=field_destinations(target,character,root,true)
+            elseif cf.Position.Y-root.Position.Y>15 then
                 navigation_status="Scanning uphill ramps"
                 local _,reason=climb_ramps(humanoid,root,cf,current)
                 if not navigation_active(current,humanoid) then return end
@@ -1035,8 +1150,9 @@ local function navigate()
                     return
                 end
                 attempts+=1
-                if attempts>8 then break end
-                navigation_status="Planning route "..attempts.."/"..math.min(#points,8)
+                local max_attempts=is_rose and 13 or 8
+                if attempts>max_attempts then break end
+                navigation_status="Planning route "..attempts.."/"..math.min(#points,max_attempts)
                 local path=PathfindingService:CreatePath({
                     AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4
                 })
