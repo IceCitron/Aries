@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.8",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v3.9",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -322,10 +322,11 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current)
+local function approach_field(humanoid,root,cf,size,current,budget)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
+    budget=budget or 55
     local height_limit=math.max(7,size.Y/2+4)
     local function inside(p)
         local q=cf:PointToObjectSpace(p)
@@ -342,8 +343,8 @@ local function approach_field(humanoid,root,cf,size,current)
     if not start_hit or start_hit.Normal.Y<.5 then return false,"No floor below character" end
     local root_height=math.clamp(root.Position.Y-start_hit.Position.Y,2,4.5)
     local function floor_at(x,z,reference_y)
-        local hit=workspace:Raycast(Vector3.new(x,reference_y+3,z),Vector3.new(0,-6,0),params)
-        if not hit or hit.Normal.Y<.60 or math.abs(hit.Position.Y-reference_y)>2 then return nil end
+        local hit=workspace:Raycast(Vector3.new(x,reference_y+4,z),Vector3.new(0,-8,0),params)
+        if not hit or hit.Normal.Y<.55 or math.abs(hit.Position.Y-reference_y)>3.25 then return nil end
         return hit.Position
     end
     local gravity=workspace.Gravity
@@ -420,7 +421,7 @@ local function approach_field(humanoid,root,cf,size,current)
         local goal
         local limit_x=math.abs(center.X-origin.X)+math.max(45,size.X/2+15)
         local limit_z=math.abs(center.Z-origin.Z)+math.max(45,size.Z/2+15)
-        local deadline=os.clock()+10
+        local deadline=math.min(os.clock()+10,started+budget)
         while #open>0 and expanded<1200 and os.clock()<deadline do
             if not navigation_active(current,humanoid) then return nil,"Cancelled" end
             local index=1
@@ -471,7 +472,7 @@ local function approach_field(humanoid,root,cf,size,current)
         return route
     end
     for attempt=1,3 do
-        if not navigation_active(current,humanoid) or os.clock()-started>55 then break end
+        if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
         local floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
         if not floor then return false,"Floor unavailable" end
         local route,reason=plan(floor.Position)
@@ -479,7 +480,7 @@ local function approach_field(humanoid,root,cf,size,current)
         local failed=false
         for index,node in ipairs(route) do
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            if os.clock()-started>55 then return false,"Detour timed out" end
+            if os.clock()-started>budget then return false,"Detour timed out" end
             local actual_floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
             local clear=actual_floor and ((node.jump and clear_jump(actual_floor.Position,node.p)) or
                 (not node.jump and clear_edge(actual_floor.Position,node.p)))
@@ -583,6 +584,151 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     return false,"Cannon landing not confirmed"
 end
 
+-- Multi-stage navigation: resolve live zone geometry and gate approaches.
+-- Never alter gate properties, unlocks, collisions, or character physics.
+local function stage_checkpoints(target,character,root)
+    local checkpoints,seen={},{}
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances={character}
+    params.RespectCanCollide=true
+    params.CollisionGroup=root.CollisionGroup
+    local function add(name,p)
+        local key=math.floor(p.X/5+.5)..":"..math.floor(p.Y/4+.5)..":"..math.floor(p.Z/5+.5)
+        if seen[key] then return end
+        seen[key]=true
+        table.insert(checkpoints,{name=name,p=p,key=key})
+    end
+    local function sample(name,p,height)
+        local hit=workspace:Raycast(p+Vector3.new(0,height,0),Vector3.new(0,-(height+18),0),params)
+        if hit and hit.Normal.Y>=.55 then
+            add(name,hit.Position+Vector3.new(0,2.5,0))
+        end
+    end
+    local zones=workspace:FindFirstChild("FlowerZones")
+    if zones then
+        for _,zone in ipairs(zones:GetChildren()) do
+            if zone~=target and (zone:IsA("BasePart") or zone:IsA("Model")) then
+                local cf,size=zone_bounds(zone)
+                sample(zone.Name,cf.Position,math.max(6,size.Y/2+3))
+                for _,v in ipairs({Vector3.new(.35,0,0),Vector3.new(-.35,0,0),Vector3.new(0,0,.35),Vector3.new(0,0,-.35)}) do
+                    sample(zone.Name.." entrance",cf:PointToWorldSpace(Vector3.new(v.X*size.X,0,v.Z*size.Z)),math.max(6,size.Y/2+3))
+                end
+            end
+        end
+    end
+    -- Recognize named gate containers, sampling BOTH approach sides rather
+    -- than using the center of the barrier as the movement destination.
+    for _,object in ipairs(workspace:GetDescendants()) do
+        if object:IsA("Model") or object:IsA("BasePart") then
+            local n=normalize_name(object.Name)
+            if n:match("^%d+beegate$") or n:match("^beegate%d+$") or n:match("^gate%d+$") then
+                local cf,size=zone_bounds(object)
+                if math.max(size.X,size.Z)<100 then
+                    local base=cf.Position-Vector3.new(0,size.Y/2,0)
+                    for _,v in ipairs({Vector3.new(1,0,0),Vector3.new(-1,0,0),Vector3.new(0,0,1),Vector3.new(0,0,-1)}) do
+                        local extent=v.X~=0 and size.X/2 or size.Z/2
+                        local d=cf:VectorToWorldSpace(v*(extent+5))
+                        sample(object.Name.." approach",base+Vector3.new(d.X,0,d.Z),8)
+                    end
+                end
+            end
+        end
+    end
+    return checkpoints
+end
+
+local function stage_native(humanoid,root,point,current)
+    if not navigation_active(current,humanoid) then return false end
+    if at_position(root,point,4) then return true end
+    local path=PathfindingService:CreatePath({
+        AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4
+    })
+    local ok=pcall(function() path:ComputeAsync(root.Position,point) end)
+    if not navigation_active(current,humanoid) then return false end
+    if ok and path.Status==Enum.PathStatus.Success then
+        return follow_field_path(path,humanoid,root,point,current)
+    end
+    return false
+end
+
+local function navigate_stages(humanoid,root,target,points,cf,size,current)
+    local checkpoints=stage_checkpoints(target,humanoid.Parent,root)
+    local visited={}
+    local final=cf.Position
+    local deadline=os.clock()+105
+    local function distance(p)
+        local d=p-final
+        return Vector2.new(d.X,d.Z).Magnitude+math.abs(d.Y)*2
+    end
+    local function inside()
+        local q=cf:PointToObjectSpace(root.Position)
+        return math.abs(q.X)<=math.max(2,size.X*.46)
+            and math.abs(q.Z)<=math.max(2,size.Z*.46)
+            and math.abs(q.Y)<=math.max(7,size.Y/2+4)
+    end
+    for stage=1,6 do
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        if os.clock()>deadline then return false,"Stage time limit reached" end
+        if inside() then return true,"Reached field through checkpoints" end
+        -- Re-test the actual destination from every intermediate landing.
+        for i=1,math.min(#points,4) do
+            if not navigation_active(current,humanoid) or os.clock()>deadline then break end
+            navigation_status="Stage "..stage..": testing field route"
+            if stage_native(humanoid,root,points[i],current) and inside() then
+                return true,"Reached field through checkpoints"
+            end
+        end
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        local current_pos=root.Position
+        local remaining=distance(current_pos)
+        local ranked={}
+        for _,cp in ipairs(checkpoints) do
+            local delta=cp.p-current_pos
+            local horizontal=Vector2.new(delta.X,delta.Z).Magnitude
+            local progress=remaining-distance(cp.p)
+            local vertical_gain=math.abs(current_pos.Y-final.Y)-math.abs(cp.p.Y-final.Y)
+            if not visited[cp.key] and horizontal>=12 and horizontal<=185
+                and math.abs(delta.Y)<=34 and (progress>5 or vertical_gain>6) then
+                table.insert(ranked,{cp=cp,score=distance(cp.p)+horizontal*.25+math.abs(delta.Y)*.25})
+            end
+        end
+        table.sort(ranked,function(a,b) return a.score<b.score end)
+        local advanced=false
+        local fallback={}
+        for i=1,math.min(#ranked,5) do
+            if not navigation_active(current,humanoid) or os.clock()>deadline then break end
+            local cp=ranked[i].cp
+            navigation_status="Stage "..stage..": "..cp.name
+            navigation_detail="Testing checkpoint "..i.."/"..math.min(#ranked,5).." | "..math.floor((root.Position-cp.p).Magnitude).." studs"
+            if stage_native(humanoid,root,cp.p,current) and at_position(root,cp.p,5) then
+                visited[cp.key]=true
+                advanced=true
+                break
+            end
+            if not navigation_active(current,humanoid) then return false,"Cancelled" end
+            humanoid:MoveTo(root.Position)
+            if (root.Position-cp.p).Magnitude<=115 then table.insert(fallback,cp) end
+        end
+        if not advanced then
+            for i=1,math.min(#fallback,2) do
+                if not navigation_active(current,humanoid) or os.clock()>deadline then break end
+                local cp=fallback[i]
+                navigation_status="Stage "..stage..": local detour to "..cp.name
+                local reached=approach_field(humanoid,root,CFrame.new(cp.p),Vector3.new(10,2,10),current,math.min(22,math.max(1,deadline-os.clock())))
+                visited[cp.key]=true
+                if reached and at_position(root,cp.p,6) then advanced=true;break end
+                if not navigation_active(current,humanoid) then return false,"Cancelled" end
+                humanoid:MoveTo(root.Position)
+            end
+        end
+        if not advanced then
+            return false,"No reachable intermediate checkpoint ("..#ranked.." nearby candidates, "..#checkpoints.." detected)"
+        end
+    end
+    return inside(),"Checkpoint stage limit reached"
+end
+
 local function navigate()
     if not session.active then return end
     stop_hive_claim()
@@ -663,12 +809,26 @@ local function navigate()
                 task.wait(.12)
             end
             if navigation_active(current,humanoid) then
-                navigation_detail=info.."\nPath: "..last_reason.." | Searching collision-free detour"
+                local stage_reason=""
+                local delta=root.Position-cf.Position
+                if math.abs(delta.Y)>12 or Vector2.new(delta.X,delta.Z).Magnitude>140 then
+                    navigation_status="Planning intermediate checkpoints"
+                    local reached,reason=navigate_stages(humanoid,root,target,points,cf,size,current)
+                    if not navigation_active(current,humanoid) then return end
+                    if reached then
+                        humanoid:MoveTo(root.Position)
+                        navigation_status="Destination reached"
+                        navigation_detail=reason
+                        return
+                    end
+                    stage_reason=reason.." | "
+                end
+                navigation_detail=info.."\nPath: "..last_reason.." | "..stage_reason.."Searching collision-free detour"
                 local reached,reason=approach_field(humanoid,root,cf,size,current)
                 if not navigation_active(current,humanoid) then return end
                 humanoid:MoveTo(root.Position)
                 navigation_status=reached and "Destination reached" or ("No reachable path: "..field_name)
-                navigation_detail=info.."\nPath: "..last_reason.." | "..reason
+                navigation_detail=info.."\nPath: "..last_reason.." | "..stage_reason..reason
             end
         end)
         if not ok and current==generation and session.active then
@@ -712,7 +872,7 @@ local function start_farming()
         -- Navigate once, then operate the equipped collector tool.
         farm_status="Walking to field"
         navigate()
-        local deadline=os.clock()+165
+        local deadline=os.clock()+260
         while farm_id==farm_generation and session.active and os.clock()<deadline do
             if navigation_status=="Destination reached" then break end
             if navigation_status:find("missing") or navigation_status:find("unavailable")
@@ -1212,7 +1372,7 @@ rounded(walk_button,8)
 local nav_card,nav_live=card(farming,"Navigation: Idle",64)
 nav_card.LayoutOrder=-79
 nav_live.TextWrapped=true
-local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",132)
+local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",168)
 detail_card.LayoutOrder=-78
 nav_detail_live.TextWrapped=true
 nav_detail_live.TextSize=12
