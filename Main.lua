@@ -4173,6 +4173,172 @@ do
         end
     end)
 end
+-- Diagnostics UI and independent read-only sampler.
+do
+    local D=session.diagnostics
+    local page=new_page("Diagnostics")
+    local ui={}
+    function D.snapshot()
+        local character=player.Character
+        local root=character and character:FindFirstChild("HumanoidRootPart")
+        local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+        local pollen,capacity,honey=backpack_stats()
+        local P=planter_service
+        local plants={}
+        for i,m in ipairs(P.rows or {}) do
+            if i>20 then break end
+            plants[#plants+1]={kind=m.kind,field=m.field,growth=m.growth,actor_available=m.actor~=nil,position=D.vec(m.pos)}
+        end
+        local options=config_store.settings_snapshot()
+        options.farming=settings.farming
+        options.planters=settings.planters
+        options.planter_travel=settings.planter_travel
+        options.dig_test=settings.dig_test
+        return {
+            field=settings.field,options=options,menu_visible=main.Visible,
+            navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
+                plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
+            farm={status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
+                queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
+                facing=facing.status,orientation_controller=facing.gyro~=nil},
+            hive={status=hive_status,claiming=session.hive_claim_active==true},
+            planters={status=P.status,scan=P.scan_detail,uncertain=P.uncertain,rows=plants,inventory_pending=P.inventory_pending==true,
+                inventory_wait=P.inventory_pending and math.round(os.clock()-(P.inventory_started or os.clock())) or nil,inventory_available=P.inventory_data~=nil,
+                job_running=P.running~=nil,next_check_s=math.max(0,math.round(P.next_check-os.clock())),farm_seconds=P.farm_seconds,placed=P.placed,harvested=P.harvested},
+            stats={pollen=pollen,capacity=capacity,honey=honey},
+            character=root and humanoid and {position=D.vec(root.Position),velocity=D.vec(root.AssemblyLinearVelocity),move_direction=D.vec(humanoid.MoveDirection),
+                move_goal=D.vec(humanoid.WalkToPoint),walk_speed=humanoid.WalkSpeed,health=humanoid.Health,state=humanoid:GetState().Name,
+                floor=humanoid.FloorMaterial.Name,anchored=root.Anchored,auto_rotate=humanoid.AutoRotate,sitting=humanoid.Sit} or {available=false}
+        }
+    end
+    local _,intro=card(page,"Local diagnostic recording starts automatically. Reproduce a problem with the menu hidden, then return here to save a report. Nothing is uploaded automatically.",96)
+    intro.TextSize=11
+    local _,summary=card(page,"Recording...",72)
+    ui.summary=summary
+    local function button(text,callback)
+        local b=make("TextButton",page,{Size=UDim2.new(1,-6,0,38),Text=text,Font=Enum.Font.GothamMedium,TextSize=12,
+            TextWrapped=true,TextColor3=colors.text,BackgroundColor3=colors.card,AutoButtonColor=false,BorderSizePixel=0})
+        rounded(b,8)
+        make("UIStroke",b,{Color=colors.border,Thickness=1})
+        b.Activated:Connect(function()
+            local ok,err=pcall(callback)
+            if not ok then ui.result.Text="Diagnostic action failed: "..tostring(err):sub(1,100) end
+        end)
+        return b
+    end
+    local _,result=card(page,"Report not exported. Save a JSON file or copy the report.",76)
+    ui.result=result
+    result.TextSize=11
+    ui.pause=button("Pause recording",function()
+        if D.enabled then D.record("session","paused",{});D.enabled=false
+        else D.enabled=true;D.record("session","resumed",{}) end
+        ui.pause.Text=D.enabled and "Pause recording" or "Resume recording"
+        result.Text=D.enabled and "Recording resumed." or "Recording paused. Existing events retained."
+    end)
+    button("Mark current problem",function()
+        if not D.enabled then result.Text="Resume recording before marking a problem.";return end
+        D.record("session","problem_marker",D.snapshot())
+        result.Text="Problem marked with current subsystem state."
+    end)
+    button("Save JSON report",function()
+        if type(writefile)~="function" then result.Text="File export unavailable. Use Copy report or Prepare text export.";return end
+        local raw=D.report()
+        D.exports+=1
+        local filename="Aries_diagnostics_"..os.date("!%Y%m%d_%H%M%S").."_"..D.exports..".json"
+        writefile(filename,raw)
+        if type(readfile)=="function" then
+            local ok,check=pcall(readfile,filename)
+            if not ok or check~=raw then result.Text="File write returned, but readback could not be verified: "..filename;return end
+        end
+        result.Text="Saved "..filename.." ("..#raw.." bytes). Upload this file to the chat."
+    end)
+    button("Copy JSON report",function()
+        local copy=type(setclipboard)=="function" and setclipboard or (type(toclipboard)=="function" and toclipboard or nil)
+        if not copy then result.Text="Clipboard API unavailable. Use Save JSON or Prepare text export.";return end
+        local raw=D.report()
+        copy(raw)
+        result.Text="Copied JSON report ("..#raw.." bytes). Paste it into the chat or save it as a .json file."
+    end)
+    local function show_chunk()
+        local raw=ui.raw
+        if not raw then return end
+        local total=math.max(1,math.ceil(#raw/5000))
+        ui.chunk=math.clamp(ui.chunk or 1,1,total)
+        ui.text.Text=raw:sub((ui.chunk-1)*5000+1,ui.chunk*5000)
+        result.Text="Text export chunk "..ui.chunk.."/"..total..". Copy each chunk in order without adding characters."
+    end
+    button("Prepare text export (manual fallback)",function()
+        ui.raw=D.report()
+        ui.chunk=1
+        ui.text.Visible=true
+        ui.next.Visible=true
+        ui.previous.Visible=true
+        show_chunk()
+    end)
+    ui.previous=button("Previous text chunk",function()
+        if ui.raw then ui.chunk-=1;show_chunk() end
+    end)
+    ui.next=button("Next text chunk",function()
+        if ui.raw then ui.chunk+=1;show_chunk() end
+    end)
+    ui.previous.Visible=false
+    ui.next.Visible=false
+    ui.text=make("TextBox",page,{Size=UDim2.new(1,-6,0,240),Text="",Font=Enum.Font.Code,TextSize=10,
+        TextColor3=colors.text,BackgroundColor3=colors.card,TextWrapped=true,MultiLine=true,ClearTextOnFocus=false,
+        TextEditable=true,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,Visible=false})
+    rounded(ui.text,8)
+    button("Clear recorded events",function()
+        if not ui.confirm_clear or os.clock()>ui.confirm_clear then
+            ui.confirm_clear=os.clock()+5
+            result.Text="Press Clear recorded events again within 5 seconds to confirm."
+            return
+        end
+        ui.confirm_clear=nil
+        D.reset()
+        ui.raw=nil;ui.text.Text="";ui.text.Visible=false;ui.next.Visible=false;ui.previous.Visible=false
+        result.Text="Diagnostic buffer cleared. Saved files are unchanged."
+    end)
+    local _,preview=card(page,"Recent events",210)
+    preview.TextSize=10
+    preview.Font=Enum.Font.Code
+    preview.TextYAlignment=Enum.TextYAlignment.Top
+    local last_state={}
+    local next_sample=0
+    task.spawn(function()
+        while session.active and gui.Parent do
+            local now=os.clock()
+            if D.enabled and now>=next_sample then
+                local ok,sample=pcall(D.snapshot)
+                if ok then
+                    local active=sample.navigation.busy or sample.navigation.warming or sample.farm.running or sample.hive.claiming or sample.farm.queued_after_claim
+                    next_sample=now+(active and 1 or 5)
+                    D.record("sample","state",sample)
+                    for _,name in ipairs({"navigation","farm","hive","planters"}) do
+                        local status=sample[name].status
+                        if status~=last_state[name] then
+                            D.record(name,"status",{status=status})
+                            last_state[name]=status
+                        end
+                    end
+                else
+                    next_sample=now+5
+                    D.record("error","sampler",{message=tostring(sample)})
+                end
+            end
+            if page.Visible and main.Visible then
+                summary.Text=(D.enabled and "RECORDING" or "PAUSED").." | "..D.count.."/"..D.capacity.." events\nOverwritten: "..D.dropped.." | Elapsed: "..math.floor(now-D.started).."s\nPlans: "..route_cache.stats.plans.." | Replans: "..route_cache.stats.replans.." | Stalls: "..route_cache.stats.stalls
+                local lines={"Recent events"}
+                for _,event in ipairs(D.events(9)) do
+                    local data=event.data or {}
+                    local detail=data.status or data.reason or data.method or data.source or ""
+                    lines[#lines+1]=string.format("%.1fs %s/%s %s",event.t,event.category,event.event,tostring(detail):sub(1,65))
+                end
+                preview.Text=table.concat(lines,"\n")
+            end
+            task.wait(.5)
+        end
+    end)
+end
 toggle(config,"Digging test","dig_test",function(enabled)
     if enabled then start_dig_test() else stop_dig_test() end
 end)
