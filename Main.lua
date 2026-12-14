@@ -126,7 +126,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.1",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.2",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -160,7 +160,7 @@ local function select_page(name)
     end
 end
 local function new_page(name)
-    local order=({Dashboard=1,Farming=2,Tokens=3,Hive=4,Quests=5,Settings=6,Config=7})[name] or 8
+    local order=({Dashboard=1,Farming=2,Tokens=3,Planters=4,Hive=5,Quests=6,Settings=7,Config=8})[name] or 8
     local tab=make("TextButton",nav,{
         LayoutOrder=order,Size=UDim2.new(1,-2,0,42),Text=name,TextSize=12,
         TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
@@ -2862,6 +2862,63 @@ local quests=new_page("Quests")
 local options=new_page("Settings")
 local hives=new_page("Hive")
 local config=new_page("Config")
+do
+    local planters=new_page("Planters")
+    -- Nectar field mapping and native icons from the public NectarTypes metadata.
+    -- Ant Field is not a selectable farming field.
+    local nectar_types={
+        {"Comforting","8137322789",{"Dandelion Field","Bamboo Field","Pine Tree Forest"}},
+        {"Motivating","8137317537",{"Mushroom Field","Spider Field","Stump Field","Rose Field"}},
+        {"Refreshing","8137318809",{"Blue Flower Field","Strawberry Field","Coconut Field"}},
+        {"Satisfying","8137320184",{"Sunflower Field","Pineapple Patch","Pumpkin Patch"}},
+        {"Invigorating","8137321630",{"Clover Field","Cactus Field","Mountain Top Field","Pepper Patch"}}
+    }
+    local _,current=card(planters,"Selected field nectar: —",48)
+    current.LayoutOrder=0
+    local heading=label(planters,"Nectar sources",UDim2.new(1,-6,0,25))
+    heading.TextColor3=colors.muted
+    heading.TextSize=12
+    local rows={}
+    for index,entry in ipairs(nectar_types) do
+        local frame,name=card(planters,entry[1].." Nectar",100)
+        name.Position=UDim2.fromOffset(60,7)
+        name.Size=UDim2.new(1,-72,0,24)
+        name.Font=Enum.Font.GothamBold
+        local icon=make("ImageLabel",frame,{
+            Position=UDim2.fromOffset(10,11),Size=UDim2.fromOffset(40,40),
+            BackgroundTransparency=1,Image="rbxassetid://"..entry[2],
+            ScaleType=Enum.ScaleType.Fit,Active=false
+        })
+        local fields=label(frame,table.concat(entry[3],", "),UDim2.new(1,-72,0,60))
+        fields.Position=UDim2.fromOffset(60,32)
+        fields.TextColor3=colors.muted
+        fields.TextSize=11
+        fields.TextWrapped=true
+        fields.TextYAlignment=Enum.TextYAlignment.Top
+        rows[index]={frame=frame,name=name,entry=entry}
+    end
+    local _,note=card(planters,"Nectar collection: manual",42)
+    note.TextColor3=colors.muted
+    note.TextSize=12
+    local function refresh()
+        local selected=nil
+        for _,row in ipairs(rows) do
+            local match=table.find(row.entry[3],settings.field)~=nil
+            row.name.Text=row.entry[1].." Nectar"..(match and "  *" or "")
+            local border=row.frame:FindFirstChildOfClass("UIStroke")
+            if border then border.Color=match and colors.accent or colors.border end
+            if match then selected=row.entry[1] end
+        end
+        current.Text=selected and ("Selected field: "..selected.." Nectar") or "Selected field nectar: unknown"
+    end
+    refresh()
+    task.spawn(function()
+        while session.active and gui.Parent do
+            if main.Visible and planters.Visible then refresh() end
+            task.wait(1)
+        end
+    end)
+end
 toggle(config,"Digging test","dig_test",function(enabled)
     if enabled then start_dig_test() else stop_dig_test() end
 end)
