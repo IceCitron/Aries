@@ -126,7 +126,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.0",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.1",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -208,8 +208,10 @@ local stop_hive_claim=function() end
 local generation=0
 local navigation_status="Idle"
 local navigation_detail="Select a field and tap Walk"
+local route_cache={entries={},busy=false,epoch=0,warming=false,stats={hits=0,prepared=0}}
 local function cancel_navigation()
     generation+=1
+    route_cache.busy=false
     local character=player.Character
     local humanoid=character and character:FindFirstChildOfClass("Humanoid")
     local root=character and character:FindFirstChild("HumanoidRootPart")
@@ -433,6 +435,96 @@ local function follow_field_path(path,humanoid,root,destination,current)
         end
     end
     return finish(at_position(root,destination,5))
+end
+
+-- Cached native paths are computation results only. The warm worker never
+-- issues movement, input, or game actions. Foreground navigation owns movement.
+do
+    local entries=route_cache.entries
+    local function dispose(entry,keep)
+        if entry.connection then entry.connection:Disconnect();entry.connection=nil end
+        if not keep then entry.path:Destroy() end
+    end
+    local function prune()
+        local now=os.clock()
+        for i=#entries,1,-1 do
+            local e=entries[i]
+            if e.blocked or now-e.created>180 or not e.target.Parent or e.character~=player.Character then
+                table.remove(entries,i);dispose(e,false)
+            end
+        end
+    end
+    function route_cache.clear()
+        route_cache.epoch+=1
+        for i=#entries,1,-1 do
+            dispose(entries[i],false)
+            entries[i]=nil
+        end
+        route_cache.stats.hits=0
+        route_cache.stats.prepared=0
+    end
+    function route_cache.store(path,origin,destination,target,character,jump,group)
+        if not session.active or not target.Parent or character~=player.Character then path:Destroy();return false end
+        prune()
+        for i=#entries,1,-1 do
+            local e=entries[i]
+            if e.target==target and e.jump==jump and e.group==group and (e.origin-origin).Magnitude<5 then
+                table.remove(entries,i);dispose(e,false)
+            end
+        end
+        local cf,size=zone_bounds(target)
+        local e={path=path,origin=origin,destination=destination,target=target,character=character,
+            jump=jump,group=group,created=os.clock(),target_cf=cf,target_size=size,blocked=false}
+        e.connection=path.Blocked:Connect(function() e.blocked=true end)
+        entries[#entries+1]=e
+        if #entries>10 then dispose(table.remove(entries,1),false) end
+        return true
+    end
+    local function compatible(e,target,character,root)
+        if e.target~=target or e.character~=character or e.jump~=settings.jump_routes
+            or e.group~=root.CollisionGroup or e.blocked then return false end
+        local cf,size=zone_bounds(target)
+        if (cf.Position-e.target_cf.Position).Magnitude>1 or (size-e.target_size).Magnitude>1
+            or cf.LookVector:Dot(e.target_cf.LookVector)<.995 or cf.UpVector:Dot(e.target_cf.UpVector)<.995 then return false end
+        local delta=e.origin-root.Position
+        return Vector2.new(delta.X,delta.Z).Magnitude<=5 and math.abs(delta.Y)<=2.5
+    end
+    function route_cache.has(target,character,root)
+        prune()
+        for _,e in ipairs(entries) do if compatible(e,target,character,root) then return true end end
+        return false
+    end
+    function route_cache.take(target,character,root,humanoid)
+        prune()
+        if humanoid.FloorMaterial==Enum.Material.Air then return nil end
+        local params=ground_params(character,root)
+        local best,best_distance
+        for i,e in ipairs(entries) do
+            if compatible(e,target,character,root) then
+                local delta=e.origin-root.Position
+                local distance=delta.Magnitude
+                -- Check the short connection from the live character to the
+                -- original route origin, including intermediate support.
+                local clear=true
+                local ground=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
+                if not ground or decorative_surface(ground.Instance) then clear=false end
+                if clear and distance>.5 then
+                    if workspace:Blockcast(CFrame.new(root.Position),Vector3.new(2.6,2.4,2.6),delta,params) then clear=false end
+                    for j=1,math.max(1,math.ceil(distance/1.5)) do
+                        local point=root.Position:Lerp(e.origin,j/math.max(1,math.ceil(distance/1.5)))
+                        local hit=workspace:Raycast(point+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
+                        if not hit or hit.Normal.Y<.55 or decorative_surface(hit.Instance)
+                            or math.abs(hit.Position.Y-ground.Position.Y)>2.5 then clear=false;break end
+                    end
+                end
+                if clear and (not best_distance or distance<best_distance) then best,best_distance=i,distance end
+            end
+        end
+        if not best then return nil end
+        local e=table.remove(entries,best)
+        dispose(e,true)
+        return e
+    end
 end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
@@ -1253,6 +1345,7 @@ local function navigate(target_override,label_override)
     stop_hive_claim()
     cancel_navigation()
     local current=generation
+    route_cache.busy=true
     local field_name=label_override or settings.field
     navigation_status="Finding "..field_name
     navigation_detail="Resolving field zone"
@@ -1290,6 +1383,20 @@ local function navigate(target_override,label_override)
                 navigation_detail=method.." | "..string.format("%.1fs",os.clock()-nav_started)
             end
             if not target_override and arrived() then done("Already inside field");return end
+            local cached=route_cache.take(target,character,root,humanoid)
+            if cached then
+                navigation_status="Following prepared route"
+                local reached=follow_field_path(cached.path,humanoid,root,cached.destination,current)
+                if not navigation_active(current,humanoid) then cached.path:Destroy();return end
+                if reached and (target_override or arrived()) then
+                    route_cache.stats.hits+=1
+                    route_cache.store(cached.path,cached.origin,cached.destination,target,character,cached.jump,cached.group)
+                    done("Cached route");return
+                end
+                cached.path:Destroy()
+                humanoid:MoveTo(root.Position)
+                points,cf,size=field_destinations(target,character,root,is_rose)
+            end
             if not is_rose and not target_override and math.abs(root.Position.Y-cf.Position.Y)>12 then
                 for i=1,math.min(#points,2) do
                     navigation_status="Testing direct uphill route "..i.."/"..math.min(#points,2)
@@ -1364,8 +1471,10 @@ local function navigate(target_override,label_override)
                 local path=PathfindingService:CreatePath({
                     AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4
                 })
+                local path_origin=root.Position
+                local path_jump=settings.jump_routes
                 local computed,compute_error=pcall(function()
-                    path:ComputeAsync(root.Position,destination)
+                    path:ComputeAsync(path_origin,destination)
                 end)
                 if not navigation_active(current,humanoid) then path:Destroy();return end
                 local reached=false
@@ -1375,14 +1484,12 @@ local function navigate(target_override,label_override)
                 else
                     last_reason=computed and path.Status.Name or tostring(compute_error):sub(1,100)
                 end
-                path:Destroy()
-                if not navigation_active(current,humanoid) then return end
+                if not navigation_active(current,humanoid) then path:Destroy();return end
                 if reached then
-                    humanoid:MoveTo(root.Position)
-                    navigation_status="Destination reached"
-                    navigation_detail=field_name
-                    return
+                    route_cache.store(path,path_origin,destination,target,character,path_jump,root.CollisionGroup)
+                    done("Native route");return
                 end
+                path:Destroy()
                 if not navigation_active(current,humanoid) then return end
                 humanoid:MoveTo(root.Position)
                 navigation_detail=info.."\nLast route: "..last_reason
@@ -1409,6 +1516,7 @@ local function navigate(target_override,label_override)
                 navigation_detail=info.."\nCurrent: "..vec(root.Position).."\n"..ramp_report.."\nPath: "..last_reason.." | "..reason.." | "..string.format("%.1fs",os.clock()-nav_started)
             end
         end)
+        if current==generation then route_cache.busy=false end
         if not ok and current==generation and session.active then
             cancel_navigation()
             navigation_status="Navigation error"
@@ -2087,6 +2195,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local last_gain=os.clock()
     local last_pollen,_,last_honey=backpack_stats()
     local next_status=0
+    local next_warm=0
     local consecutive_blocked=0
     local next_roam_retry=0
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
@@ -2096,6 +2205,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity then return "full","Backpack full" end
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
+        if settings.convert and now>=next_warm and route_cache.warm then
+            next_warm=now+12
+            route_cache.warm(id,character,root,"hive")
+        end
         -- Unknown capacity disables only the conversion decision, not digging.
         if (pollen and last_pollen and pollen~=last_pollen) or (honey and last_honey and honey>last_honey) then
             last_gain=now
@@ -2105,6 +2218,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if main.Visible then release_touch() end
         if now>=next_swing then
             local ok,method,new_hold=dig_once(character,humanoid)
+            if not farm_active(id) then return "failed","Stopped" end
             dig_method=method
             if new_hold then farm_attempts+=1 end
             next_swing=now+(ok and .25 or 1)
@@ -2467,6 +2581,62 @@ local function get_owned_hive()
     return nil
 end
 
+-- Prepare the next leg during an existing productive phase, one worker
+-- at a time. No background controller is allowed to move the character.
+function route_cache.warm(id,character,root,direction)
+    if route_cache.busy or route_cache.warming or not farm_active(id) or not root.Parent then return end
+    local humanoid=character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.FloorMaterial==Enum.Material.Air then return end
+    local field=settings.field
+    local target
+    if direction=="hive" then
+        local hive=get_owned_hive()
+        target=hive and hive_claim_pad(hive)
+    else
+        target=selected_field_target(root,field)
+    end
+    if not target or not target.Parent or route_cache.has(target,character,root) then return end
+    local epoch=route_cache.epoch
+    local nav_id=generation
+    local origin=root.Position
+    local group=root.CollisionGroup
+    local jump=settings.jump_routes
+    route_cache.warming=true
+    task.spawn(function()
+        local path
+        local function valid()
+            return session.active and farm_active(id) and player.Character==character and root.Parent
+                and generation==nav_id and route_cache.epoch==epoch and not route_cache.busy
+                and settings.field==field and settings.jump_routes==jump and target.Parent
+        end
+        local ok,err=pcall(function()
+            if not valid() then return end
+            local proxy={Position=origin,CollisionGroup=group}
+            local points=field_destinations(target,character,proxy,direction=="field" and field=="Rose Field")
+            for i=1,math.min(#points,2) do
+                if not valid() then break end
+                local destination=points[i]
+                path=PathfindingService:CreatePath({
+                    AgentRadius=2,AgentHeight=5,AgentCanJump=jump,WaypointSpacing=4
+                })
+                path:ComputeAsync(origin,destination)
+                if valid() and path.Status==Enum.PathStatus.Success then
+                    local waypoints=path:GetWaypoints()
+                    if #waypoints>1 then
+                        local stored=route_cache.store(path,origin,destination,target,character,jump,group)
+                        path=nil
+                        if stored then route_cache.stats.prepared+=1;break end
+                    end
+                end
+                if path then path:Destroy();path=nil end
+                if i<#points then task.wait(.3) end
+            end
+        end)
+        if path then path:Destroy() end
+        route_cache.warming=false
+    end)
+end
+
 -- Single conversion request, only at the player's confirmed owned hive.
 -- Pollen changes are observed rather than assuming that the request succeeded.
 convert_at_owned_hive=function(id)
@@ -2489,6 +2659,7 @@ convert_at_owned_hive=function(id)
     if Vector2.new(delta.X,delta.Z).Magnitude>7 or math.abs(delta.Y)>10 then
         return false,"Not close enough to owned hive"
     end
+    route_cache.warm(id,character,root,"field")
     local before=read_stat("Pollen")
     if before==nil then return false,"Pollen stat unavailable" end
     if before<=0 then return true,"Backpack empty" end
@@ -2510,7 +2681,12 @@ convert_at_owned_hive=function(id)
     local deadline=os.clock()+600
     local last_progress=os.clock()
     local last=current_pollen
+    local next_warm=os.clock()+12
     while farm_active(id) and os.clock()<deadline do
+        if os.clock()>=next_warm then
+            next_warm=os.clock()+12
+            route_cache.warm(id,character,root,"field")
+        end
         if not settings.convert then return false,"Auto Convert disabled" end
         if player.Character~=character or not hive_owned_by_player(hive) then return false,"Hive or character changed" end
         local now=read_stat("Pollen")
@@ -3139,12 +3315,25 @@ do
         })
         field_options[index]={button=option,stamp=stamp,name=name,mark=mark}
         option.Activated:Connect(function()
-            if settings.field~=field_name and farm_running then stop_farming() end
+            local changed=settings.field~=field_name
+            local resume_farm=changed and farm_running
+            local resume_walk=changed and route_cache.busy and not resume_farm
+            if changed then
+                stop_dig_test()
+                stop_farming()
+                stop_hive_claim()
+                cancel_navigation()
+                route_cache.clear()
+                navigation_status="Idle"
+                navigation_detail="Selected "..field_name
+            end
             field_index=index
             settings.field=field_name
             refresh_field_options()
             set_dropdown(false)
             farming.CanvasPosition=Vector2.zero
+            if resume_farm then start_farming()
+            elseif resume_walk then navigate() end
         end)
     end
     field_button.Activated:Connect(function() set_dropdown(not dropdown_open) end)
@@ -3563,6 +3752,7 @@ local release=UIS.InputEnded:Connect(function(input)
     if input==dragging then dragging=nil end
 end)
 gui.Destroying:Connect(function()
+    route_cache.clear()
     release_touch()
     stop_dig_test()
     cancel_navigation()
@@ -3581,7 +3771,8 @@ task.spawn(function()
             math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
         status.Text="Navigation: "..navigation_status
         nav_live.Text="Navigation: "..navigation_status
-        nav_detail_live.Text=navigation_detail
+        nav_detail_live.Text=navigation_detail.."\nPrepared routes: "..route_cache.stats.prepared..
+            " | Cache hits: "..route_cache.stats.hits..(route_cache.warming and " | Planning next leg" or "")
         selected_field_status.Text="Field: "..settings.field
         farm_status_label.Text="Farming: "..farm_status
         farm_state_live.Text="Farming: "..farm_status
