@@ -1,0 +1,3 @@
+-- Luau | Loader.lua | Executor-style sample, requires a PUBLIC raw URL
+-- Not currently functional while this repository is private.
+-- loadstring(game:HttpGet("https://raw.githubusercontent.com/IceCitron/Aries/main/Main.lua"))()
