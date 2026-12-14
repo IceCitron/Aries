@@ -400,6 +400,7 @@ local function start_farming()
     end)
 end
 
+local cancel_selection=function() end
 local shutdown_started=false
 local function stop_aries()
     if shutdown_started then return end
@@ -768,7 +769,7 @@ local hive_selector=make("TextButton",hives,{
     TextWrapped=true
 })
 rounded(hive_selector,8)
-local function cancel_selection()
+cancel_selection=function()
     selecting_hive=false
     if selection_connection then
         selection_connection:Disconnect()
