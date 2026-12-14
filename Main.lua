@@ -80,7 +80,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v1.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v1.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -202,7 +202,7 @@ local function navigate()
         end
         local target=nearest_flower(root,flowers)
         if not target then
-            navigation_status="No BaseParts under "..flowers:GetFullName()
+            navigation_status="No BaseParts in "..flowers:GetFullName().." ("..#flowers:GetChildren().." children)"
             return
         end
         -- Pathfinding destinations must be on navigable ground, not above flower petals.
