@@ -19,7 +19,15 @@ local colors={
     disabled=Color3.fromRGB(212,212,216),
     border=Color3.fromRGB(218,218,221)
 }
-local settings={walking=false,farming=false,field="Remake flower field",convert=false,tokens=false,quests=false}
+local field_names={
+    "Nearest Flower","Sunflower Field","Dandelion Field","Mushroom Field",
+    "Blue Flower Field","Clover Field","Spider Field","Bamboo Field",
+    "Strawberry Field","Pineapple Patch","Pumpkin Patch","Cactus Field",
+    "Rose Field","Pine Tree Forest","Stump Field","Mountain Top Field",
+    "Coconut Field","Pepper Patch"
+}
+local field_index=1
+local settings={walking=false,farming=false,field=field_names[field_index],convert=false,tokens=false,quests=false}
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -91,7 +99,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.0",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.1",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -178,6 +186,50 @@ local function nearest_flower(root,folder)
     return nearest
 end
 
+local function normalize_name(value)
+    return string.lower(value):gsub("[^%a%d]","")
+end
+
+local function selected_field_target(root)
+    if settings.field=="Nearest Flower" then
+        local flowers=find_flower_collection()
+        if not flowers then
+            return nil,"No Flowers container found"
+        end
+        local part=nearest_flower(root,flowers)
+        if not part then return nil,"No flower parts found" end
+        return part
+    end
+
+    local desired=normalize_name(settings.field)
+    local short=desired:gsub("field$",""):gsub("patch$",""):gsub("forest$","")
+    local best,best_score
+    for _,item in ipairs(workspace:GetDescendants()) do
+        if item:IsA("BasePart") or item:IsA("Model") then
+            local name=normalize_name(item.Name)
+            if name==desired or (short~="" and name==short) then
+                local score=0
+                if name==desired then score+=100 end
+                if item:IsA("Model") then score+=20 end
+                if item:FindFirstAncestor("FieldZones")
+                    or item:FindFirstAncestor("FlowerZones")
+                    or item:FindFirstAncestor("Fields") then score+=35 end
+                if not best or score>best_score then
+                    best=item
+                    best_score=score
+                end
+            end
+        end
+    end
+    if not best then
+        return nil,"Field not found: "..settings.field
+    end
+    if best:IsA("BasePart") then return best end
+    local part=best.PrimaryPart or best:FindFirstChildWhichIsA("BasePart",true)
+    if part then return part end
+    return nil,"Field has no parts: "..settings.field
+end
+
 local function walk_direct(humanoid,root,destination,current)
     navigation_status="Direct walking fallback"
     humanoid:MoveTo(destination)
@@ -196,7 +248,7 @@ end
 local function navigate()
     cancel_navigation()
     local current=generation
-    navigation_status="Searching remake map"
+    navigation_status="Finding "..settings.field
     task.spawn(function()
         local character=player.Character or player.CharacterAdded:Wait()
         if current~=generation then return end
@@ -206,21 +258,18 @@ local function navigate()
             navigation_status="Character parts missing"
             return
         end
-        local flowers=find_flower_collection()
-        if not flowers then
-            navigation_status="Map not supported: Flowers folder missing"
-            return
-        end
-        local target=nearest_flower(root,flowers)
+        local target,target_error=selected_field_target(root)
         if not target then
-            navigation_status="No BaseParts in "..flowers:GetFullName().." ("..#flowers:GetChildren().." children)"
+            navigation_status=target_error or "Field target unavailable"
             return
         end
-        -- Pathfinding destinations must be on navigable ground, not above flower petals.
+        navigation_status="Target: "..settings.field
+        -- Find navigable ground close to the selected target.
         local origin=target.Position+Vector3.new(0,20,0)
         local params=RaycastParams.new()
         params.FilterType=Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances={character,flowers}
+        local flowers=find_flower_collection()
+        params.FilterDescendantsInstances=flowers and {character,flowers} or {character}
         local hit=workspace:Raycast(origin,Vector3.new(0,-80,0),params)
         local destination=hit and (hit.Position+Vector3.new(0,2.5,0))
             or Vector3.new(target.Position.X,root.Position.Y,target.Position.Z)
@@ -393,9 +442,41 @@ card(dashboard,"Honey: not connected")
 card(dashboard,"Pollen: not connected")
 local _,timer=card(dashboard,"Session: 00:00:00")
 local _,status=card(dashboard,"Navigation: Idle")
-card(dashboard,"Field: Remake flower field")
+local _,selected_field_status=card(dashboard,"Field: "..settings.field)
 local _,farm_status_label=card(dashboard,"Farming: Idle")
-toggle(farming,"Walk to nearest flower","walking",function(enabled)
+local select_card,select_title=card(farming,"Selected field",82)
+select_title.Size=UDim2.new(1,-24,0,32)
+local field_button=make("TextButton",select_card,{
+    Position=UDim2.fromOffset(10,37),
+    Size=UDim2.new(1,-20,0,34),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Font=Enum.Font.GothamMedium,
+    TextSize=12,
+    Text=field_names[field_index].."  >"
+})
+rounded(field_button,8)
+field_button.Activated:Connect(function()
+    field_index=field_index%#field_names+1
+    settings.field=field_names[field_index]
+    field_button.Text=settings.field.."  >"
+    -- Selection does not move the character until Walk / Auto Farm is started.
+end)
+local walk_button=make("TextButton",farming,{
+    Size=UDim2.new(1,-6,0,40),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="WALK TO SELECTED FIELD",
+    Font=Enum.Font.GothamBold,
+    TextSize=12
+})
+rounded(walk_button,8)
+walk_button.Activated:Connect(function()
+    if settings.farming then settings.farming=false; stop_farming() end
+    navigate()
+end)
+
+toggle(farming,"Walk to selected field","walking",function(enabled)
     if enabled then navigate()
     else cancel_navigation(); navigation_status="Idle" end
 end)
@@ -456,6 +537,7 @@ task.spawn(function()
         timer.Text=string.format("Session: %02d:%02d:%02d",
             math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
         status.Text="Navigation: "..navigation_status
+        selected_field_status.Text="Field: "..settings.field
         farm_status_label.Text="Farming: "..farm_status
         task.wait(.25)
     end
