@@ -99,7 +99,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.2",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.3",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -411,6 +411,22 @@ local function stop_aries()
     gui:Destroy()
 end
 stop_button.Activated:Connect(stop_aries)
+-- Persistent emergency shutdown remains visible even when the main window is hidden.
+local terminate_button=make("TextButton",gui,{
+    Name="TerminateAries",
+    Position=UDim2.new(1,-112,0,65),
+    Size=UDim2.fromOffset(100,38),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="TERMINATE",
+    Font=Enum.Font.GothamBold,
+    TextSize=12,
+    ZIndex=20
+})
+rounded(terminate_button,9)
+terminate_button.Activated:Connect(stop_aries)
+stop_button.Text="END"
+
 
 -- Hive claim helper: uses replicated interaction prompts where available.
 -- Never assumes private game remotes or claims success without confirmation.
@@ -421,35 +437,42 @@ local function stop_hive_claim()
     hive_status="Stopped"
 end
 local function find_hive_destination(root)
-    local closest_prompt,closest_part,closest_dist
-    local closest_hive,hive_dist
+    local best_part,best_prompt,best_score
     for _,item in ipairs(workspace:GetDescendants()) do
-        if item:IsA("ProximityPrompt") then
-            local caption=(item.ActionText.." "..item.ObjectText.." "..item.Parent.Name):lower()
-            if caption:find("claim") and caption:find("hive") and item.Enabled then
-                local part=item.Parent:IsA("BasePart") and item.Parent
-                    or item.Parent:FindFirstAncestorWhichIsA("BasePart")
-                if part then
-                    local distance=(part.Position-root.Position).Magnitude
-                    if not closest_dist or distance<closest_dist then
-                        closest_prompt,closest_part,closest_dist=item,part,distance
-                    end
-                end
-            end
-        elseif item:IsA("BasePart") then
+        if item:IsA("BasePart") then
             local name=item.Name:lower()
-            local parent=item.Parent and item.Parent.Name:lower() or ""
-            if name:find("hive") or name:find("honeycomb")
-                or (parent:find("hive") and (name:find("pad") or name:find("claim"))) then
-                local distance=(item.Position-root.Position).Magnitude
-                if not hive_dist or distance<hive_dist then
-                    closest_hive,hive_dist=item,distance
+            local ancestry=""
+            local ancestor=item.Parent
+            for _=1,4 do
+                if not ancestor or ancestor==workspace then break end
+                ancestry=ancestry.." "..ancestor.Name:lower()
+                ancestor=ancestor.Parent
+            end
+            local related=(name.." "..ancestry)
+            local is_hive=related:find("hive") or related:find("honeycomb")
+            local is_claim=(name:find("claim") or name:find("pad") or name:find("platform"))
+            local prompt=item:FindFirstChildWhichIsA("ProximityPrompt")
+            local prompt_is_claim=prompt and
+                ((prompt.ActionText.." "..prompt.ObjectText):lower():find("claim"))
+            if is_hive or prompt_is_claim then
+                local distance=(root.Position-item.Position).Magnitude
+                local score=-(distance/10)
+                if is_claim and is_hive then score+=120 end
+                if prompt_is_claim then score+=150 end
+                if name:find("honeycomb") then score-=100 end
+                if item.CanCollide then score+=15 end
+                if item.Size.X>=3 and item.Size.Z>=3 then score+=15 end
+                if not best_score or score>best_score then
+                    best_score=score
+                    best_part=item
+                    best_prompt=prompt_is_claim and prompt or nil
                 end
             end
         end
     end
-    return closest_part or closest_hive,closest_prompt
+    return best_part,best_prompt
 end
+
 local function claim_hive()
     stop_hive_claim()
     local current=hive_generation
@@ -466,12 +489,10 @@ local function claim_hive()
             return
         end
         hive_status=prompt and "Claim prompt found" or "Hive found; interaction unverified"
-        local ray_params=RaycastParams.new()
-        ray_params.FilterType=Enum.RaycastFilterType.Exclude
-        ray_params.FilterDescendantsInstances={character}
-        local cast=workspace:Raycast(destination_part.Position+Vector3.new(0,15,0),Vector3.new(0,-50,0),ray_params)
-        local position=cast and cast.Position+Vector3.new(0,2.5,0)
-            or Vector3.new(destination_part.Position.X,root.Position.Y,destination_part.Position.Z)
+        -- Aim for the TOP CENTER of the claim platform, not the hive wall.
+        local position=destination_part.Position+
+            Vector3.new(0,destination_part.Size.Y/2+2.5,0)
+        hive_status="Target: "..destination_part:GetFullName()
         local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
         local ok=pcall(function() path:ComputeAsync(root.Position,position) end)
         if ok and path.Status==Enum.PathStatus.Success then
@@ -484,20 +505,30 @@ local function claim_hive()
             end
         end
         if current~=hive_generation then return end
-        if (root.Position-position).Magnitude>10 then
-            hive_status="Approaching hive"
-            humanoid:MoveTo(position)
+        -- Move onto the center and stop trying once close. Avoid orbiting
+        -- a pad because its Y height differs from HumanoidRootPart height.
+        local function horizontal_distance()
+            return (Vector3.new(root.Position.X,0,root.Position.Z)-
+                Vector3.new(position.X,0,position.Z)).Magnitude
+        end
+        if horizontal_distance()>3.5 then
+            hive_status="Stepping onto claim platform"
             local started=os.clock()
-            while current==hive_generation and os.clock()-started<10
-                and (root.Position-position).Magnitude>8 do
-                task.wait(.2)
+            while current==hive_generation and os.clock()-started<9 do
+                humanoid:MoveTo(position)
+                if horizontal_distance()<=3.5 then break end
+                task.wait(.35)
             end
         end
         if current~=hive_generation then return end
-        if (root.Position-position).Magnitude>12 then
-            hive_status="Unable to reach hive"
+        if horizontal_distance()>6 then
+            hive_status="Cannot reach claim pad; stop and try manually"
             return
         end
+        humanoid:MoveTo(root.Position)
+        hive_status="Standing on hive claim platform"
+        task.wait(.35)
+        if current~=hive_generation then return end
         if prompt and prompt.Parent and prompt.Enabled
             and (root.Position-destination_part.Position).Magnitude<=prompt.MaxActivationDistance+2 then
             hive_status="Interacting with claim prompt"
@@ -621,6 +652,16 @@ card(hives,"Claim depends on visible game interaction")
 toggle(farming,"Auto Convert (UI only)","convert")
 toggle(tokens,"Collect Tokens (UI only)","tokens")
 toggle(quests,"Auto Quests (UI only)","quests")
+local terminate_settings=make("TextButton",options,{
+    Size=UDim2.new(1,-6,0,44),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="TERMINATE ARIES",
+    Font=Enum.Font.GothamBold,
+    TextSize=12
+})
+rounded(terminate_settings,9)
+terminate_settings.Activated:Connect(stop_aries)
 card(options,"Project: ARIES")
 card(options,"Theme: Light Monochrome")
 card(options,"Mode: Field collector test")
