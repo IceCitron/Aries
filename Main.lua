@@ -40,7 +40,7 @@ local field_names={
 local field_index=1
 local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
--- Keep runtime actions off on startup; a saved preference is not a command.
+-- Keep farming and digging off on startup; hive claiming is the one startup action.
 local config_store={schema=1,status="Defaults",dirty=false,scheduled=false,closed=false}
 do
     local C=config_store
@@ -2958,6 +2958,11 @@ end
 
 local function start_farming()
     if not session.active then return end
+    if session.hive_claim_active then
+        settings.farming=false
+        farm_status="Wait for hive claim or cancel it in the Hive tab"
+        return
+    end
     stop_dig_test()
     stop_farming()
     stop_hive_claim()
@@ -3090,10 +3095,13 @@ local hive_generation=0
 local hive_status="Idle"
 stop_hive_claim=function()
     hive_generation+=1
-    hive_status="Stopped"
+    if session.hive_claim_active then
+        session.hive_claim_active=false
+        hive_status="Stopped"
+        cancel_navigation()
+    end
 end
--- Hive selection is manual on mobile: the original BSS contains six
--- hive stations, but naming-based part scans can count several per station.
+-- Manual selection favors the Red Cannon; startup selection favors the player.
 -- Original BSS: Workspace.Honeycombs contains one model per hive.
 -- Owner is authoritative when replicated; unknown ownership is NOT treated as free.
 local detected_hive_model=nil
@@ -3151,14 +3159,14 @@ local function hive_claim_pad(hive)
     return best
 end
 
-local function scan_free_hives()
+local function scan_free_hives(origin)
     local collection=workspace:FindFirstChild("Honeycombs")
     if not collection then
         hive_scan_summary="Workspace.Honeycombs not found"
         detected_hive_model=nil;detected_hive_part=nil
         return nil,hive_scan_summary
     end
-    local red_cannon=cannon_position()
+    local red_cannon=origin or cannon_position()
     if not red_cannon then
         hive_scan_summary="Red Cannon not found; cannot rank hives"
         detected_hive_model=nil;detected_hive_part=nil
@@ -3194,11 +3202,11 @@ local function scan_free_hives()
     end
     local id=chosen:FindFirstChild("HiveID")
     local label=id and tostring(id.Value) or chosen.Name
-    return chosen_part,"Selected hive "..label.." nearest Red Cannon ("..hive_scan_summary..")"
+    return chosen_part,"Selected hive "..label..(origin and " nearest player (" or " nearest Red Cannon (")..hive_scan_summary..")"
 end
 
-local function selected_hive_target()
-    local part,detail=scan_free_hives()
+local function selected_hive_target(origin)
+    local part,detail=scan_free_hives(origin)
     if not part then return nil,nil,detail end
     local prompt
     for _,item in ipairs(detected_hive_model:GetDescendants()) do
@@ -3362,8 +3370,8 @@ local function request_hive_claim(hive,current)
         return
     end
     if read_hive_ownership(hive)~=false then
-        hive_status="Hive no longer free; try again"
-        return
+        hive_status="Hive no longer free; trying another hive"
+        return "taken"
     end
     local id=hive:FindFirstChild("HiveID")
     if not id or not (id:IsA("IntValue") or id:IsA("NumberValue") or id:IsA("StringValue")) then
@@ -3394,8 +3402,8 @@ local function request_hive_claim(hive,current)
             return
         end
         if read_hive_ownership(hive)==true then
-            hive_status="Hive taken by another player; try again"
-            return
+            hive_status="Hive taken by another player; trying another hive"
+            return "taken"
         end
         task.wait(.2)
     end
@@ -3404,75 +3412,117 @@ local function request_hive_claim(hive,current)
     end
 end
 
-local function claim_hive()
+local function claim_hive(startup)
     if not session.active then return end
+    if session.hive_claim_active and startup then return end
+    if get_owned_hive() then hive_status="You already own a hive"; return end
     stop_dig_test()
     stop_hive_claim()
-    if get_owned_hive() then hive_status="You already own a hive"; return end
-    settings.farming=false
     stop_farming()
     cancel_navigation()
-    local current=hive_generation
-    hive_status="Finding available hive"
+    local current,nav_id=hive_generation,generation
+    session.hive_claim_active=true
+    hive_status="Waiting for hive and character data"
     task.spawn(function()
-        local character=player.Character or player.CharacterAdded:Wait()
-        if current~=hive_generation or not session.active then return end
-        local humanoid=character:FindFirstChildOfClass("Humanoid")
-        local root=character:FindFirstChild("HumanoidRootPart")
-        if not humanoid or not root then hive_status="Character unavailable"; return end
-        local destination_part,prompt,target_error=selected_hive_target()
-        if not destination_part then
-            hive_status=target_error or "No hive claim pads found"
-            return
+        local function active()
+            return current==hive_generation and nav_id==generation and session.active
         end
-        local target_hive=detected_hive_model
-        if not target_hive or read_hive_ownership(target_hive)~=false then
-            hive_status="Hive no longer free; refresh detection"
-            return
-        end
-        hive_status=prompt and "Claim prompt found" or "Selected pad; claim may be manual"
-        -- Aim for the TOP CENTER of the claim platform, not the hive wall.
-        -- Move only when a valid claim prompt was found, and stop within range.
-        local position=destination_part.Position+
-            Vector3.new(0,destination_part.Size.Y/2+2.5,0)
-        hive_status="Target: "..destination_part:GetFullName()
-        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
-        local ok=pcall(function() path:ComputeAsync(root.Position,position) end)
-        if ok and path.Status==Enum.PathStatus.Success then
-            for _,waypoint in ipairs(path:GetWaypoints()) do
-                if current~=hive_generation then return end
-                if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
-                hive_status="Walking to hive"
-                humanoid:MoveTo(waypoint.Position)
-                if not humanoid.MoveToFinished:Wait() then break end
+        local function ready()
+            local collection=workspace:FindFirstChild("Honeycombs")
+            if not collection then return false end
+            local children=collection:GetChildren()
+            if #children==0 then return false end
+            for _,hive in ipairs(children) do
+                if read_hive_ownership(hive)==nil then return false end
             end
+            return true
         end
-        if current~=hive_generation then return end
-        -- Move onto the center and stop trying once close. Avoid orbiting
-        -- a pad because its Y height differs from HumanoidRootPart height.
-        local function horizontal_distance()
-            return (Vector3.new(root.Position.X,0,root.Position.Z)-
-                Vector3.new(position.X,0,position.Z)).Magnitude
-        end
-        if horizontal_distance()>3.5 then
-            hive_status="Stepping onto claim platform"
-            local started=os.clock()
-            while current==hive_generation and session.active and os.clock()-started<9 do
-                humanoid:MoveTo(position)
-                if horizontal_distance()<=3.5 then break end
-                task.wait(.35)
+        local ok,err=pcall(function()
+            local character,humanoid,root
+            local deadline,stable_since=os.clock()+25,nil
+            while active() and os.clock()<deadline do
+                if get_owned_hive() then hive_status="You already own a hive";return end
+                character=player.Character
+                humanoid=character and character:FindFirstChildOfClass("Humanoid")
+                root=character and character:FindFirstChild("HumanoidRootPart")
+                if humanoid and humanoid.Health>0 and root and not root.Anchored and humanoid.WalkSpeed>0 and ready() then
+                    stable_since=stable_since or os.clock()
+                    if not startup or os.clock()-stable_since>=1 then break end
+                else
+                    stable_since=nil
+                end
+                task.wait(.2)
             end
+            if not active() then return end
+            if not stable_since or os.clock()>=deadline then
+                hive_status="Hive or character data unavailable; use manual claim"
+                return
+            end
+            for attempt=1,6 do
+                if not active() then return end
+                if get_owned_hive() then hive_status="You already own a hive";return end
+                if player.Character~=character or not root.Parent or humanoid.Health<=0 then
+                    hive_status="Character changed; use manual claim"
+                    return
+                end
+                hive_status="Finding available hive"
+                local destination_part,_,target_error=selected_hive_target(startup and root.Position or nil)
+                if not destination_part then hive_status=target_error or "No hive claim pads found";return end
+                local target_hive=detected_hive_model
+                local function target_changed()
+                    return get_owned_hive()~=nil or not destination_part.Parent or
+                        not target_hive.Parent or read_hive_ownership(target_hive)~=false
+                end
+                if not target_changed() then
+                    local position=destination_part.Position+Vector3.new(0,destination_part.Size.Y/2+2.5,0)
+                    hive_status="Walking to hive"
+                    local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+                    local computed=pcall(function() path:ComputeAsync(root.Position,position) end)
+                    if not active() then return end
+                    if computed and path.Status==Enum.PathStatus.Success then
+                        for _,waypoint in ipairs(path:GetWaypoints()) do
+                            if not active() or target_changed() then break end
+                            if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
+                            if not walk_segment(humanoid,root,waypoint.Position,nav_id,8,target_changed) then break end
+                        end
+                    end
+                    if not active() then return end
+                    if not target_changed() and not at_position(root,position,3.5) then
+                        hive_status="Stepping onto claim platform"
+                        walk_segment(humanoid,root,position,nav_id,9,target_changed)
+                    end
+                    if not active() then return end
+                    humanoid:MoveTo(root.Position)
+                    if get_owned_hive() then hive_status="You already own a hive";return end
+                    if not target_changed() then
+                        if not at_position(root,position,6) then
+                            hive_status="Cannot reach claim pad; use manual claim"
+                            return
+                        end
+                        hive_status="Standing on hive claim platform"
+                        task.wait(.35)
+                        if not active() then return end
+                        if player.Character~=character or not root.Parent or humanoid.Health<=0 then
+                            hive_status="Character changed; use manual claim";return
+                        end
+                        if not target_changed() then
+                            if not at_position(root,position,6) then hive_status="Moved away from claim pad";return end
+                            if request_hive_claim(target_hive,current)~="taken" then return end
+                        end
+                    end
+                end
+                if get_owned_hive() then hive_status="You already own a hive";return end
+                hive_status="Hive no longer available; finding another"
+                task.wait(.25)
+            end
+            if active() then hive_status="No hive claimed after six attempts; use manual claim" end
+        end)
+        if current==hive_generation then
+            if nav_id~=generation then hive_status="Stopped"
+            elseif not ok then hive_status="Hive claim error: "..tostring(err):sub(1,120) end
+            session.hive_claim_active=false
+            if nav_id==generation and session.active then cancel_navigation() end
         end
-        if current~=hive_generation then return end
-        if horizontal_distance()>6 then
-            hive_status="Cannot reach claim pad; stop and try manually"
-            return
-        end
-        humanoid:MoveTo(root.Position)
-        hive_status="Standing on hive claim platform"
-        task.wait(.35)
-        if current~=hive_generation then return end
-        request_hive_claim(target_hive,current)
     end)
 end
 
@@ -4228,7 +4278,7 @@ rounded(hive_selector,8)
 cancel_selection=function() end
 local function update_auto_hive()
     local _,message=scan_free_hives()
-    hive_status=message
+    if not session.hive_claim_active then hive_status=message end
     hive_selector.Text=message
 end
 hive_selector.Activated:Connect(update_auto_hive)
@@ -4496,7 +4546,7 @@ end
 toggle(quests,"Auto Quests (UI only)","quests")
 do
     local _,state=card(config,"Config: "..config_store.status,58)
-    local _,info=card(config,"Preferences auto-save on this device. Auto Farm and Digging Test start off.",64)
+    local _,info=card(config,"Preferences auto-save on this device. Auto Farm and Digging Test start off; hive claiming runs once.",64)
     info.TextColor3=colors.muted
     info.TextSize=12
     local save=make("TextButton",config,{
@@ -4580,6 +4630,7 @@ gui.Destroying:Connect(function()
 end)
 local started=os.clock()
 select_page("Dashboard")
+claim_hive(true)
 task.spawn(function()
     while gui.Parent and session.active do
         local seconds=math.floor(os.clock()-started)
