@@ -44,7 +44,7 @@ local function fetch(url)
     return nil, "No supported HTTP API"
 end
 
-local source, fetch_error = fetch(MAIN_URL .. "?v=1.4")
+local source, fetch_error = fetch(MAIN_URL .. "?cache_bust=" .. tostring(DateTime.now().UnixTimestampMillis))
 if not source then
     report("Download failed: " .. tostring(fetch_error), true)
     return
