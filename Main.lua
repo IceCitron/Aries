@@ -75,7 +75,7 @@ local header=make("Frame",main,{
     Size=UDim2.new(1,0,0,48),
     BackgroundColor3=colors.background,BorderSizePixel=0,Active=true
 })
-local title=label(header,"♈  ARIES",UDim2.new(1,-70,1,0))
+local title=label(header,"[A]  ARIES",UDim2.new(1,-122,1,0))
 title.Position=UDim2.fromOffset(16,0)
 title.TextSize=20
 title.Font=Enum.Font.GothamBold
@@ -112,7 +112,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.9",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v5.0",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2134,86 +2134,243 @@ for _,child in ipairs(farming:GetChildren()) do
     if child:IsA("TextLabel") then child.LayoutOrder=-100 end
 end
 
-local select_card,select_title=card(farming,"Selected field",90)
-select_card.LayoutOrder=-90
-select_title.Size=UDim2.new(1,-24,0,32)
-local field_button=make("TextButton",select_card,{
-    Position=UDim2.fromOffset(10,36),
-    Size=UDim2.new(1,-20,0,44),
-    BackgroundColor3=colors.accent,
-    TextColor3=colors.background,
-    Font=Enum.Font.GothamMedium,
-    TextSize=12,
-    Text=settings.field.."  ▾",
-    AutoButtonColor=false
-})
-rounded(field_button,8)
-
-local row_height=44
-local row_gap=4
-local list_height=#field_names*row_height+(#field_names-1)*row_gap
-local field_menu=make("Frame",select_card,{
-    Position=UDim2.fromOffset(10,88),
-    Size=UDim2.new(1,-20,0,list_height),
-    BackgroundTransparency=1,
-    Visible=false
-})
-make("UIListLayout",field_menu,{
-    SortOrder=Enum.SortOrder.LayoutOrder,
-    Padding=UDim.new(0,row_gap)
-})
-local field_options={}
-local dropdown_open=false
-local function set_dropdown(open)
-    dropdown_open=open
-    field_menu.Visible=open
-    select_card.Size=UDim2.new(1,-6,0,open and (98+list_height) or 90)
-    field_button.Text=settings.field..(open and "  ▴" or "  ▾")
-end
-
-local function refresh_field_options()
-    for index,button in ipairs(field_options) do
-        local selected=index==field_index
-        button.BackgroundColor3=selected and colors.accent or colors.background
-        button.TextColor3=selected and colors.background or colors.text
-        button.Text=(selected and "✓  " or "")..field_names[index]
+do
+    -- Use the native field stamp image if it is exposed in a named GUI
+    -- image or sticker template. Local stamp artwork is the offline fallback.
+    local stamp_patterns={
+        {"..#.#....",".#####...","##+#+##..",".#######.","..####...","....#....",".##.#....","..###....","....#...."},
+        {"...#.....",".#.#.#...","..###....","#####....","..###.#..","...#.#...","...##....","..##.....","...#....."},
+        {"...###...","..#####..",".##+#+##.","#########","...###...","...###...","...###...","..#####..","........."},
+        {"...##....",".##..##..","###..###.",".##++##..","...##....","...#.....","...#.##..","...###...","...#....."},
+        {"..##.##..",".########","..######.","...####..","..######.",".###.###.","....#....","...#.....","..#......"},
+        {"#.#...#.#",".#.#.#.#.","..#####..","##.###.##","..#####..",".#.###.#.","#..###..#","..#...#..",".#.....#."},
+        {"..##..##.","..##..##.","..##..##.",".+##.+##.","..##..##.","..##..##.","..##..##.",".##+..##.","..##..##."},
+        {"...#.#...",".########","..######.","..#+##+#.","..######.","...####..","...#+#...","....#....","........."},
+        {"..#.#.#..","...###...","..#####..",".#+##+#..",".##+##+#.",".#+##+##.","..##+##..","...###...","........."},
+        {"....##...","...##....",".###+###.","#########","###+##+##","###+##+##",".###+###.","..#####..","........."},
+        {"...##....","...##....","#..##....","#..##..#.","#####..#.","...#####.","...##....","...##....","..####..."},
+        {"...###...","..##+##..",".###+###.","..#####..","...###...","....#....",".##.#....","..###....","....#...."},
+        {"....#....","...###...","..#####..","...###...",".#######.","..#####..","#########","...###...","...###..."},
+        {"..#####..",".##+++##.","##+###+##","#########",".#######.","..#####..","..#####..",".#######.","........."},
+        {".....#...","....###..","...##+##.","..###++##",".###+####","###.#####","#########",".........","........."},
+        {"...###...","..##+##..",".##+#+##.","#########","##+###++#","##+####+#",".#######.","..#####..","........."},
+        {".....##..","....##...","..####...","..#####..","...####..","..####...","..###....",".###.....","##......."}
+    }
+    local native_stamps={}
+    local stamp_lookup={}
+    for index,name in ipairs(field_names) do
+        local key=normalize_name(name.." Stamp")
+        stamp_lookup[key]=index
+        stamp_lookup["hivesticker"..key]=index
     end
-end
+    local function stamp_index(value)
+        if type(value)~="string" then return nil end
+        return stamp_lookup[normalize_name(value:gsub("<[^>]+>",""))]
+    end
+    local function make_stamp(parent)
+        local frame=make("Frame",parent,{
+            Name="FieldStamp",Position=UDim2.new(0,8,.5,-15),
+            Size=UDim2.fromOffset(30,30),
+            BackgroundColor3=Color3.fromRGB(249,248,246),
+            BorderSizePixel=0,Active=false
+        })
+        rounded(frame,4)
+        make("UIStroke",frame,{Color=Color3.fromRGB(185,185,188),Thickness=1})
+        return frame
+    end
+    local function paint_stamp(frame,index)
+        for _,child in ipairs(frame:GetChildren()) do
+            if child:IsA("GuiObject") then child:Destroy() end
+        end
+        local art=make("Frame",frame,{
+            Name="LocalStamp",Position=UDim2.fromOffset(3,3),
+            Size=UDim2.new(1,-6,1,-6),BackgroundTransparency=1,Active=false
+        })
+        for y,row in ipairs(stamp_patterns[index]) do
+            local x=1
+            while x<=#row do
+                local ink=row:sub(x,x)
+                local last=x
+                while last<#row and row:sub(last+1,last+1)==ink do last+=1 end
+                if ink~="." then
+                    make("Frame",art,{
+                        Position=UDim2.fromScale((x-1)/9,(y-1)/9),
+                        Size=UDim2.fromScale((last-x+1)/9,1/9),
+                        BackgroundColor3=ink=="#" and Color3.fromRGB(62,62,66) or Color3.fromRGB(149,149,153),
+                        BorderSizePixel=0,Active=false
+                    })
+                end
+                x=last+1
+            end
+        end
+        local native=native_stamps[index]
+        if native then
+            local image=make("ImageLabel",frame,{
+                Name="NativeFieldStamp",Position=UDim2.fromOffset(2,2),
+                Size=UDim2.new(1,-4,1,-4),BackgroundTransparency=1,
+                Image=native.image,ImageRectOffset=native.offset,ImageRectSize=native.rect,
+                ScaleType=Enum.ScaleType.Fit,Active=false,ImageTransparency=1
+            })
+            local function loaded()
+                if not image.Parent then return end
+                art.Visible=not image.IsLoaded
+                image.ImageTransparency=image.IsLoaded and 0 or 1
+            end
+            image:GetPropertyChangedSignal("IsLoaded"):Connect(loaded)
+            loaded()
+        end
+    end
 
-for index,field_name in ipairs(field_names) do
-    local option=make("TextButton",field_menu,{
-        LayoutOrder=index,
-        Size=UDim2.new(1,0,0,row_height),
-        BackgroundColor3=colors.background,
-        TextColor3=colors.text,
-        Font=Enum.Font.GothamMedium,
-        TextSize=13,
-        Text=field_name,
-        AutoButtonColor=false
+    local select_card,select_title=card(farming,"Selected field",90)
+    select_card.LayoutOrder=-90
+    select_title.Size=UDim2.new(1,-24,0,32)
+    local field_button=make("TextButton",select_card,{
+        Position=UDim2.fromOffset(10,36),Size=UDim2.new(1,-20,0,44),
+        BackgroundColor3=colors.accent,Text="",AutoButtonColor=false
     })
-    rounded(option,7)
-    field_options[index]=option
-    option.Activated:Connect(function()
-        if settings.field~=field_name and farm_running then stop_farming() end
-        field_index=index
-        settings.field=field_name
-        refresh_field_options()
-        set_dropdown(false)
-        -- A selection alone does not start or redirect movement.
-        farming.CanvasPosition=Vector2.zero
+    rounded(field_button,8)
+    local selected_stamp=make_stamp(field_button)
+    local selected_name=make("TextLabel",field_button,{
+        Position=UDim2.fromOffset(44,0),Size=UDim2.new(1,-64,1,0),
+        BackgroundTransparency=1,Text=settings.field,TextColor3=colors.background,
+        Font=Enum.Font.GothamMedium,TextSize=12,
+        TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,Active=false
+    })
+    local arrow=make("TextLabel",field_button,{
+        Position=UDim2.new(1,-21,0,0),Size=UDim2.fromOffset(18,44),
+        BackgroundTransparency=1,Text="v",TextColor3=colors.background,
+        Font=Enum.Font.Code,TextSize=16,Active=false
+    })
+    local row_height=46
+    local row_gap=4
+    local list_height=#field_names*row_height+(#field_names-1)*row_gap
+    local field_menu=make("Frame",select_card,{
+        Position=UDim2.fromOffset(10,88),Size=UDim2.new(1,-20,0,list_height),
+        BackgroundTransparency=1,Visible=false
+    })
+    make("UIListLayout",field_menu,{
+        SortOrder=Enum.SortOrder.LayoutOrder,Padding=UDim.new(0,row_gap)
+    })
+    local field_options={}
+    local dropdown_open=false
+    local scan_running=false
+    local last_scan=-math.huge
+    local function refresh_field_options()
+        selected_name.Text=settings.field
+        paint_stamp(selected_stamp,field_index)
+        for index,row in ipairs(field_options) do
+            local selected=index==field_index
+            row.button.BackgroundColor3=selected and colors.accent or colors.background
+            row.name.TextColor3=selected and colors.background or colors.text
+            row.mark.Text=selected and "*" or ""
+            row.mark.TextColor3=selected and colors.background or colors.muted
+        end
+    end
+
+    local function refresh_native_stamps()
+        if scan_running or os.clock()-last_scan<12 then return end
+        scan_running=true
+        last_scan=os.clock()
+        task.spawn(function()
+            pcall(function()
+                local candidates,conflict={},{}
+                for _,source in ipairs({pg,game:GetService("ReplicatedStorage")}) do
+                    for count,object in ipairs(source:GetDescendants()) do
+                        if not session.active then return end
+                        if (object:IsA("ImageLabel") or object:IsA("ImageButton"))
+                            and not object:IsDescendantOf(gui) and object.Image~="" then
+                            local index=stamp_index(object.Name)
+                            local parent=object.Parent
+                            if not index and parent then
+                                index=stamp_index(parent.Name)
+                                if not index then
+                                    local labels={}
+                                    for _,child in ipairs(parent:GetChildren()) do
+                                        if child:IsA("TextLabel") or child:IsA("TextButton") then
+                                            local match=stamp_index(child.Text)
+                                            if match then labels[match]=true end
+                                        end
+                                    end
+                                    local first=next(labels)
+                                    if first and next(labels,first)==nil then index=first end
+                                end
+                            end
+                            if index then
+                                local data={image=object.Image,offset=object.ImageRectOffset,rect=object.ImageRectSize}
+                                local key=data.image..":"..tostring(data.offset)..":"..tostring(data.rect)
+                                if candidates[index] and candidates[index].key~=key then
+                                    conflict[index]=true
+                                else
+                                    data.key=key
+                                    candidates[index]=data
+                                end
+                            end
+                        end
+                        if count%350==0 then task.wait() end
+                    end
+                end
+                if not session.active then return end
+                local changed=false
+                for index,data in pairs(candidates) do
+                    if not conflict[index] and (not native_stamps[index] or native_stamps[index].key~=data.key) then
+                        native_stamps[index]=data
+                        paint_stamp(field_options[index].stamp,index)
+                        changed=true
+                    end
+                end
+                if changed then paint_stamp(selected_stamp,field_index) end
+            end)
+            scan_running=false
+        end)
+    end
+
+    local function set_dropdown(open)
+        dropdown_open=open
+        field_menu.Visible=open
+        select_card.Size=UDim2.new(1,-6,0,open and (98+list_height) or 90)
+        arrow.Text=open and "^" or "v"
+        if open then refresh_native_stamps() end
+    end
+    for index,field_name in ipairs(field_names) do
+        local option=make("TextButton",field_menu,{
+            LayoutOrder=index,Size=UDim2.new(1,0,0,row_height),
+            BackgroundColor3=colors.background,Text="",AutoButtonColor=false
+        })
+        rounded(option,7)
+        local stamp=make_stamp(option)
+        paint_stamp(stamp,index)
+        local name=make("TextLabel",option,{
+            Position=UDim2.fromOffset(44,0),Size=UDim2.new(1,-61,1,0),
+            BackgroundTransparency=1,Text=field_name,TextColor3=colors.text,
+            Font=Enum.Font.GothamMedium,TextSize=12,TextXAlignment=Enum.TextXAlignment.Left,
+            TextTruncate=Enum.TextTruncate.AtEnd,Active=false
+        })
+        local mark=make("TextLabel",option,{
+            Position=UDim2.new(1,-19,0,0),Size=UDim2.fromOffset(16,row_height),
+            BackgroundTransparency=1,Text="",TextColor3=colors.muted,
+            Font=Enum.Font.Code,TextSize=15,Active=false
+        })
+        field_options[index]={button=option,stamp=stamp,name=name,mark=mark}
+        option.Activated:Connect(function()
+            if settings.field~=field_name and farm_running then stop_farming() end
+            field_index=index
+            settings.field=field_name
+            refresh_field_options()
+            set_dropdown(false)
+            farming.CanvasPosition=Vector2.zero
+        end)
+    end
+    field_button.Activated:Connect(function() set_dropdown(not dropdown_open) end)
+    farming:GetPropertyChangedSignal("Visible"):Connect(function()
+        if not farming.Visible then set_dropdown(false) end
     end)
+    main:GetPropertyChangedSignal("Visible"):Connect(function()
+        if not main.Visible then set_dropdown(false) end
+    end)
+    refresh_field_options()
+    set_dropdown(false)
+    refresh_native_stamps()
 end
-field_button.Activated:Connect(function()
-    set_dropdown(not dropdown_open)
-end)
-farming:GetPropertyChangedSignal("Visible"):Connect(function()
-    if not farming.Visible then set_dropdown(false) end
-end)
-main:GetPropertyChangedSignal("Visible"):Connect(function()
-    if not main.Visible then set_dropdown(false) end
-end)
-refresh_field_options()
-set_dropdown(false)
 
 local walk_button=make("TextButton",farming,{
     LayoutOrder=-80,
@@ -2362,7 +2519,7 @@ card(options,"Mode: Field farming cycle")
 local launcher=make("TextButton",gui,{
     Position=UDim2.fromOffset(14,65),
     Size=UDim2.fromOffset(84,36),
-    Text="♈ ARIES",TextSize=12,
+    Text="[A] ARIES",TextSize=12,
     Font=Enum.Font.GothamBold,
     BackgroundColor3=colors.accent,
     TextColor3=colors.background
