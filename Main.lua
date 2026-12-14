@@ -99,7 +99,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.1",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.2",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -398,6 +398,7 @@ local function stop_aries()
     end
     stop_farming()
     cancel_navigation()
+    stop_hive_claim()
 
     local character=player.Character
     local active_tool=character and character:FindFirstChildOfClass("Tool")
@@ -410,6 +411,109 @@ local function stop_aries()
     gui:Destroy()
 end
 stop_button.Activated:Connect(stop_aries)
+
+-- Hive claim helper: uses replicated interaction prompts where available.
+-- Never assumes private game remotes or claims success without confirmation.
+local hive_generation=0
+local hive_status="Idle"
+local function stop_hive_claim()
+    hive_generation+=1
+    hive_status="Stopped"
+end
+local function find_hive_destination(root)
+    local closest_prompt,closest_part,closest_dist
+    local closest_hive,hive_dist
+    for _,item in ipairs(workspace:GetDescendants()) do
+        if item:IsA("ProximityPrompt") then
+            local caption=(item.ActionText.." "..item.ObjectText.." "..item.Parent.Name):lower()
+            if caption:find("claim") and caption:find("hive") and item.Enabled then
+                local part=item.Parent:IsA("BasePart") and item.Parent
+                    or item.Parent:FindFirstAncestorWhichIsA("BasePart")
+                if part then
+                    local distance=(part.Position-root.Position).Magnitude
+                    if not closest_dist or distance<closest_dist then
+                        closest_prompt,closest_part,closest_dist=item,part,distance
+                    end
+                end
+            end
+        elseif item:IsA("BasePart") then
+            local name=item.Name:lower()
+            local parent=item.Parent and item.Parent.Name:lower() or ""
+            if name:find("hive") or name:find("honeycomb")
+                or (parent:find("hive") and (name:find("pad") or name:find("claim"))) then
+                local distance=(item.Position-root.Position).Magnitude
+                if not hive_dist or distance<hive_dist then
+                    closest_hive,hive_dist=item,distance
+                end
+            end
+        end
+    end
+    return closest_part or closest_hive,closest_prompt
+end
+local function claim_hive()
+    stop_hive_claim()
+    local current=hive_generation
+    hive_status="Finding available hive"
+    task.spawn(function()
+        local character=player.Character or player.CharacterAdded:Wait()
+        if current~=hive_generation then return end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        local root=character:FindFirstChild("HumanoidRootPart")
+        if not humanoid or not root then hive_status="Character unavailable"; return end
+        local destination_part,prompt=find_hive_destination(root)
+        if not destination_part then
+            hive_status="No hive object found"
+            return
+        end
+        hive_status=prompt and "Claim prompt found" or "Hive found; interaction unverified"
+        local ray_params=RaycastParams.new()
+        ray_params.FilterType=Enum.RaycastFilterType.Exclude
+        ray_params.FilterDescendantsInstances={character}
+        local cast=workspace:Raycast(destination_part.Position+Vector3.new(0,15,0),Vector3.new(0,-50,0),ray_params)
+        local position=cast and cast.Position+Vector3.new(0,2.5,0)
+            or Vector3.new(destination_part.Position.X,root.Position.Y,destination_part.Position.Z)
+        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+        local ok=pcall(function() path:ComputeAsync(root.Position,position) end)
+        if ok and path.Status==Enum.PathStatus.Success then
+            for _,waypoint in ipairs(path:GetWaypoints()) do
+                if current~=hive_generation then return end
+                if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
+                hive_status="Walking to hive"
+                humanoid:MoveTo(waypoint.Position)
+                if not humanoid.MoveToFinished:Wait() then break end
+            end
+        end
+        if current~=hive_generation then return end
+        if (root.Position-position).Magnitude>10 then
+            hive_status="Approaching hive"
+            humanoid:MoveTo(position)
+            local started=os.clock()
+            while current==hive_generation and os.clock()-started<10
+                and (root.Position-position).Magnitude>8 do
+                task.wait(.2)
+            end
+        end
+        if current~=hive_generation then return end
+        if (root.Position-position).Magnitude>12 then
+            hive_status="Unable to reach hive"
+            return
+        end
+        if prompt and prompt.Parent and prompt.Enabled
+            and (root.Position-destination_part.Position).Magnitude<=prompt.MaxActivationDistance+2 then
+            hive_status="Interacting with claim prompt"
+            local started=pcall(function() prompt:InputHoldBegin() end)
+            if started then
+                task.wait(math.max(0,prompt.HoldDuration)+.15)
+                pcall(function() prompt:InputHoldEnd() end)
+                hive_status="Claim attempted; check hive ownership"
+            else
+                hive_status="At hive: press claim prompt manually"
+            end
+        else
+            hive_status="At hive: use game's Claim Hive button"
+        end
+    end)
+end
 
 local function toggle(parent,title,key,callback)
     local frame,text=card(parent,title)
@@ -438,12 +542,14 @@ local farming=new_page("Farming")
 local tokens=new_page("Tokens")
 local quests=new_page("Quests")
 local options=new_page("Settings")
+local hives=new_page("Hive")
 card(dashboard,"Honey: not connected")
 card(dashboard,"Pollen: not connected")
 local _,timer=card(dashboard,"Session: 00:00:00")
 local _,status=card(dashboard,"Navigation: Idle")
 local _,selected_field_status=card(dashboard,"Field: "..settings.field)
 local _,farm_status_label=card(dashboard,"Farming: Idle")
+local _,hive_status_label=card(dashboard,"Hive: Idle")
 local select_card,select_title=card(farming,"Selected field",82)
 select_title.Size=UDim2.new(1,-24,0,32)
 local field_button=make("TextButton",select_card,{
@@ -483,6 +589,35 @@ end)
 toggle(farming,"Auto Farm (activate collector)","farming",function(enabled)
     if enabled then start_farming() else stop_farming() end
 end)
+local claim_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,42),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="WALK TO & CLAIM HIVE",
+    Font=Enum.Font.GothamBold,
+    TextSize=12
+})
+rounded(claim_button,8)
+claim_button.Activated:Connect(function()
+    claim_hive()
+end)
+local stop_claim_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,38),
+    BackgroundColor3=colors.disabled,
+    TextColor3=colors.text,
+    Text="CANCEL HIVE NAVIGATION",
+    Font=Enum.Font.GothamMedium,
+    TextSize=12
+})
+rounded(stop_claim_button,8)
+stop_claim_button.Activated:Connect(function()
+    stop_hive_claim()
+    local character=player.Character
+    local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if humanoid and root then humanoid:MoveTo(root.Position) end
+end)
+card(hives,"Claim depends on visible game interaction")
 toggle(farming,"Auto Convert (UI only)","convert")
 toggle(tokens,"Collect Tokens (UI only)","tokens")
 toggle(quests,"Auto Quests (UI only)","quests")
@@ -526,6 +661,7 @@ end)
 gui.Destroying:Connect(function()
     cancel_navigation()
     stop_farming()
+    stop_hive_claim()
     movement:Disconnect()
     release:Disconnect()
 end)
@@ -539,6 +675,7 @@ task.spawn(function()
         status.Text="Navigation: "..navigation_status
         selected_field_status.Text="Field: "..settings.field
         farm_status_label.Text="Farming: "..farm_status
+        hive_status_label.Text="Hive: "..hive_status
         task.wait(.25)
     end
 end)
