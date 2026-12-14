@@ -67,6 +67,16 @@ local close=make("TextButton",header,{
     BackgroundColor3=colors.sidebar,TextColor3=colors.text
 })
 rounded(close)
+local stop_button=make("TextButton",header,{
+    Position=UDim2.new(1,-106,0,9),
+    Size=UDim2.fromOffset(62,30),
+    Text="STOP",TextSize=12,
+    Font=Enum.Font.GothamBold,
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    AutoButtonColor=true
+})
+rounded(stop_button)
 local sidebar=make("Frame",main,{
     Position=UDim2.fromOffset(0,48),
     Size=UDim2.new(.28,0,1,-48),
@@ -81,7 +91,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v1.9",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.0",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -327,6 +337,30 @@ local function start_farming()
         end
     end)
 end
+
+local shutdown_started=false
+local function stop_aries()
+    if shutdown_started then return end
+    shutdown_started=true
+
+    -- Invalidate running movement/farming coroutines before removing the interface.
+    for key,value in pairs(settings) do
+        if type(value)=="boolean" then settings[key]=false end
+    end
+    stop_farming()
+    cancel_navigation()
+
+    local character=player.Character
+    local active_tool=character and character:FindFirstChildOfClass("Tool")
+    if active_tool then
+        pcall(function() active_tool:Deactivate() end)
+    end
+
+    navigation_status="Stopped"
+    farm_status="Stopped"
+    gui:Destroy()
+end
+stop_button.Activated:Connect(stop_aries)
 
 local function toggle(parent,title,key,callback)
     local frame,text=card(parent,title)
