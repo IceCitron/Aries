@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.0",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v3.1",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -401,6 +401,7 @@ local function start_farming()
 end
 
 local cancel_selection=function() end
+local stop_hive_claim=function() end
 local shutdown_started=false
 local function stop_aries()
     if shutdown_started then return end
@@ -450,7 +451,7 @@ stop_button.Text="END"
 -- Never assumes private game remotes or claims success without confirmation.
 local hive_generation=0
 local hive_status="Idle"
-local function stop_hive_claim()
+stop_hive_claim=function()
     hive_generation+=1
     hive_status="Stopped"
 end
@@ -572,80 +573,88 @@ local function selected_hive_target()
     return part,prompt
 end
 
-local function find_visible_claim_button()
-    for _,element in ipairs(pg:GetDescendants()) do
-        if element:IsA("TextButton")
-            and element:IsDescendantOf(pg)
-            and not element:IsDescendantOf(gui)
-            and element.Visible and element.AbsoluteSize.X>0 and element.AbsoluteSize.Y>0 then
-            local current=element
-            local visible=true
-            while current and current~=pg do
-                if current:IsA("GuiObject") and not current.Visible then
-                    visible=false
-                    break
-                end
-                current=current.Parent
-            end
-            local caption=(element.Text or ""):lower()
-            if visible and caption:find("claim") and caption:find("hive") then
-                return element
-            end
-        end
+-- The claim request is device-independent. The server remains responsible
+-- for accepting the request, validating proximity and assigning ownership.
+local function hive_owned_by_player(hive)
+    if not hive then return false end
+    local owner=hive:FindFirstChild("Owner") or hive:FindFirstChild("ClaimedBy")
+    if not owner then return false end
+    if owner:IsA("ObjectValue") then return owner.Value==player end
+    if owner:IsA("StringValue") then
+        return owner.Value==player.Name or owner.Value==tostring(player.UserId)
+    end
+    if owner:IsA("IntValue") or owner:IsA("NumberValue") then
+        return owner.Value==player.UserId
+    end
+    return false
+end
+
+local function get_owned_hive()
+    local collection=workspace:FindFirstChild("Honeycombs")
+    if not collection then return nil end
+    for _,hive in ipairs(collection:GetChildren()) do
+        if hive_owned_by_player(hive) then return hive end
     end
     return nil
 end
 
-local function attempt_hive_input()
-    -- Mobile-only: never use keyboard/mouse input.
-    local button=find_visible_claim_button()
-    if not button then
-        return false,"No visible mobile Claim Hive button"
+local function request_hive_claim(hive,current)
+    if current~=hive_generation or not session.active then return end
+    if hive_owned_by_player(hive) then
+        hive_status="Hive claimed successfully"
+        return
     end
-
-    local center=button.AbsolutePosition+button.AbsoluteSize/2
-    -- Temporarily hide Aries so its UI cannot intercept the simulated tap.
-    local previously_visible=main.Visible
-    main.Visible=false
-    task.wait(.15)
-
-    local success=false
-    local reason="Mobile touch injection unavailable"
-    local service_ok,virtual_input=pcall(function()
-        return game:GetService("VirtualInputManager")
-    end)
-    if service_ok and virtual_input then
-        local touch_ok,err=pcall(function()
-            -- touchId=1, state 0=begin, 2=end (implementation-specific)
-            virtual_input:SendTouchEvent(1,0,center.X,center.Y)
-            task.wait(.12)
-            virtual_input:SendTouchEvent(1,2,center.X,center.Y)
-        end)
-        success=touch_ok
-        if not touch_ok then reason=tostring(err):sub(1,100) end
+    if read_hive_ownership(hive)~=false then
+        hive_status="Hive no longer free; try again"
+        return
     end
-
-    if not success then
-        -- Some mobile executors expose touchscreen input through tap helpers.
-        local touch_helper=rawget(_G,"tap") or rawget(_G,"tap_screen")
-        if type(touch_helper)=="function" then
-            local helper_ok,err=pcall(touch_helper,center.X,center.Y)
-            success=helper_ok
-            if not helper_ok then reason=tostring(err):sub(1,100) end
+    local id=hive:FindFirstChild("HiveID")
+    if not id or not (id:IsA("IntValue") or id:IsA("NumberValue") or id:IsA("StringValue")) then
+        hive_status="HiveID unavailable; claim manually"
+        return
+    end
+    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+    local remote=events and events:FindFirstChild("ClaimHive")
+    if not remote or not remote:IsA("RemoteEvent") then
+        hive_status="ClaimHive event unavailable; claim manually"
+        return
+    end
+    local existing=get_owned_hive()
+    if existing then
+        hive_status="You already own a hive"
+        return
+    end
+    hive_status="Requesting hive "..tostring(id.Value)
+    local ok=pcall(function() remote:FireServer(id.Value) end)
+    if not ok then
+        hive_status="Claim request failed; use Claim Hive manually"
+        return
+    end
+    local deadline=os.clock()+5
+    while os.clock()<deadline and current==hive_generation and session.active do
+        if hive_owned_by_player(hive) then
+            hive_status="Hive "..tostring(id.Value).." claimed successfully"
+            return
         end
+        if read_hive_ownership(hive)==true then
+            hive_status="Hive taken by another player; try again"
+            return
+        end
+        task.wait(.2)
     end
-
-    task.wait(.15)
-    main.Visible=previously_visible
-    if success then
-        return true,"Mobile claim tap attempted (unverified)"
+    if current==hive_generation and session.active then
+        hive_status="Claim not confirmed; tap Claim Hive manually"
     end
-    return false,"Tap the game's Claim Hive button manually: "..reason
 end
 
 local function claim_hive()
     if not session.active then return end
     stop_hive_claim()
+    if get_owned_hive() then hive_status="You already own a hive"; return end
+    settings.farming=false
+    settings.walking=false
+    stop_farming()
+    cancel_navigation()
     local current=hive_generation
     hive_status="Finding available hive"
     task.spawn(function()
@@ -659,7 +668,8 @@ local function claim_hive()
             hive_status=target_error or "No hive claim pads found"
             return
         end
-        if read_hive_ownership(detected_hive_model)~=false then
+        local target_hive=detected_hive_model
+        if not target_hive or read_hive_ownership(target_hive)~=false then
             hive_status="Hive no longer free; refresh detection"
             return
         end
@@ -705,26 +715,7 @@ local function claim_hive()
         hive_status="Standing on hive claim platform"
         task.wait(.35)
         if current~=hive_generation then return end
-        -- BSS presents a Claim Hive UI / E action near an unclaimed hive.
-        -- Only press the input when an actual claim button is visible or an
-        -- enabled claim prompt is found, to avoid interacting with occupied hives.
-        local claim_button=find_visible_claim_button()
-        if not claim_button and not (prompt and prompt.Parent and prompt.Enabled) then
-            hive_status="At pad, but no Claim Hive action visible; hive may be occupied"
-            return
-        end
-        hive_status="Mobile Claim Hive button detected; tapping"
-        local attempted,result=attempt_hive_input()
-        hive_status=result
-        if not attempted then return end
-        task.wait(.7)
-        if current~=hive_generation or not session.active then return end
-        local still_visible=find_visible_claim_button()
-        if still_visible then
-            hive_status="Claim still shown; tap Claim Hive manually"
-        else
-            hive_status="Mobile tap sent; verify hive ownership in game"
-        end
+        request_hive_claim(target_hive,current)
     end)
 end
 
