@@ -1,0 +1,893 @@
+-- Luau | Main.lua | Roblox client | BSSR remake navigation prototype
+-- Requires Workspace.Zones.Flowers; map compatibility outside the remake is unverified.
+local Players=game:GetService("Players")
+local PathfindingService=game:GetService("PathfindingService")
+local TweenService=game:GetService("TweenService")
+local UIS=game:GetService("UserInputService")
+local player=Players.LocalPlayer
+local pg=player:WaitForChild("PlayerGui")
+-- Make script instances independently stoppable across reloads.
+local shared_env=(_G or {})
+pcall(function()
+    if type(getgenv)=="function" then shared_env=getgenv() end
+end)
+local old_session=shared_env.AriesSession
+if type(old_session)=="table" and type(old_session.stop)=="function" then
+    pcall(old_session.stop)
+end
+local session={active=true}
+shared_env.AriesSession=session
+for _,previous in ipairs(pg:GetChildren()) do
+    if previous.Name=="AriesUI" then previous:Destroy() end
+end
+local colors={
+    background=Color3.fromRGB(242,242,244),
+    sidebar=Color3.fromRGB(229,229,232),
+    card=Color3.fromRGB(235,235,238),
+    accent=Color3.fromRGB(48,48,52),
+    text=Color3.fromRGB(38,38,42),
+    muted=Color3.fromRGB(128,128,134),
+    disabled=Color3.fromRGB(212,212,216),
+    border=Color3.fromRGB(218,218,221)
+}
+local field_names={
+    "Nearest Flower","Sunflower Field","Dandelion Field","Mushroom Field",
+    "Blue Flower Field","Clover Field","Spider Field","Bamboo Field",
+    "Strawberry Field","Pineapple Patch","Pumpkin Patch","Cactus Field",
+    "Rose Field","Pine Tree Forest","Stump Field","Mountain Top Field",
+    "Coconut Field","Pepper Patch"
+}
+local field_index=1
+local settings={walking=false,farming=false,field=field_names[field_index],convert=false,tokens=false,quests=false}
+local function make(class,parent,properties)
+    local instance=Instance.new(class)
+    for key,value in pairs(properties or {}) do instance[key]=value end
+    instance.Parent=parent
+    return instance
+end
+local function rounded(object,radius)
+    make("UICorner",object,{CornerRadius=UDim.new(0,radius or 8)})
+end
+local function animate(object,properties)
+    TweenService:Create(object,TweenInfo.new(0.18),properties):Play()
+end
+local function label(parent,value,size)
+    return make("TextLabel",parent,{
+        Size=size or UDim2.new(1,0,0,36),
+        BackgroundTransparency=1,
+        Text=value,TextSize=13,
+        TextColor3=colors.text,
+        TextXAlignment=Enum.TextXAlignment.Left,
+        Font=Enum.Font.GothamMedium
+    })
+end
+local gui=make("ScreenGui",pg,{Name="AriesUI",ResetOnSpawn=false,DisplayOrder=100})
+local main=make("Frame",gui,{
+    AnchorPoint=Vector2.new(.5,.5),
+    Position=UDim2.fromScale(.5,.5),
+    Size=UDim2.fromScale(.9,.8),
+    BackgroundColor3=colors.background,
+    BorderSizePixel=0,ClipsDescendants=true
+})
+rounded(main,14)
+make("UISizeConstraint",main,{MaxSize=Vector2.new(700,460)})
+local header=make("Frame",main,{
+    Size=UDim2.new(1,0,0,48),
+    BackgroundColor3=colors.background,BorderSizePixel=0,Active=true
+})
+local title=label(header,"♈  ARIES",UDim2.new(1,-70,1,0))
+title.Position=UDim2.fromOffset(16,0)
+title.TextSize=20
+title.Font=Enum.Font.GothamBold
+local close=make("TextButton",header,{
+    Position=UDim2.new(1,-38,0,9),
+    Size=UDim2.fromOffset(30,30),
+    Text="×",TextSize=22,
+    BackgroundColor3=colors.sidebar,TextColor3=colors.text
+})
+rounded(close)
+local stop_button=make("TextButton",header,{
+    Position=UDim2.new(1,-106,0,9),
+    Size=UDim2.fromOffset(62,30),
+    Text="STOP",TextSize=12,
+    Font=Enum.Font.GothamBold,
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    AutoButtonColor=true
+})
+rounded(stop_button)
+local sidebar=make("Frame",main,{
+    Position=UDim2.fromOffset(0,48),
+    Size=UDim2.new(.28,0,1,-48),
+    BackgroundColor3=colors.sidebar,BorderSizePixel=0
+})
+local subtitle=label(sidebar,"BEE EDITION",UDim2.new(1,-20,0,30))
+subtitle.Position=UDim2.fromOffset(10,6)
+subtitle.TextSize=10
+subtitle.TextColor3=colors.muted
+local nav=make("Frame",sidebar,{
+    Position=UDim2.fromOffset(8,42),
+    Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
+})
+make("UIListLayout",nav,{Padding=UDim.new(0,7)})
+local version=label(sidebar,"ARIES / v2.7",UDim2.new(1,-20,0,20))
+version.Position=UDim2.new(0,10,1,-25)
+version.TextSize=10
+version.TextColor3=colors.muted
+local body=make("Frame",main,{
+    Position=UDim2.new(.28,12,0,60),
+    Size=UDim2.new(.72,-24,1,-72),
+    BackgroundTransparency=1
+})
+local pages={}
+local tabs={}
+local function select_page(name)
+    for key,page in pairs(pages) do
+        local active=key==name
+        page.Visible=active
+        animate(tabs[key],{
+            BackgroundColor3=active and colors.accent or colors.card,
+            TextColor3=active and colors.background or colors.text
+        })
+    end
+end
+local function new_page(name)
+    local tab=make("TextButton",nav,{
+        Size=UDim2.new(1,0,0,36),Text=name,TextSize=12,
+        BackgroundColor3=colors.card,TextColor3=colors.text,
+        Font=Enum.Font.GothamMedium
+    })
+    rounded(tab)
+    tabs[name]=tab
+    local page=make("ScrollingFrame",body,{
+        Size=UDim2.fromScale(1,1),
+        BackgroundTransparency=1,BorderSizePixel=0,
+        AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        CanvasSize=UDim2.new(),
+        ScrollBarThickness=3,Visible=false
+    })
+    make("UIListLayout",page,{Padding=UDim.new(0,8)})
+    local heading=label(page,name,UDim2.new(1,-6,0,36))
+    heading.TextSize=22
+    heading.Font=Enum.Font.GothamBold
+    pages[name]=page
+    tab.Activated:Connect(function() select_page(name) end)
+    return page
+end
+local function card(parent,value,height)
+    local frame=make("Frame",parent,{
+        Size=UDim2.new(1,-6,0,height or 48),
+        BackgroundColor3=colors.card,BorderSizePixel=0
+    })
+    rounded(frame)
+    make("UIStroke",frame,{Color=colors.border,Thickness=1})
+    local text=label(frame,value,UDim2.new(1,-24,1,0))
+    text.Position=UDim2.fromOffset(12,0)
+    return frame,text
+end
+local generation=0
+local navigation_status="Idle"
+local function cancel_navigation()
+    generation+=1
+    local character=player.Character
+    local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if humanoid and root then humanoid:MoveTo(root.Position) end
+end
+
+local function find_flower_collection()
+    local zones=workspace:FindFirstChild("Zones")
+    local flowers=zones and zones:FindFirstChild("Flowers")
+    if flowers then return flowers end
+    -- This is intentionally a fallback for remakes; no original BSS map path is assumed.
+    return workspace:FindFirstChild("Flowers")
+end
+
+local function nearest_flower(root,folder)
+    local nearest,distance
+    for _,descendant in ipairs(folder:GetDescendants()) do
+        if descendant:IsA("BasePart") then
+            local d=(Vector3.new(descendant.Position.X,root.Position.Y,descendant.Position.Z)-root.Position).Magnitude
+            if not distance or d<distance then
+                nearest=descendant
+                distance=d
+            end
+        end
+    end
+    return nearest
+end
+
+local function normalize_name(value)
+    return string.lower(value):gsub("[^%a%d]","")
+end
+
+local function selected_field_target(root)
+    if settings.field=="Nearest Flower" then
+        local flowers=find_flower_collection()
+        if not flowers then
+            return nil,"No Flowers container found"
+        end
+        local part=nearest_flower(root,flowers)
+        if not part then return nil,"No flower parts found" end
+        return part
+    end
+
+    local desired=normalize_name(settings.field)
+    local short=desired:gsub("field$",""):gsub("patch$",""):gsub("forest$","")
+    local best,best_score
+    for _,item in ipairs(workspace:GetDescendants()) do
+        if item:IsA("BasePart") or item:IsA("Model") then
+            local name=normalize_name(item.Name)
+            if name==desired or (short~="" and name==short) then
+                local score=0
+                if name==desired then score+=100 end
+                if item:IsA("Model") then score+=20 end
+                if item:FindFirstAncestor("FieldZones")
+                    or item:FindFirstAncestor("FlowerZones")
+                    or item:FindFirstAncestor("Fields") then score+=35 end
+                if not best or score>best_score then
+                    best=item
+                    best_score=score
+                end
+            end
+        end
+    end
+    if not best then
+        return nil,"Field not found: "..settings.field
+    end
+    if best:IsA("BasePart") then return best end
+    local part=best.PrimaryPart or best:FindFirstChildWhichIsA("BasePart",true)
+    if part then return part end
+    return nil,"Field has no parts: "..settings.field
+end
+
+local function walk_direct(humanoid,root,destination,current)
+    navigation_status="Direct walking fallback"
+    humanoid:MoveTo(destination)
+    local start=os.clock()
+    while current==generation and session.active and humanoid.Health>0 and os.clock()-start<12 do
+        if (Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(destination.X,0,destination.Z)).Magnitude<6 then
+            navigation_status="Destination reached"
+            return true
+        end
+        task.wait(.2)
+    end
+    if current==generation then navigation_status="Walk blocked / timed out" end
+    return false
+end
+
+local function navigate()
+    if not session.active then return end
+    cancel_navigation()
+    local current=generation
+    navigation_status="Finding "..settings.field
+    task.spawn(function()
+        local character=player.Character or player.CharacterAdded:Wait()
+        if current~=generation or not session.active then return end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        local root=character:FindFirstChild("HumanoidRootPart")
+        if not humanoid or not root then
+            navigation_status="Character parts missing"
+            return
+        end
+        local target,target_error=selected_field_target(root)
+        if not target then
+            navigation_status=target_error or "Field target unavailable"
+            return
+        end
+        navigation_status="Target: "..settings.field
+        -- Find navigable ground close to the selected target.
+        local origin=target.Position+Vector3.new(0,20,0)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        local flowers=find_flower_collection()
+        params.FilterDescendantsInstances=flowers and {character,flowers} or {character}
+        local hit=workspace:Raycast(origin,Vector3.new(0,-80,0),params)
+        local destination=hit and (hit.Position+Vector3.new(0,2.5,0))
+            or Vector3.new(target.Position.X,root.Position.Y,target.Position.Z)
+
+        for attempt=1,2 do
+            if current~=generation then return end
+            navigation_status="Pathfinding ("..attempt.."/2)"
+            local path=PathfindingService:CreatePath({
+                AgentRadius=2,AgentHeight=5,
+                AgentCanJump=true,WaypointSpacing=4
+            })
+            local ok=pcall(function() path:ComputeAsync(root.Position,destination) end)
+            if ok and path.Status==Enum.PathStatus.Success then
+                local complete=true
+                for _,waypoint in ipairs(path:GetWaypoints()) do
+                    if current~=generation then return end
+                    if waypoint.Action==Enum.PathWaypointAction.Jump then
+                        humanoid.Jump=true
+                    end
+                    humanoid:MoveTo(waypoint.Position)
+                    navigation_status="Walking: "..math.floor((root.Position-destination).Magnitude).." studs"
+                    if not humanoid.MoveToFinished:Wait() then
+                        complete=false
+                        break
+                    end
+                end
+                if complete then
+                    navigation_status="Destination reached"
+                    return
+                end
+            end
+            task.wait(.2)
+        end
+        if current==generation then
+            walk_direct(humanoid,root,destination,current)
+        end
+    end)
+end
+
+
+-- Farming uses ordinary equipped-tool activation; it does not invoke game remotes.
+local farm_generation=0
+local farm_status="Idle"
+local farm_attempts=0
+local function stop_farming()
+    farm_generation+=1
+    farm_status="Stopped"
+end
+local function get_gathering_tool(character, humanoid)
+    local tool=character:FindFirstChildOfClass("Tool")
+    if tool then return tool end
+    local backpack=player:FindFirstChildOfClass("Backpack")
+    local candidate=backpack and backpack:FindFirstChildOfClass("Tool")
+    if candidate then
+        humanoid:EquipTool(candidate)
+        return character:FindFirstChildOfClass("Tool")
+    end
+    return nil
+end
+local function start_farming()
+    if not session.active then return end
+    stop_farming()
+    local farm_id=farm_generation
+    farm_attempts=0
+    task.spawn(function()
+        local character=player.Character or player.CharacterAdded:Wait()
+        if farm_id~=farm_generation then return end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        if not humanoid then farm_status="Humanoid unavailable"; return end
+
+        -- Navigate once, then operate the equipped collector tool.
+        farm_status="Walking to field"
+        navigate()
+        local deadline=os.clock()+35
+        while farm_id==farm_generation and session.active and os.clock()<deadline do
+            if navigation_status=="Destination reached" then break end
+            if navigation_status:find("missing") or navigation_status:find("unavailable")
+                or navigation_status:find("not supported") or navigation_status:find("No BaseParts")
+                or navigation_status:find("blocked") then
+                farm_status="Navigation failed: "..navigation_status
+                return
+            end
+            task.wait(.3)
+        end
+        if farm_id~=farm_generation then return end
+        if navigation_status~="Destination reached" then
+            farm_status="Could not reach field: "..navigation_status
+            return
+        end
+
+        while farm_id==farm_generation and settings.farming and session.active do
+            character=player.Character
+            humanoid=character and character:FindFirstChildOfClass("Humanoid")
+            if not humanoid or humanoid.Health<=0 then
+                farm_status="Character unavailable"
+                break
+            end
+            local tool=get_gathering_tool(character,humanoid)
+            if not tool then
+                farm_status="No Tool equipped; equip a collector"
+                break
+            end
+            local ok,err=pcall(function() tool:Activate() end)
+            if not ok then
+                farm_status="Activation error: "..tostring(err):sub(1,80)
+                break
+            end
+            farm_attempts+=1
+            farm_status="Activating "..tool.Name.." ("..farm_attempts..")"
+            task.wait(.55) -- avoid rapid activation; actual cooldown is game-specific
+            pcall(function() tool:Deactivate() end)
+        end
+        if farm_id==farm_generation and farm_status:find("Activating") then
+            farm_status="Stopped"
+        end
+    end)
+end
+
+local shutdown_started=false
+local function stop_aries()
+    if shutdown_started then return end
+    shutdown_started=true
+    session.active=false
+    if shared_env.AriesSession==session then shared_env.AriesSession=nil end
+
+    -- Invalidate running movement/farming coroutines before removing the interface.
+    for key,value in pairs(settings) do
+        if type(value)=="boolean" then settings[key]=false end
+    end
+    stop_farming()
+    cancel_navigation()
+    stop_hive_claim()
+
+    local character=player.Character
+    local active_tool=character and character:FindFirstChildOfClass("Tool")
+    if active_tool then
+        pcall(function() active_tool:Deactivate() end)
+    end
+
+    navigation_status="Stopped"
+    farm_status="Stopped"
+    gui:Destroy()
+end
+session.stop=stop_aries
+stop_button.Activated:Connect(stop_aries)
+-- Persistent emergency shutdown remains visible even when the main window is hidden.
+local terminate_button=make("TextButton",gui,{
+    Name="TerminateAries",
+    Position=UDim2.new(1,-112,0,65),
+    Size=UDim2.fromOffset(100,38),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="TERMINATE",
+    Font=Enum.Font.GothamBold,
+    TextSize=12,
+    ZIndex=20
+})
+rounded(terminate_button,9)
+terminate_button.Activated:Connect(stop_aries)
+stop_button.Text="END"
+
+
+-- Hive claim helper: uses replicated interaction prompts where available.
+-- Never assumes private game remotes or claims success without confirmation.
+local hive_generation=0
+local hive_status="Idle"
+local function stop_hive_claim()
+    hive_generation+=1
+    hive_status="Stopped"
+end
+local selected_hive_index=1
+local hive_candidates={}
+local function hive_claimed(part)
+    local node=part
+    for _=1,4 do
+        if not node or node==workspace then break end
+        for _,attr in ipairs({"Claimed","Occupied","IsClaimed"}) do
+            if node:GetAttribute(attr)==true then return true end
+        end
+        for _,key in ipairs({"Owner","ClaimedBy","OwnerName"}) do
+            local owner=node:FindFirstChild(key)
+            if owner then
+                if owner:IsA("ObjectValue") and owner.Value then return true end
+                if owner:IsA("StringValue") and owner.Value~="" then return true end
+                if owner:IsA("IntValue") and owner.Value>0 then return true end
+            end
+        end
+        node=node.Parent
+    end
+    return false
+end
+local function refresh_hive_candidates()
+    local found,seen={},{}
+    for _,item in ipairs(workspace:GetDescendants()) do
+        if item:IsA("BasePart") then
+            local name=item.Name:lower()
+            local parent=item.Parent
+            local p_name=parent and parent.Name:lower() or ""
+            local grand=parent and parent.Parent
+            local g_name=grand and grand.Name:lower() or ""
+            local ancestry=p_name.." "..g_name
+            local inside_hives=ancestry:find("hive") or ancestry:find("honeycomb")
+            local is_pad=name:find("claim") or name:find("pad")
+                or name:find("platform") or name:find("base")
+            -- Prefer claim platforms rather than the nearest entire honeycomb.
+            if (inside_hives and is_pad) or name:find("hiveclaim")
+                or name:find("claimhive") then
+                local key=math.floor(item.Position.X/8)..":"..math.floor(item.Position.Z/8)
+                if not seen[key] and not hive_claimed(item) then
+                    seen[key]=true
+                    table.insert(found,item)
+                end
+            end
+        end
+    end
+    table.sort(found,function(left,right)
+        if math.abs(left.Position.X-right.Position.X)>4 then
+            return left.Position.X<right.Position.X
+        end
+        return left.Position.Z<right.Position.Z
+    end)
+    hive_candidates=found
+    if selected_hive_index>#found then selected_hive_index=1 end
+    return #found
+end
+local function selected_hive_target()
+    refresh_hive_candidates()
+    local target=hive_candidates[selected_hive_index]
+    if not target then return nil,nil,"No claim pads detected" end
+    local prompt
+    for _,child in ipairs(target:GetDescendants()) do
+        if child:IsA("ProximityPrompt") and child.Enabled
+            and child.ActionText:lower():find("claim") then
+            prompt=child
+            break
+        end
+    end
+    return target,prompt
+end
+
+local function find_visible_claim_button()
+    for _,element in ipairs(pg:GetDescendants()) do
+        if element:IsA("TextButton")
+            and element:IsDescendantOf(pg)
+            and not element:IsDescendantOf(gui)
+            and element.Visible and element.AbsoluteSize.X>0 and element.AbsoluteSize.Y>0 then
+            local current=element
+            local visible=true
+            while current and current~=pg do
+                if current:IsA("GuiObject") and not current.Visible then
+                    visible=false
+                    break
+                end
+                current=current.Parent
+            end
+            local caption=(element.Text or ""):lower()
+            if visible and caption:find("claim") and caption:find("hive") then
+                return element
+            end
+        end
+    end
+    return nil
+end
+
+local function attempt_hive_input()
+    -- Mobile-only: never use keyboard/mouse input.
+    local button=find_visible_claim_button()
+    if not button then
+        return false,"No visible mobile Claim Hive button"
+    end
+
+    local center=button.AbsolutePosition+button.AbsoluteSize/2
+    -- Temporarily hide Aries so its UI cannot intercept the simulated tap.
+    local previously_visible=main.Visible
+    main.Visible=false
+    task.wait(.15)
+
+    local success=false
+    local reason="Mobile touch injection unavailable"
+    local service_ok,virtual_input=pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+    if service_ok and virtual_input then
+        local touch_ok,err=pcall(function()
+            -- touchId=1, state 0=begin, 2=end (implementation-specific)
+            virtual_input:SendTouchEvent(1,0,center.X,center.Y)
+            task.wait(.12)
+            virtual_input:SendTouchEvent(1,2,center.X,center.Y)
+        end)
+        success=touch_ok
+        if not touch_ok then reason=tostring(err):sub(1,100) end
+    end
+
+    if not success then
+        -- Some mobile executors expose touchscreen input through tap helpers.
+        local touch_helper=rawget(_G,"tap") or rawget(_G,"tap_screen")
+        if type(touch_helper)=="function" then
+            local helper_ok,err=pcall(touch_helper,center.X,center.Y)
+            success=helper_ok
+            if not helper_ok then reason=tostring(err):sub(1,100) end
+        end
+    end
+
+    task.wait(.15)
+    main.Visible=previously_visible
+    if success then
+        return true,"Mobile claim tap attempted (unverified)"
+    end
+    return false,"Tap the game's Claim Hive button manually: "..reason
+end
+
+local function claim_hive()
+    if not session.active then return end
+    stop_hive_claim()
+    local current=hive_generation
+    hive_status="Finding available hive"
+    task.spawn(function()
+        local character=player.Character or player.CharacterAdded:Wait()
+        if current~=hive_generation or not session.active then return end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        local root=character:FindFirstChild("HumanoidRootPart")
+        if not humanoid or not root then hive_status="Character unavailable"; return end
+        local destination_part,prompt,target_error=selected_hive_target()
+        if not destination_part then
+            hive_status=target_error or "No hive claim pads found"
+            return
+        end
+        if hive_claimed(destination_part) then
+            hive_status="Selected hive already claimed"
+            return
+        end
+        hive_status=prompt and "Claim prompt found" or "Selected pad; claim may be manual"
+        -- Aim for the TOP CENTER of the claim platform, not the hive wall.
+        -- Move only when a valid claim prompt was found, and stop within range.
+        local position=destination_part.Position+
+            Vector3.new(0,destination_part.Size.Y/2+2.5,0)
+        hive_status="Target: "..destination_part:GetFullName()
+        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+        local ok=pcall(function() path:ComputeAsync(root.Position,position) end)
+        if ok and path.Status==Enum.PathStatus.Success then
+            for _,waypoint in ipairs(path:GetWaypoints()) do
+                if current~=hive_generation then return end
+                if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
+                hive_status="Walking to hive"
+                humanoid:MoveTo(waypoint.Position)
+                if not humanoid.MoveToFinished:Wait() then break end
+            end
+        end
+        if current~=hive_generation then return end
+        -- Move onto the center and stop trying once close. Avoid orbiting
+        -- a pad because its Y height differs from HumanoidRootPart height.
+        local function horizontal_distance()
+            return (Vector3.new(root.Position.X,0,root.Position.Z)-
+                Vector3.new(position.X,0,position.Z)).Magnitude
+        end
+        if horizontal_distance()>3.5 then
+            hive_status="Stepping onto claim platform"
+            local started=os.clock()
+            while current==hive_generation and session.active and os.clock()-started<9 do
+                humanoid:MoveTo(position)
+                if horizontal_distance()<=3.5 then break end
+                task.wait(.35)
+            end
+        end
+        if current~=hive_generation then return end
+        if horizontal_distance()>6 then
+            hive_status="Cannot reach claim pad; stop and try manually"
+            return
+        end
+        humanoid:MoveTo(root.Position)
+        hive_status="Standing on hive claim platform"
+        task.wait(.35)
+        if current~=hive_generation then return end
+        -- BSS presents a Claim Hive UI / E action near an unclaimed hive.
+        -- Only press the input when an actual claim button is visible or an
+        -- enabled claim prompt is found, to avoid interacting with occupied hives.
+        local claim_button=find_visible_claim_button()
+        if not claim_button and not (prompt and prompt.Parent and prompt.Enabled) then
+            hive_status="At pad, but no Claim Hive action visible; hive may be occupied"
+            return
+        end
+        hive_status="Mobile Claim Hive button detected; tapping"
+        local attempted,result=attempt_hive_input()
+        hive_status=result
+        if not attempted then return end
+        task.wait(.7)
+        if current~=hive_generation or not session.active then return end
+        local still_visible=find_visible_claim_button()
+        if still_visible then
+            hive_status="Claim still shown; tap Claim Hive manually"
+        else
+            hive_status="Mobile tap sent; verify hive ownership in game"
+        end
+    end)
+end
+
+local function toggle(parent,title,key,callback)
+    local frame,text=card(parent,title)
+    text.Size=UDim2.new(1,-76,1,0)
+    local button=make("TextButton",frame,{
+        Position=UDim2.new(1,-60,.5,-13),
+        Size=UDim2.fromOffset(48,26),
+        BackgroundColor3=colors.disabled,Text=""
+    })
+    rounded(button,20)
+    local knob=make("Frame",button,{
+        Size=UDim2.fromOffset(20,20),
+        Position=UDim2.fromOffset(3,3),
+        BackgroundColor3=colors.background
+    })
+    rounded(knob,20)
+    button.Activated:Connect(function()
+        settings[key]=not settings[key]
+        animate(button,{BackgroundColor3=settings[key] and colors.accent or colors.disabled})
+        animate(knob,{Position=UDim2.fromOffset(settings[key] and 25 or 3,3)})
+        if callback then callback(settings[key]) end
+    end)
+end
+local dashboard=new_page("Dashboard")
+local farming=new_page("Farming")
+local tokens=new_page("Tokens")
+local quests=new_page("Quests")
+local options=new_page("Settings")
+local hives=new_page("Hive")
+card(dashboard,"Honey: not connected")
+card(dashboard,"Pollen: not connected")
+local _,timer=card(dashboard,"Session: 00:00:00")
+local _,status=card(dashboard,"Navigation: Idle")
+local _,selected_field_status=card(dashboard,"Field: "..settings.field)
+local _,farm_status_label=card(dashboard,"Farming: Idle")
+local _,hive_status_label=card(dashboard,"Hive: Idle")
+local select_card,select_title=card(farming,"Selected field",82)
+select_title.Size=UDim2.new(1,-24,0,32)
+local field_button=make("TextButton",select_card,{
+    Position=UDim2.fromOffset(10,37),
+    Size=UDim2.new(1,-20,0,34),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Font=Enum.Font.GothamMedium,
+    TextSize=12,
+    Text=field_names[field_index].."  >"
+})
+rounded(field_button,8)
+field_button.Activated:Connect(function()
+    field_index=field_index%#field_names+1
+    settings.field=field_names[field_index]
+    field_button.Text=settings.field.."  >"
+    -- Selection does not move the character until Walk / Auto Farm is started.
+end)
+local walk_button=make("TextButton",farming,{
+    Size=UDim2.new(1,-6,0,40),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="WALK TO SELECTED FIELD",
+    Font=Enum.Font.GothamBold,
+    TextSize=12
+})
+rounded(walk_button,8)
+walk_button.Activated:Connect(function()
+    if settings.farming then settings.farming=false; stop_farming() end
+    navigate()
+end)
+
+toggle(farming,"Walk to selected field","walking",function(enabled)
+    if enabled then navigate()
+    else cancel_navigation(); navigation_status="Idle" end
+end)
+toggle(farming,"Auto Farm (activate collector)","farming",function(enabled)
+    if enabled then start_farming() else stop_farming() end
+end)
+local hive_selector=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,42),
+    BackgroundColor3=colors.card,
+    TextColor3=colors.text,
+    Text="SELECT HIVE",
+    Font=Enum.Font.GothamMedium,
+    TextSize=12,
+    TextWrapped=true
+})
+rounded(hive_selector,8)
+local function update_hive_selector()
+    local count=refresh_hive_candidates()
+    if count==0 then
+        hive_selector.Text="NO CLAIM PADS DETECTED"
+        hive_status="No claim pads detected; map structure unknown"
+    else
+        local target=hive_candidates[selected_hive_index]
+        hive_selector.Text="HIVE "..selected_hive_index.." / "..count..
+            "  ›  ("..math.floor(target.Position.X)..", "..math.floor(target.Position.Z)..")"
+        hive_status="Selected hive "..selected_hive_index.." (occupancy not fully verified)"
+    end
+end
+hive_selector.Activated:Connect(function()
+    local count=refresh_hive_candidates()
+    if count>0 then selected_hive_index=selected_hive_index%count+1 end
+    update_hive_selector()
+end)
+local refresh_hives_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,34),
+    BackgroundColor3=colors.disabled,
+    TextColor3=colors.text,
+    Text="REFRESH HIVE LIST",
+    Font=Enum.Font.GothamMedium,
+    TextSize=12
+})
+rounded(refresh_hives_button,8)
+refresh_hives_button.Activated:Connect(update_hive_selector)
+update_hive_selector()
+
+local claim_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,42),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="WALK TO & CLAIM HIVE",
+    Font=Enum.Font.GothamBold,
+    TextSize=12
+})
+rounded(claim_button,8)
+claim_button.Activated:Connect(function()
+    claim_hive()
+end)
+local stop_claim_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,38),
+    BackgroundColor3=colors.disabled,
+    TextColor3=colors.text,
+    Text="CANCEL HIVE NAVIGATION",
+    Font=Enum.Font.GothamMedium,
+    TextSize=12
+})
+rounded(stop_claim_button,8)
+stop_claim_button.Activated:Connect(function()
+    stop_hive_claim()
+    local character=player.Character
+    local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if humanoid and root then humanoid:MoveTo(root.Position) end
+end)
+card(hives,"Only claim when game shows Claim Hive")
+toggle(farming,"Auto Convert (UI only)","convert")
+toggle(tokens,"Collect Tokens (UI only)","tokens")
+toggle(quests,"Auto Quests (UI only)","quests")
+local terminate_settings=make("TextButton",options,{
+    Size=UDim2.new(1,-6,0,44),
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background,
+    Text="TERMINATE ARIES",
+    Font=Enum.Font.GothamBold,
+    TextSize=12
+})
+rounded(terminate_settings,9)
+terminate_settings.Activated:Connect(stop_aries)
+card(options,"Project: ARIES")
+card(options,"Theme: Light Monochrome")
+card(options,"Mode: Field collector test")
+local launcher=make("TextButton",gui,{
+    Position=UDim2.fromOffset(14,65),
+    Size=UDim2.fromOffset(84,36),
+    Text="♈ ARIES",TextSize=12,
+    Font=Enum.Font.GothamBold,
+    BackgroundColor3=colors.accent,
+    TextColor3=colors.background
+})
+rounded(launcher)
+launcher.Activated:Connect(function() main.Visible=not main.Visible end)
+close.Activated:Connect(function() main.Visible=false end)
+local dragging,origin,starting
+header.InputBegan:Connect(function(input)
+    if input.UserInputType==Enum.UserInputType.MouseButton1
+        or input.UserInputType==Enum.UserInputType.Touch then
+        dragging=input
+        origin=input.Position
+        starting=main.Position
+    end
+end)
+local movement=UIS.InputChanged:Connect(function(input)
+    if dragging and (input==dragging or
+        (dragging.UserInputType==Enum.UserInputType.MouseButton1
+        and input.UserInputType==Enum.UserInputType.MouseMovement)) then
+        local delta=input.Position-origin
+        main.Position=UDim2.new(
+            starting.X.Scale,starting.X.Offset+delta.X,
+            starting.Y.Scale,starting.Y.Offset+delta.Y
+        )
+    end
+end)
+local release=UIS.InputEnded:Connect(function(input)
+    if input==dragging then dragging=nil end
+end)
+gui.Destroying:Connect(function()
+    cancel_navigation()
+    stop_farming()
+    stop_hive_claim()
+    movement:Disconnect()
+    release:Disconnect()
+end)
+local started=os.clock()
+select_page("Dashboard")
+task.spawn(function()
+    while gui.Parent and session.active do
+        local seconds=math.floor(os.clock()-started)
+        timer.Text=string.format("Session: %02d:%02d:%02d",
+            math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
+        status.Text="Navigation: "..navigation_status
+        selected_field_status.Text="Field: "..settings.field
+        farm_status_label.Text="Farming: "..farm_status
+        hive_status_label.Text="Hive: "..hive_status
+        task.wait(.25)
+    end
+end)
