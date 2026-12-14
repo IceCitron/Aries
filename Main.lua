@@ -80,7 +80,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v1.3",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v1.5",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -144,47 +144,85 @@ local function cancel_navigation()
     local root=character and character:FindFirstChild("HumanoidRootPart")
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end
+
+local function find_flower_collection()
+    local zones=workspace:FindFirstChild("Zones")
+    local flowers=zones and zones:FindFirstChild("Flowers")
+    if flowers then return flowers end
+    -- This is intentionally a fallback for remakes; no original BSS map path is assumed.
+    return workspace:FindFirstChild("Flowers")
+end
+
 local function nearest_flower(root,folder)
     local nearest,distance
     for _,descendant in ipairs(folder:GetDescendants()) do
-        local part
-        if descendant:IsA("BasePart") then part=descendant
-        elseif descendant:IsA("Model") then part=descendant.PrimaryPart end
-        if part then
-            local d=(part.Position-root.Position).Magnitude
-            if not distance or d<distance then nearest=part; distance=d end
+        if descendant:IsA("BasePart") and descendant.Name:lower():find("flower") then
+            local d=(Vector3.new(descendant.Position.X,root.Position.Y,descendant.Position.Z)-root.Position).Magnitude
+            if not distance or d<distance then
+                nearest=descendant
+                distance=d
+            end
         end
     end
     return nearest
 end
+
+local function walk_direct(humanoid,root,destination,current)
+    navigation_status="Direct walking fallback"
+    humanoid:MoveTo(destination)
+    local start=os.clock()
+    while current==generation and humanoid.Health>0 and os.clock()-start<12 do
+        if (Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(destination.X,0,destination.Z)).Magnitude<6 then
+            navigation_status="Destination reached"
+            return true
+        end
+        task.wait(.2)
+    end
+    if current==generation then navigation_status="Walk blocked / timed out" end
+    return false
+end
+
 local function navigate()
     cancel_navigation()
     local current=generation
-    navigation_status="Finding flowers"
+    navigation_status="Searching remake map"
     task.spawn(function()
-        local character=player.Character
-        local humanoid=character and character:FindFirstChildOfClass("Humanoid")
-        local root=character and character:FindFirstChild("HumanoidRootPart")
-        local zones=workspace:FindFirstChild("Zones")
-        local flowers=zones and zones:FindFirstChild("Flowers")
-        if not humanoid or not root then navigation_status="Character missing"; return end
-        if not flowers then navigation_status="Workspace.Zones.Flowers missing"; return end
+        local character=player.Character or player.CharacterAdded:Wait()
+        if current~=generation then return end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        local root=character:FindFirstChild("HumanoidRootPart")
+        if not humanoid or not root then
+            navigation_status="Character parts missing"
+            return
+        end
+        local flowers=find_flower_collection()
+        if not flowers then
+            navigation_status="Map not supported: Flowers folder missing"
+            return
+        end
         local target=nearest_flower(root,flowers)
-        if not target then navigation_status="No flower parts found"; return end
-        local destination=target.Position+Vector3.new(0,target.Size.Y/2,0)
-        for attempt=1,3 do
+        if not target then
+            navigation_status="No flower parts under "..flowers:GetFullName()
+            return
+        end
+        -- Pathfinding destinations must be on navigable ground, not above flower petals.
+        local origin=target.Position+Vector3.new(0,20,0)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={character,flowers}
+        local hit=workspace:Raycast(origin,Vector3.new(0,-80,0),params)
+        local destination=hit and (hit.Position+Vector3.new(0,2.5,0))
+            or Vector3.new(target.Position.X,root.Position.Y,target.Position.Z)
+
+        for attempt=1,2 do
             if current~=generation then return end
-            navigation_status="Planning route ("..attempt.."/3)"
+            navigation_status="Pathfinding ("..attempt.."/2)"
             local path=PathfindingService:CreatePath({
                 AgentRadius=2,AgentHeight=5,
                 AgentCanJump=true,WaypointSpacing=4
             })
-            local ok=pcall(function()
-                path:ComputeAsync(root.Position,destination)
-            end)
-            if current~=generation then return end
+            local ok=pcall(function() path:ComputeAsync(root.Position,destination) end)
             if ok and path.Status==Enum.PathStatus.Success then
-                navigation_status="Walking"
                 local complete=true
                 for _,waypoint in ipairs(path:GetWaypoints()) do
                     if current~=generation then return end
@@ -192,18 +230,25 @@ local function navigate()
                         humanoid.Jump=true
                     end
                     humanoid:MoveTo(waypoint.Position)
+                    navigation_status="Walking: "..math.floor((root.Position-destination).Magnitude).." studs"
                     if not humanoid.MoveToFinished:Wait() then
                         complete=false
                         break
                     end
                 end
-                if complete then navigation_status="Destination reached"; return end
+                if complete then
+                    navigation_status="Destination reached"
+                    return
+                end
             end
-            task.wait(.3)
+            task.wait(.2)
         end
-        if current==generation then navigation_status="Path unavailable" end
+        if current==generation then
+            walk_direct(humanoid,root,destination,current)
+        end
     end)
 end
+
 local function toggle(parent,title,key,callback)
     local frame,text=card(parent,title)
     text.Size=UDim2.new(1,-76,1,0)
