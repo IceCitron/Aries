@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v3.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -240,17 +240,20 @@ local function field_destinations(target,character,root)
         local p=cf:PointToWorldSpace(Vector3.new(x,0,z))
         local origin=Vector3.new(p.X,cf.Position.Y+size.Y/2+8,p.Z)
         local hit=workspace:Raycast(origin,Vector3.new(0,-math.max(28,size.Y+20),0),params)
-        -- Compute paths to the actual surface, not an airborne endpoint.
+        -- Navigation mesh endpoints should be above a real floor, not on
+        -- the upper face of an invisible field-volume marker.
         if hit and hit.Normal.Y>.5 and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(12,size.Y/2+5) then
-            add_point(hit.Position)
+            add_point(hit.Position+Vector3.new(0,1.5,0))
+            add_point(hit.Position+Vector3.new(0,3,0))
         end
-        add_point(Vector3.new(p.X,cf.Position.Y+size.Y/2,p.Z))
+        add_point(Vector3.new(p.X,cf.Position.Y,p.Z))
+        add_point(Vector3.new(p.X,cf.Position.Y-size.Y/2+2.5,p.Z))
     end
     sample(0,0)
     local dx,dz=size.X*.30,size.Z*.30
     sample(dx,0);sample(-dx,0);sample(0,dz);sample(0,-dz)
     sample(dx,dz);sample(dx,-dz);sample(-dx,dz);sample(-dx,-dz)
-    return points
+    return points,cf,size
 end
 
 local function navigation_active(current,humanoid)
@@ -303,19 +306,43 @@ local function follow_field_path(path,humanoid,root,destination,current)
     return at_position(root,destination,5)
 end
 
-local function clear_direct_route(character,root,destination)
-    local delta=destination-root.Position
-    if math.abs(delta.Y)>6 or delta.Magnitude>120 then return false end
-    local params=RaycastParams.new()
-    params.FilterType=Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances={character}
-    local success=pcall(function() params.RespectCanCollide=true end)
-    if not success then return false end
-    local horizontal=Vector3.new(delta.X,0,delta.Z)
-    for _,height in ipairs({-1,0,1}) do
-        if workspace:Raycast(root.Position+Vector3.new(0,height,0),horizontal,params) then return false end
+-- If the navigation mesh cannot resolve a field, try ordinary walking
+-- in short steps. Physical collisions and gates remain in effect.
+local function approach_field(humanoid,root,cf,size,current)
+    local started=os.clock()
+    local center=cf.Position
+    local max_height_difference=math.max(8,size.Y/2+5)
+    if math.abs(root.Position.Y-center.Y)>max_height_difference then
+        return false,"Field is on a different elevation"
     end
-    return true
+    local function inside()
+        local p=cf:PointToObjectSpace(root.Position)
+        return math.abs(p.X)<=math.max(2,size.X*.43)
+            and math.abs(p.Z)<=math.max(2,size.Z*.43)
+            and math.abs(p.Y)<=max_height_difference
+    end
+    local stalled=0
+    while navigation_active(current,humanoid) and os.clock()-started<20 do
+        if inside() then return true,"Inside field bounds" end
+        local before=root.Position
+        local flat=Vector3.new(center.X-before.X,0,center.Z-before.Z)
+        if flat.Magnitude<2 then break end
+        local point=before+flat.Unit*math.min(flat.Magnitude,18)
+        navigation_status="Walking toward field: "..math.floor(flat.Magnitude).." studs"
+        humanoid:MoveTo(point)
+        local deadline=os.clock()+2.8
+        repeat
+            if not navigation_active(current,humanoid) then return false,"Cancelled" end
+            if inside() then return true,"Inside field bounds" end
+            if (Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(point.X,0,point.Z)).Magnitude<3 then break end
+            task.wait(.12)
+        until os.clock()>=deadline
+        local after=root.Position
+        local progress=flat.Magnitude-Vector3.new(center.X-after.X,0,center.Z-after.Z).Magnitude
+        if progress<.8 then stalled+=1 else stalled=0 end
+        if stalled>=2 then return false,"Direct approach obstructed" end
+    end
+    return inside(),"Direct approach timed out"
 end
 
 local function navigate()
@@ -341,9 +368,17 @@ local function navigate()
             end
             local target,target_error=selected_field_target(root,field_name)
             if not target then navigation_status=target_error or "Field target unavailable";return end
-            local points=field_destinations(target,character,root)
-            navigation_detail=target:GetFullName().." | "..#points.." targets"
+            local points,cf,size=field_destinations(target,character,root)
+            local function vec(v)
+                return string.format("%.1f, %.1f, %.1f",v.X,v.Y,v.Z)
+            end
+            local info=target:GetFullName().."\nField: "..vec(cf.Position).." | Size: "..vec(size).."\nPlayer: "..vec(root.Position)
+            navigation_detail=info
             local attempts,last_reason=0,"NoPath"
+            local ground_deadline=os.clock()+2
+            while navigation_active(current,humanoid) and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<ground_deadline do
+                task.wait(.1)
+            end
             for _,destination in ipairs(points) do
                 if not navigation_active(current,humanoid) then return end
                 if at_position(root,destination,4) then
@@ -353,7 +388,8 @@ local function navigate()
                     return
                 end
                 attempts+=1
-                navigation_status="Planning route "..attempts.."/"..#points
+                if attempts>12 then break end
+                navigation_status="Planning route "..attempts.."/"..math.min(#points,12)
                 local path=PathfindingService:CreatePath({
                     AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4
                 })
@@ -373,38 +409,17 @@ local function navigate()
                     last_reason=computed and path.Status.Name or tostring(compute_error):sub(1,100)
                 end
                 if not navigation_active(current,humanoid) then return end
-                if clear_direct_route(character,root,destination) then
-                    navigation_status="Walking along clear route"
-                    navigation_detail="Direct movement | "..math.floor((root.Position-destination).Magnitude).." studs"
-                    -- Short segments keep movement within normal Humanoid limits.
-                    local success=true
-                    while navigation_active(current,humanoid) and not at_position(root,destination,4) do
-                        local from=root.Position
-                        local remaining=destination-from
-                        local ratio=math.min(1,24/math.max(Vector2.new(remaining.X,remaining.Z).Magnitude,1))
-                        local next_point=from+remaining*ratio
-                        if not clear_direct_route(character,root,next_point) or
-                            not walk_segment(humanoid,root,next_point,current,8) then
-                            success=false;break
-                        end
-                    end
-                    if success and navigation_active(current,humanoid) and at_position(root,destination,4) then
-                        humanoid:MoveTo(root.Position)
-                        navigation_status="Destination reached"
-                        navigation_detail=field_name
-                        return
-                    end
-                    last_reason="Direct movement failed"
-                end
-                if not navigation_active(current,humanoid) then return end
                 humanoid:MoveTo(root.Position)
-                navigation_detail=target:GetFullName().." | "..last_reason
+                navigation_detail=info.."\nLast route: "..last_reason
                 task.wait(.12)
             end
             if navigation_active(current,humanoid) then
+                navigation_detail=info.."\nPath: "..last_reason.." | Trying normal walking"
+                local reached,reason=approach_field(humanoid,root,cf,size,current)
+                if not navigation_active(current,humanoid) then return end
                 humanoid:MoveTo(root.Position)
-                navigation_status="No reachable path: "..field_name
-                navigation_detail=target:GetFullName().." | "..last_reason
+                navigation_status=reached and "Destination reached" or ("No reachable path: "..field_name)
+                navigation_detail=info.."\nPath: "..last_reason.." | "..reason
             end
         end)
         if not ok and current==generation and session.active then
@@ -948,7 +963,7 @@ rounded(walk_button,8)
 local nav_card,nav_live=card(farming,"Navigation: Idle",64)
 nav_card.LayoutOrder=-79
 nav_live.TextWrapped=true
-local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",76)
+local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",132)
 detail_card.LayoutOrder=-78
 nav_detail_live.TextWrapped=true
 nav_detail_live.TextSize=12
