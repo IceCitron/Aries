@@ -112,7 +112,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.7",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.8",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1217,6 +1217,9 @@ local farm_running=false
 local farm_tool=nil
 local dig_status="Idle"
 local dig_method="Not started"
+local dig_mode="Auto"
+local dig_modes={"Auto","Collector position","Collector click","ToolCollect","Tool activation","Manual baseline"}
+local dig_inventory="Not scanned"
 local dig_attempts=0
 local dig_generation=0
 local token_status="Idle"
@@ -1280,39 +1283,77 @@ local function get_gathering_tool(character,humanoid)
 end
 -- BSS may expose the collector through a game-specific collection event
 -- rather than a standard Roblox Tool instance.
+local function collector_interfaces(character)
+    local tool=character:FindFirstChildWhichIsA("Tool",true)
+    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+    local collect=events and events:FindFirstChild("ToolCollect")
+    local click=tool and tool:FindFirstChild("ClickEvent",true)
+    if not (click and click:IsA("RemoteEvent")) then
+        click=nil
+        for _,object in ipairs(character:GetDescendants()) do
+            if object:IsA("RemoteEvent") and object.Name=="ClickEvent" then
+                if click then click=nil;break end
+                click=object
+            end
+        end
+    end
+    return tool,click,collect
+end
+
+local function scan_dig_interfaces()
+    local character=player.Character
+    if not character then return "Character unavailable" end
+    local tool,click,collect=collector_interfaces(character)
+    local names={}
+    for _,child in ipairs(character:GetChildren()) do
+        if child:IsA("Model") or child:IsA("Tool") then
+            table.insert(names,child.Name.." ["..child.ClassName.."]")
+        end
+    end
+    local summary="Tool: "..(tool and tool.Name or "none")..
+        "\nClickEvent: "..(click and click:GetFullName() or "none")..
+        "\nToolCollect: "..(collect and collect.ClassName or "missing")..
+        "\nCharacter models: "..(#names>0 and table.concat(names,", ") or "none")
+    return summary
+end
+
 local function dig_once(character,humanoid)
     if not character or character~=player.Character or humanoid.Health<=0 then
         return false,"Character unavailable",nil
     end
-    -- Prefer the current BSS collection interface. Tool:Activate returning
-    -- normally does not prove a collection request was actually sent.
-    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-    local collect=events and events:FindFirstChild("ToolCollect")
-    if collect and collect:IsA("RemoteEvent") then
+    local tool,click,collect=collector_interfaces(character)
+    local root=character:FindFirstChild("HumanoidRootPart")
+    local mode=dig_mode
+    -- A successful FireServer call is only a submission, not confirmation.
+    -- Prefer a collector-specific interface when one actually exists.
+    if mode=="Auto" or mode=="Manual baseline" then
+        if click and root then mode="Collector position"
+        elseif collect and collect:IsA("RemoteEvent") then mode="ToolCollect"
+        elseif tool then mode="Tool activation"
+        else return false,"No supported collector interface found",nil end
+    end
+    if mode=="Collector position" or mode=="Collector click" then
+        if not click or not root then return false,"Collector ClickEvent unavailable",nil end
+        local ok,err=pcall(function()
+            if mode=="Collector position" then click:FireServer(root.Position)
+            else click:FireServer() end
+        end)
+        if ok then return true,mode.." (request sent)",nil end
+        return false,tostring(err):sub(1,100),nil
+    elseif mode=="ToolCollect" then
+        if not collect or not collect:IsA("RemoteEvent") then
+            return false,"ToolCollect unavailable or not a RemoteEvent",nil
+        end
         local ok,err=pcall(function() collect:FireServer() end)
         if ok then return true,"ToolCollect (request sent)",nil end
-        return false,"ToolCollect: "..tostring(err):sub(1,80),nil
-    end
-    -- Legacy collectors can carry their own ClickEvent rather than a Tool.
-    local click
-    for _,object in ipairs(character:GetDescendants()) do
-        if object:IsA("RemoteEvent") and object.Name=="ClickEvent" then
-            if click then click=nil;break end
-            click=object
-        end
-    end
-    if click then
-        local ok,err=pcall(function() click:FireServer() end)
-        if ok then return true,click.Parent.Name..".ClickEvent (request sent)",nil end
         return false,tostring(err):sub(1,100),nil
-    end
-    local tool=character:FindFirstChildWhichIsA("Tool",true)
-    if tool then
+    elseif mode=="Tool activation" then
+        if not tool then return false,"No Roblox Tool equipped",nil end
         local ok,err=pcall(function() tool:Activate() end)
         if ok then return true,tool.Name.." (activation attempted)",tool end
         return false,tostring(err):sub(1,100),nil
     end
-    return false,"No supported collector interface found",nil
+    return false,"Unknown digging method",nil
 end
 local function stop_dig_test()
     dig_generation+=1
@@ -1329,7 +1370,10 @@ local function start_dig_test()
     dig_attempts=0
     dig_method="Detecting collector"
     dig_status="Starting stationary dig test"
+    dig_inventory=scan_dig_interfaces()
     local initial_pollen=backpack_stats()
+    local started=os.clock()
+    local method_at_start=dig_mode
     task.spawn(function()
         while session.active and settings.dig_test and id==dig_generation do
             local character=player.Character
@@ -1337,6 +1381,13 @@ local function start_dig_test()
             if not humanoid or humanoid.Health<=0 then
                 dig_status="Waiting for character"
                 task.wait(.75)
+            elseif method_at_start=="Manual baseline" then
+                local pollen=backpack_stats()
+                dig_status="Manual baseline: hold on the game world (no scripted digging)"
+                if pollen~=nil and initial_pollen~=nil then
+                    dig_status=dig_status.." | Pollen change: "..string.format("%+.0f",pollen-initial_pollen)
+                else dig_status=dig_status.." | Pollen stat unavailable" end
+                task.wait(.3)
             else
                 local ok,method,tool=dig_once(character,humanoid)
                 dig_method=method
@@ -1353,6 +1404,11 @@ local function start_dig_test()
                 task.wait(.15)
                 if tool then pcall(function() tool:Deactivate() end) end
                 task.wait(.40)
+            end
+            if id==dig_generation and settings.dig_test and os.clock()-started>=12 then
+                settings.dig_test=false
+                dig_status="Finished | "..dig_status
+                break
             end
         end
     end)
@@ -2064,8 +2120,24 @@ local config=new_page("Config")
 toggle(config,"Digging test","dig_test",function(enabled)
     if enabled then start_dig_test() else stop_dig_test() end
 end)
-local _,dig_live=card(config,"Dig test: Idle",96)
+local mode_button=make("TextButton",config,{
+    Size=UDim2.new(1,-6,0,48),BackgroundColor3=colors.card,
+    TextColor3=colors.text,TextSize=13,Font=Enum.Font.GothamMedium,
+    Text="Dig method: "..dig_mode,TextWrapped=true
+})
+rounded(mode_button,8)
+mode_button.Activated:Connect(function()
+    if settings.dig_test then stop_dig_test() end
+    local index=table.find(dig_modes,dig_mode) or 1
+    dig_mode=dig_modes[index%#dig_modes+1]
+    mode_button.Text="Dig method: "..dig_mode
+    dig_status="Ready; enable Digging test"
+end)
+local _,dig_live=card(config,"Dig test: Idle",108)
 dig_live.TextWrapped=true
+local _,dig_scan_live=card(config,"Collector scan: Not scanned",156)
+dig_scan_live.TextWrapped=true
+dig_scan_live.TextSize=11
 local _,honey_label=card(dashboard,"Honey: reading stats")
 local _,pollen_label=card(dashboard,"Pollen: reading stats")
 local _,cycle_label=card(dashboard,"Farm cycles: 0")
@@ -2369,6 +2441,7 @@ task.spawn(function()
         honey_label.Text="Honey: "..number_text(honey)
         pollen_label.Text="Pollen: "..number_text(pollen).." / "..number_text(capacity)
         dig_live.Text="Dig test: "..dig_status
+        dig_scan_live.Text=dig_inventory
         if settings.dig_test then
             farm_status_label.Text="Dig test: "..dig_status
         end
