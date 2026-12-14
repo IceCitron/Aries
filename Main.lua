@@ -108,7 +108,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"v5.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v5.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1469,157 +1469,68 @@ end
 -- Distinct appearances get distinct settings. When variants share an image,
 -- group them until the client exposes a reliable distinction.
 local token_entries={
-    {"1629547638","Token Link","Boosts",3},
-    {"1472256444","Baby Love","Boosts",3},
-    {"253828517","Melody","Boosts",3},
-    {"1629649299","Focus","Boosts",2},
-    {"65867881","Haste / Haste+ / Pollen Boost / Rage+","Boosts",2},
-    {"1442863423","Blue Boost","Boosts",2},
-    {"1442859163","Red Boost","Boosts",2},
-    {"3877732821","White Boost","Boosts",2},
-    {"2000457501","Inspire","Boosts",3},
-    {"1442700745","Rage","Boosts",2},
-    {"4528208186","Flame Fuel","Boosts",2},
-    {"2652424740","Festive Blessing","Boosts",2},
-    {"2652364563","Beesmas Cheer","Boosts",2},
-    {"1442725244","Bomb (Red / Blue / Buzz)","Bombs & marks",1},
-    {"1442764904","Bomb+ (Red / Blue / Buzz)","Bombs & marks",1},
-    {"1874692303","Blue Bomb Sync","Bombs & marks",2},
-    {"1874704640","Red Bomb Sync","Bombs & marks",2},
-    {"2499514197","Honey Mark / Honey Mark+","Bombs & marks",2},
-    {"2499540966","Pollen Mark / Pollen Mark+","Bombs & marks",2},
-    {"6077288982","Festive Mark","Bombs & marks",2},
-    {"8173559749","Target Practice / Precise Mark","Bombs & marks",2},
-    {"4528379338","Mark Surge","Bombs & marks",2},
-    {"1671281844","Beamstorm","Bee abilities",2},
-    {"8083436978","Inflate Balloons","Bee abilities",2},
-    {"8083943936","Surprise Party","Bee abilities",2},
-    {"4528414666","Summon Frog","Bee abilities",2},
-    {"3582519526","Tornado","Bee abilities",2},
-    {"4519523935","Triangulate","Bee abilities",2},
-    {"4519549299","Inferno","Bee abilities",2},
-    {"4889322534","Fuzz Bombs","Bee abilities",2},
-    {"4889470194","Pollen Haze","Bee abilities",2},
-    {"5877998606","Mind Hack","Bee abilities",2},
-    {"5877939956","Glitch / Smile / Map Corruption","Bee abilities",2},
-    {"1839454544","Gumdrop Barrage / Gummy Storm","Bee abilities",2},
-    {"2319083910","Impale","Bee abilities",2},
-    {"3582501342","Rain Cloud / Rain Call","Bee abilities",2},
-    {"1753904608","Tabby Love","Bee abilities",2},
-    {"1104415222","Scratch / Bond","Bee abilities",2},
-    {"2319100769","Fetch","Bee abilities",2},
-    {"1874564120","Pulse / Festive Gift / Snowglobe Shake / Test Station / Mark","Bee abilities",2},
-    {"177997841","Bear Morph / Glob","Morphs",3},
-    {"1472425802","Brown Bear Morph","Morphs",3},
-    {"1472491940","Black Bear Morph","Morphs",3},
-    {"1472532912","Polar Bear Morph","Morphs",3},
-    {"1472580249","Panda Bear Morph","Morphs",3},
-    {"1489734171","Science Bear Morph","Morphs",3},
-    {"2032949183","Mother Bear Morph","Morphs",3},
-    {"1837410537","Gummy Bear Morph","Morphs",3},
-    {"1472135114","Honey / Honey Gift","Resources",1,{"1472108387"}},
-    {"2028574353","Treat","Resources",1},
-    {"1952740625","Strawberry","Resources",1},
-    {"2028453802","Blueberry / Blueberry Gift","Resources",1},
-    {"1952682401","Sunflower Seed","Resources",1},
-    {"1952796032","Pineapple","Resources",1},
-    {"3012679515","Coconut","Resources",1},
-    {"1471882621","Royal Jelly","Resources",2},
-    {"2319943273","Star Jelly","Resources",3},
-    {"1674871631","Ticket","Resources",3,{"1674686518"}},
-    {"2314214749","Stinger","Resources",2},
-    {"2306224708","Moon Charm","Resources",2},
-    {"4483236276","Bitterberry","Resources",2},
-    {"4483267595","Neonberry","Resources",2},
-    {"4520736128","Atomic Treat","Resources",3},
-    {"2028603146","Star Treat","Resources",3},
-    {"183390139","Cog","Resources",1,{"11804974001","11804999942"}},
-    {"5969465748","7-Pronged Cog","Resources",2},
-    {"6087969886","Snowflake","Resources",2},
-    {"6077173317","Gingerbread Bear","Resources",3},
-    {"2659216738","Present","Resources",2},
-    {"1838129169","Gumdrops","Consumables",1},
-    {"2504978518","Glue","Consumables",2},
-    {"2542899798","Glitter","Consumables",2},
-    {"2584584968","Enzymes","Consumables",2},
-    {"2545746569","Oil","Consumables",2},
-    {"2495935291","Red Extract","Consumables",2},
-    {"2495936060","Blue Extract","Consumables",2},
-    {"3835877932","Tropical Drink","Consumables",2},
-    {"4935580111","Purple Potion","Consumables",2},
-    {"5144657109","Super Smoothie","Consumables",3},
-    {"3080740120","Jelly Beans","Consumables",1,{"3080529618"}},
-    {"2529092020","Magic Bean","Consumables",2},
-    {"2676715441","Festive Bean","Consumables",3},
-    {"2863468407","Field Dice","Consumables",2},
-    {"8054996680","Smooth Dice","Consumables",2},
-    {"8055428094","Loaded Dice","Consumables",3},
-    {"3030569073","Cloud Vial","Consumables",2},
-    {"2863122826","Micro-Converter","Consumables",2},
-    {"8277901755","Honeysuckle","Consumables",1},
-    {"8277898895","Whirligig","Consumables",1},
-    {"2676671613","Night Bell","Consumables",3},
-    {"3027672238","Marshmallow Bee","Consumables",2},
-    {"4528640710","Box-O-Frogs","Consumables",2},
-    {"8058047989","Red Balloon","Consumables",2},
-    {"8058046728","Pink Balloon","Consumables",2},
-    {"8058049243","White Balloon","Consumables",2},
-    {"8058051899","Black Balloon","Consumables",3},
-    {"1471846464","Basic Egg","Eggs & rare drops",2},
-    {"1471848094","Silver Egg","Eggs & rare drops",3},
-    {"1471849394","Gold Egg","Eggs & rare drops",3},
-    {"1471850677","Diamond Egg","Eggs & rare drops",3},
-    {"4520739302","Mythic Egg","Eggs & rare drops",3},
-    {"2007771339","Star Egg","Eggs & rare drops",3},
-    {"1987253833","Gifted Silver Egg","Eggs & rare drops",3},
-    {"1987255318","Gifted Gold Egg","Eggs & rare drops",3},
-    {"1987257040","Gifted Diamond Egg","Eggs & rare drops",3},
-    {"6134473023","Gifted Mythic Egg","Eggs & rare drops",3},
-    {"3081760043","Plastic Egg","Eggs & rare drops",2},
-    {"2060626811","Ant Pass","Eggs & rare drops",2},
-    {"3036899811","Robo Pass","Eggs & rare drops",2},
-    {"13369738621","Broken Drive","Eggs & rare drops",2},
-    {"11782094454","Red Drive","Eggs & rare drops",3},
-    {"11782096305","Blue Drive","Eggs & rare drops",3},
-    {"11782092199","White Drive","Eggs & rare drops",3},
-    {"11782097887","Glitched Drive","Eggs & rare drops",3},
-    {"8277778300","Soft Wax","Planters & materials",2},
-    {"8277780065","Hard Wax","Planters & materials",2},
-    {"8277781666","Caustic Wax","Planters & materials",3},
-    {"8277783113","Swirled Wax","Planters & materials",3},
-    {"8310376128","Turpentine","Planters & materials",3},
-    {"8310368347","Paper Planter","Planters & materials",2},
-    {"8346910600","Ticket Planter","Planters & materials",3},
-    {"8310370747","Festive Planter","Planters & materials",3},
-    {"8284642158","Plastic Planter","Planters & materials",2},
-    {"8284643507","Candy Planter","Planters & materials",2},
-    {"8284644329","Red Clay Planter","Planters & materials",2},
-    {"8284645953","Blue Clay Planter","Planters & materials",2},
-    {"8284648621","Tacky Planter","Planters & materials",2},
-    {"8284650236","Pesticide Planter","Planters & materials",3},
-    {"8284652694","Heat-Treated Planter","Planters & materials",3},
-    {"8284655951","Hydroponic Planter","Planters & materials",3},
-    {"8284657454","Petal Planter","Planters & materials",3},
-    {"8310373847","Planter of Plenty","Planters & materials",3},
-    {"11715984593","Comforting Vial","Planters & materials",2},
-    {"11715985633","Invigorating Vial","Planters & materials",2},
-    {"11715986643","Satisfying Vial","Planters & materials",2},
-    {"11715987736","Motivating Vial","Planters & materials",2},
-    {"11715988800","Refreshing Vial","Planters & materials",2},
+    {"1629547638","Token Link","Boosts",200},
+    {"1472256444","Baby Love","Boosts",150},
+    {"253828517","Melody","Boosts",150},
+    {"1629649299","Focus","Boosts",100},
+    {"65867881","Haste / Haste+ / Pollen Boost / Rage+","Boosts",100},
+    {"1442863423","Blue Boost","Boosts",100},
+    {"1442859163","Red Boost","Boosts",100},
+    {"3877732821","White Boost","Boosts",100},
+    {"2000457501","Inspire","Boosts",150},
+    {"1442700745","Rage","Boosts",100},
+    {"4528208186","Flame Fuel","Boosts",100},
+    {"2652424740","Festive Blessing","Boosts",100},
+    {"2652364563","Beesmas Cheer","Boosts",100},
+    {"1442725244","Bomb (Red / Blue / Buzz)","Bombs & marks",40},
+    {"1442764904","Bomb+ (Red / Blue / Buzz)","Bombs & marks",40},
+    {"1874692303","Blue Bomb Sync","Bombs & marks",100},
+    {"1874704640","Red Bomb Sync","Bombs & marks",100},
+    {"2499514197","Honey Mark / Honey Mark+","Bombs & marks",100},
+    {"2499540966","Pollen Mark / Pollen Mark+","Bombs & marks",100},
+    {"6077288982","Festive Mark","Bombs & marks",100},
+    {"8173559749","Target Practice / Precise Mark","Bombs & marks",100},
+    {"4528379338","Mark Surge","Bombs & marks",100},
+    {"1671281844","Beamstorm","Bee abilities",100},
+    {"8083436978","Inflate Balloons","Bee abilities",100},
+    {"8083943936","Surprise Party","Bee abilities",100},
+    {"4528414666","Summon Frog","Bee abilities",100},
+    {"3582519526","Tornado","Bee abilities",100},
+    {"4519523935","Triangulate","Bee abilities",100},
+    {"4519549299","Inferno","Bee abilities",100},
+    {"4889322534","Fuzz Bombs","Bee abilities",100},
+    {"4889470194","Pollen Haze","Bee abilities",100},
+    {"5877998606","Mind Hack","Bee abilities",100},
+    {"5877939956","Glitch / Smile / Map Corruption","Bee abilities",100},
+    {"1839454544","Gumdrop Barrage / Gummy Storm","Bee abilities",100},
+    {"2319083910","Impale","Bee abilities",100},
+    {"3582501342","Rain Cloud / Rain Call","Bee abilities",100},
+    {"1753904608","Tabby Love","Bee abilities",100},
+    {"1104415222","Scratch / Bond","Bee abilities",100},
+    {"2319100769","Fetch","Bee abilities",100},
+    {"1874564120","Pulse / Festive Gift / Snowglobe Shake / Test Station / Mark","Bee abilities",100},
+    {"177997841","Bear Morph / Glob","Morphs",150},
+    {"1472425802","Brown Bear Morph","Morphs",150},
+    {"1472491940","Black Bear Morph","Morphs",150},
+    {"1472532912","Polar Bear Morph","Morphs",150},
+    {"1472580249","Panda Bear Morph","Morphs",150},
+    {"1489734171","Science Bear Morph","Morphs",150},
+    {"2032949183","Mother Bear Morph","Morphs",150},
+    {"2305425690","Puppy Love","Bee abilities",100},
+    {"1472135114","Honey Gift","Bee gifts",40,{"1472108387"},true},
+    {"2028453802","Blueberry Gift","Bee gifts",45,{},true},
+    {"2028574353","Fetch Treat","Bee gifts",45,{},true},
 }
 local token_catalog={}
 local token_priority={}
-local token_labels={[0]="Ignore",[1]="Normal",[2]="High",[3]="Critical"}
-local token_revision=0
-local token_unknown_count=0
-local token_unknown_default=1
-local function register_token(entry)
+local token_enabled={}
+for _,entry in ipairs(token_entries) do
     local id=entry[1]
     token_catalog[id]=entry
     token_priority[id]=entry[4]
+    token_enabled[id]=true
     for _,alias in ipairs(entry[5] or {}) do token_catalog[alias]=entry end
 end
-for _,entry in ipairs(token_entries) do register_token(entry) end
 local function token_decal(item)
     local front=item:FindFirstChild("FrontDecal")
     if front and front:IsA("Decal") and front.Texture~="" then return front end
@@ -1631,31 +1542,29 @@ local function token_asset(texture)
         or texture:match("[?&]id=(%d+)")
         or texture:match("^(%d+)$")
 end
-local function remember_token(decal)
-    local asset=decal and token_asset(decal.Texture)
-    if not asset or #asset>20 then return nil,asset end
-    local entry=token_catalog[asset]
-    if not entry and token_unknown_count<150 then
-        -- New or seasonal token artwork can appear without a catalog update.
-        -- Use the observed Roblox image ID, not a guessed name or image.
-        entry={asset,"Token #"..asset,"Discovered",token_unknown_default}
-        register_token(entry)
-        table.insert(token_entries,entry)
-        token_unknown_count+=1
-        token_revision+=1
+local function bee_gift_source(item)
+    -- Generic honey/fruit/treat art is also used by non-bee drops.
+    -- Require explicit source metadata rather than guessing by texture.
+    for _,key in ipairs({"Source","SourceType","Ability","AbilityName","Origin"}) do
+        local value=item:GetAttribute(key)
+        local child=item:FindFirstChild(key)
+        if value==nil and child and child:IsA("StringValue") then value=child.Value end
+        if type(value)=="string" then
+            local source=normalize_name(value)
+            if source:find("honeygift",1,true) or source:find("blueberrygift",1,true)
+                or source:find("festivegift",1,true) or source:find("fetch",1,true)
+                or source=="bee" or source=="beeability" then return true end
+        end
     end
-    if entry and not entry.texture then
-        entry.texture=decal.Texture
-        -- Match the actual observed image; the canonical ID is used until seen.
-    end
-    return entry,asset
+    return false
 end
 local function token_rank(item,decal)
-    local entry,asset=remember_token(decal)
-    local name=entry and entry[2] or "Unknown token"
-    local level=settings.token_priorities and
-        (entry and token_priority[entry[1]] or token_unknown_default) or 1
-    return level,name,asset
+    local asset=decal and token_asset(decal.Texture)
+    local entry=asset and token_catalog[asset]
+    if not entry or not token_enabled[entry[1]] or (entry[6] and not bee_gift_source(item)) then
+        return 0,"Not an enabled bee token",asset
+    end
+    return settings.token_priorities and token_priority[entry[1]] or 100,entry[2],asset
 end
 local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground_y,current_token)
     local folder=workspace:FindFirstChild("Collectibles")
@@ -1677,9 +1586,9 @@ local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground
             local distance=(item.Position-root.Position).Magnitude
             if visible and not other and not named_for_other and distance<=32 then
                 local level,name=token_rank(item,decal)
-                -- Priority has a bounded distance bonus; nearby tokens can
-                -- still beat a long detour. Retain current target on close ties.
-                local bonus=settings.token_priorities and (level-1)*18 or 0
+                -- Continuous weights: 1..200 contribute up to 59.7 studs
+                -- of preference. A five-stud current-target bonus limits churn.
+                local bonus=settings.token_priorities and (level-1)*.30 or 0
                 local score=bonus-distance+(item==current_token and 5 or 0)
                 if level>0 and (not best_score or score>best_score) then
                     local p=farm_floor(cf,size,item.Position,params,root_height,ground_y)
@@ -1690,7 +1599,7 @@ local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground
             end
         end
     end
-    return best,best_position,best and (best_name.." | "..token_labels[best_level]) or "Scanning field",best_level
+    return best,best_position,best and (best_name.." | Weight "..best_level) or "Scanning field",best_level
 end
 local function gather_field(id,field_name,character,humanoid,root,target)
     local cf,size=zone_bounds(target)
@@ -1783,7 +1692,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
             next_roam_retry=now+2
             humanoid:MoveTo(root.Position)
         end
-        if settings.tokens and now>=next_token_scan and (not target_token or settings.token_priorities) then
+        if settings.tokens and now>=next_token_scan then
             next_token_scan=now+.45
             if target_token then
                 local decal=token_decal(target_token)
@@ -1798,7 +1707,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
                 end
             end
             local token,point,detail,level=nearest_farm_token(cf,size,root,params,root_height,ignored,ground_y,target_token)
-            if token and (not target_token or (token~=target_token and level>target_level)) then
+            if token and (not target_token or (token~=target_token and settings.token_priorities)) then
                 target_token,target_point,target_level=token,point,level
                 token_status=detail
                 target_deadline=now+5
@@ -2374,10 +2283,7 @@ do
     local alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     local lookup={}
     for i=1,#alphabet do lookup[alphabet:byte(i)]=i-1 end
-    local decoded={}
-    local function stamp_bytes(index)
-        if decoded[index] then return decoded[index] end
-        local encoded=stamp_data[index]
+    local function decode_stamp64(encoded)
         local chunks={}
         for i=1,#encoded,4 do
             local a,b,c,d=encoded:byte(i,i+3)
@@ -2387,11 +2293,176 @@ do
             if c~=61 then table.insert(chunks,string.char(math.floor(v/256)%256)) end
             if d~=61 then table.insert(chunks,string.char(v%256)) end
         end
-        local result=table.concat(chunks)
+        return table.concat(chunks)
+    end
+    local decoded={}
+    local function stamp_bytes(index)
+        if decoded[index] then return decoded[index] end
+        local result=decode_stamp64(stamp_data[index])
         assert(#result==stamp_resolution*stamp_resolution*4,"Invalid embedded stamp")
         decoded[index]=result
         return result
     end
+
+    local native_size=128
+    local native_groups={}
+    local native_state={}
+    local native_assets={}
+    local native_waiters={}
+    local native_base="https://raw.githubusercontent.com/IceCitron/Aries/2d797ee2c16803243e0fa460aa65296316959c69/assets/native-stamps-v5.6-part"
+    local function native_pixels(index)
+        local group=index<=8 and 1 or 2
+        local slot=index<=8 and index or index-8
+        if native_groups[group]==nil then
+            native_groups[group]=false
+            local ok,pack=pcall(function()
+                local raw=game:HttpGet(native_base..group..".json")
+                return game:GetService("HttpService"):JSONDecode(raw)
+            end)
+            native_groups[group]=ok and type(pack)=="table" and pack.size==native_size
+                and type(pack.rows)=="table" and pack.rows or "failed"
+        else
+            while native_groups[group]==false and session.active do task.wait(.1) end
+        end
+        local rows=native_groups[group]
+        local row=type(rows)=="table" and rows[slot]
+        if not row or row.field~=field_names[index] or type(row.rle)~="string" then return nil end
+        local packed=decode_stamp64(row.rle)
+        local chunks={}
+        local i,total=1,0
+        while i<=#packed do
+            local code=packed:byte(i)
+            i+=1
+            local count=code<128 and code+1 or code-127
+            local length=code<128 and count*4 or 4
+            if i+length-1>#packed then return nil end
+            local data=packed:sub(i,i+length-1)
+            i+=length
+            chunks[#chunks+1]=code<128 and data or string.rep(data,count)
+            total+=count*4
+            if total>native_size*native_size*4 then return nil end
+        end
+        if total~=native_size*native_size*4 then return nil end
+        return table.concat(chunks)
+    end
+
+    -- PNG fallback for clients that cannot allocate an EditableImage but can
+    -- register local image files. Encode exact RGBA; no resampling.
+    local function be32(n)
+        return string.char(bit32.band(bit32.rshift(n,24),255),bit32.band(bit32.rshift(n,16),255),
+            bit32.band(bit32.rshift(n,8),255),bit32.band(n,255))
+    end
+    local crc_table={}
+    for n=0,255 do
+        local c=n
+        for _=1,8 do
+            c=bit32.band(c,1)==1 and bit32.bxor(bit32.rshift(c,1),0xEDB88320) or bit32.rshift(c,1)
+        end
+        crc_table[n]=c
+    end
+    local function png_chunk(kind,body)
+        local data=kind..body
+        local crc=0xFFFFFFFF
+        for i=1,#data do
+            crc=bit32.bxor(bit32.rshift(crc,8),crc_table[bit32.band(bit32.bxor(crc,data:byte(i)),255)])
+        end
+        return be32(#body)..data..be32(bit32.bxor(crc,0xFFFFFFFF))
+    end
+    local function native_png(pixels)
+        local rows={}
+        for y=0,native_size-1 do rows[#rows+1]="\0"..pixels:sub(y*native_size*4+1,(y+1)*native_size*4) end
+        local raw=table.concat(rows)
+        local chunks={string.char(0x78,0x01)}
+        local pos=1
+        while pos<=#raw do
+            local n=math.min(65535,#raw-pos+1)
+            local inverse=65535-n
+            chunks[#chunks+1]=string.char(pos+n>#raw and 1 or 0,n%256,math.floor(n/256),inverse%256,math.floor(inverse/256))
+            chunks[#chunks+1]=raw:sub(pos,pos+n-1)
+            pos+=n
+        end
+        local a,b=1,0
+        for i=1,#raw do a=(a+raw:byte(i))%65521;b=(b+a)%65521 end
+        chunks[#chunks+1]=be32(b*65536+a)
+        return string.char(137,80,78,71,13,10,26,10)..
+            png_chunk("IHDR",be32(native_size)..be32(native_size)..string.char(8,6,0,0,0))..
+            png_chunk("IDAT",table.concat(chunks))..png_chunk("IEND","")
+    end
+    local function attach_native(frame,index,asset)
+        if not frame.Parent or frame:GetAttribute("StampIndex")~=index or not asset then return end
+        if frame:FindFirstChild("NativeStamp") then return end
+        local art=frame:FindFirstChild("EmbeddedWikiStamp")
+        local image=make("ImageLabel",frame,{
+            Name="NativeStamp",Position=UDim2.fromOffset(2,2),
+            Size=UDim2.new(1,-4,1,-4),BackgroundTransparency=1,
+            ScaleType=Enum.ScaleType.Fit,ImageTransparency=1,Active=false
+        })
+        local ok=pcall(function()
+            if asset.editable then image.ImageContent=Content.fromObject(asset.editable)
+            else image.Image=asset.uri end
+        end)
+        if not ok then image:Destroy();return end
+        local function loaded()
+            if not image.Parent then return end
+            local ready=image.IsLoaded or asset.editable~=nil
+            image.ImageTransparency=ready and 0 or 1
+            if art and art.Parent then art.Visible=not ready end
+        end
+        image:GetPropertyChangedSignal("IsLoaded"):Connect(loaded)
+        loaded()
+    end
+    local function request_native(frame,index)
+        if native_assets[index] then attach_native(frame,index,native_assets[index]);return end
+        if native_state[index]=="failed" then return end
+        native_waiters[index]=native_waiters[index] or setmetatable({},{__mode="k"})
+        native_waiters[index][frame]=true
+        if native_state[index]=="loading" then return end
+        native_state[index]="loading"
+        task.spawn(function()
+            local asset
+            local ok=pcall(function()
+                local pixels=native_pixels(index)
+                if not pixels or not session.active then return end
+                local editable
+                local made=pcall(function()
+                    editable=game:GetService("AssetService"):CreateEditableImage({Size=Vector2.new(native_size,native_size)})
+                    assert(editable,"EditableImage budget exhausted")
+                    editable:WritePixelsBuffer(Vector2.zero,Vector2.new(native_size,native_size),buffer.fromstring(pixels))
+                    local test=Content.fromObject(editable)
+                end)
+                if made and editable then
+                    asset={editable=editable}
+                else
+                    if editable then pcall(function() editable:Destroy() end) end
+                    local loader=type(getcustomasset)=="function" and getcustomasset
+                        or (type(getsynasset)=="function" and getsynasset)
+                    if loader and type(writefile)=="function" and session.active then
+                        local path="Aries_stamp_native_v56_"..index..".png"
+                        writefile(path,native_png(pixels))
+                        local uri=loader(path)
+                        if type(uri)=="string" and uri~="" then asset={uri=uri} end
+                    end
+                end
+            end)
+            if not session.active then
+                if asset and asset.editable then pcall(function() asset.editable:Destroy() end) end
+                return
+            end
+            if ok and asset then
+                native_assets[index]=asset
+                native_state[index]="ready"
+                for waiting in pairs(native_waiters[index] or {}) do attach_native(waiting,index,asset) end
+            else
+                native_state[index]="failed"
+            end
+            native_waiters[index]=nil
+        end)
+    end
+    gui.Destroying:Connect(function()
+        for _,asset in pairs(native_assets) do
+            if asset.editable then pcall(function() asset.editable:Destroy() end) end
+        end
+    end)
     -- Merge matching color runs into rectangles. Mild color quantization
     -- keeps frame counts reasonable without the old coarse 24px sampling.
     local rectangle_cache={}
@@ -2447,6 +2518,8 @@ do
     local function clear_stamp(frame)
         local art=frame:FindFirstChild("EmbeddedWikiStamp")
         if art then art:Destroy() end
+        local native=frame:FindFirstChild("NativeStamp")
+        if native then native:Destroy() end
         frame:SetAttribute("StampIndex",nil)
     end
     local function paint_stamp(frame,index)
@@ -2470,6 +2543,7 @@ do
             })
         end
         frame:SetAttribute("StampIndex",index)
+        request_native(frame,index)
     end
     local select_card,select_title=card(farming,"Selected field",98)
     select_card.LayoutOrder=-90
@@ -2728,48 +2802,66 @@ do
     local search=make("TextBox",tokens,{
         LayoutOrder=-50,Size=UDim2.new(1,-6,0,38),
         BackgroundColor3=colors.card,TextColor3=colors.text,
-        PlaceholderColor3=colors.muted,PlaceholderText="Search tokens",
+        PlaceholderColor3=colors.muted,PlaceholderText="Search bee tokens",
         Text="",ClearTextOnFocus=false,TextSize=13,Font=Enum.Font.GothamMedium
     })
     rounded(search,7)
     local filter=make("TextButton",tokens,{
         LayoutOrder=-49,Size=UDim2.new(1,-6,0,38),
         BackgroundColor3=colors.card,TextColor3=colors.text,
-        Font=Enum.Font.GothamMedium,TextSize=12,Text="All tokens  v",
-        AutoButtonColor=false
+        Font=Enum.Font.GothamMedium,TextSize=12,Text="All bee tokens  v",AutoButtonColor=false
     })
     rounded(filter,7)
-    local categories={"All tokens","Boosts","Bombs & marks","Bee abilities","Morphs",
-        "Resources","Consumables","Eggs & rare drops","Planters & materials","Discovered"}
+    local categories={"All bee tokens","Boosts","Bombs & marks","Bee abilities","Morphs","Bee gifts"}
     local category_index=1
     local rows={}
-    local rendered=0
-    local rendered_revision=-1
+    local built=false
+    local drag=nil
+    local function end_drag()
+        if not drag then return end
+        tokens.ScrollingEnabled=drag.was_scrolling
+        drag=nil
+    end
+    local function update_drag(x)
+        if not drag then return end
+        local track=drag.track
+        local fraction=math.clamp((x-track.AbsolutePosition.X)/math.max(1,track.AbsoluteSize.X),0,1)
+        drag.set(math.floor(1+199*fraction+.5))
+    end
+    local changed=UIS.InputChanged:Connect(function(input)
+        if drag and ((drag.touch and input==drag.input)
+            or (not drag.touch and input.UserInputType==Enum.UserInputType.MouseMovement)) then
+            update_drag(input.Position.X)
+        end
+    end)
+    local ended=UIS.InputEnded:Connect(function(input)
+        if drag and (input==drag.input or (not drag.touch and input.UserInputType==Enum.UserInputType.MouseButton1)) then
+            end_drag()
+        end
+    end)
     local function refresh_visibility()
+        end_drag()
         local query=search.Text:lower()
         local category=categories[category_index]
         for _,row in ipairs(rows) do
             local entry=row.entry
-            local matches=category=="All tokens" or entry[3]==category
-            local text_match=query=="" or entry[2]:lower():find(query,1,true)
-                or entry[1]:find(query,1,true)
+            local matches=category=="All bee tokens" or entry[3]==category
+            local text_match=query=="" or entry[2]:lower():find(query,1,true) or entry[1]:find(query,1,true)
             row.frame.Visible=matches and not not text_match
         end
     end
     local function append_row(entry,index)
-        local id,name,group=entry[1],entry[2],entry[3]
-        local frame,text=card(tokens,name,50)
+        local id,name=entry[1],entry[2]
+        local frame,text=card(tokens,name,82)
         frame.LayoutOrder=index
-        text.Position=UDim2.fromOffset(46,0)
-        text.Size=UDim2.new(1,-132,1,0)
+        text.Position=UDim2.fromOffset(52,0)
+        text.Size=UDim2.new(1,-112,0,44)
         text.TextSize=12
         text.TextWrapped=true
-        text.TextTruncate=Enum.TextTruncate.AtEnd
         local icon=make("ImageLabel",frame,{
-            Name="TokenIcon",Position=UDim2.new(0,8,.5,-16),
-            Size=UDim2.fromOffset(32,32),BackgroundTransparency=1,
-            Image="rbxassetid://"..id,ScaleType=Enum.ScaleType.Fit,
-            Active=false
+            Name="TokenIcon",Position=UDim2.fromOffset(8,5),
+            Size=UDim2.fromOffset(38,38),BackgroundTransparency=1,
+            Image="rbxassetid://"..id,ScaleType=Enum.ScaleType.Fit,Active=false
         })
         local fallback=make("TextLabel",frame,{
             Position=icon.Position,Size=icon.Size,BackgroundTransparency=1,
@@ -2779,32 +2871,80 @@ do
         icon:GetPropertyChangedSignal("IsLoaded"):Connect(function()
             fallback.Visible=not icon.IsLoaded
         end)
-        local button=make("TextButton",frame,{
-            Position=UDim2.new(1,-78,.5,-15),Size=UDim2.fromOffset(68,30),
-            TextSize=11,Font=Enum.Font.GothamMedium,AutoButtonColor=false,
-            TextColor3=colors.text,BackgroundColor3=colors.background
+        local value=make("TextBox",frame,{
+            Position=UDim2.new(1,-55,0,7),Size=UDim2.fromOffset(46,30),
+            BackgroundColor3=colors.background,TextColor3=colors.text,
+            Font=Enum.Font.Code,TextSize=14,ClearTextOnFocus=false,
+            Text=tostring(token_priority[id])
         })
-        rounded(button,6)
+        rounded(value,6)
+        local hit=make("TextButton",frame,{
+            Position=UDim2.fromOffset(12,45),Size=UDim2.new(1,-78,0,30),
+            BackgroundTransparency=1,Text="",AutoButtonColor=false,Active=true
+        })
+        local track=make("Frame",hit,{
+            Position=UDim2.new(0,0,.5,-3),Size=UDim2.new(1,0,0,6),
+            BackgroundColor3=colors.disabled,BorderSizePixel=0,Active=false
+        })
+        rounded(track,4)
+        local fill=make("Frame",track,{
+            Size=UDim2.fromScale(0,1),BackgroundColor3=colors.accent,BorderSizePixel=0,Active=false
+        })
+        rounded(fill,4)
+        local knob=make("Frame",track,{
+            AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromScale(0,.5),
+            Size=UDim2.fromOffset(15,15),BackgroundColor3=colors.accent,BorderSizePixel=0,Active=false
+        })
+        rounded(knob,8)
+        local enabled=make("TextButton",frame,{
+            Position=UDim2.new(1,-55,0,46),Size=UDim2.fromOffset(46,28),
+            TextSize=11,Font=Enum.Font.GothamMedium,AutoButtonColor=false
+        })
+        rounded(enabled,6)
         local function refresh()
-            local level=token_priority[id] or 1
-            button.Text=token_labels[level]
-            button.BackgroundColor3=level>=2 and colors.accent or colors.background
-            button.TextColor3=level>=2 and colors.background or colors.text
-            text.TextColor3=level==0 and colors.muted or colors.text
+            local weight=token_priority[id]
+            local fraction=(weight-1)/199
+            if not value:IsFocused() then value.Text=tostring(weight) end
+            fill.Size=UDim2.fromScale(fraction,1)
+            knob.Position=UDim2.fromScale(fraction,.5)
+            local active=token_enabled[id]
+            enabled.Text=active and "ON" or "OFF"
+            enabled.BackgroundColor3=active and colors.accent or colors.disabled
+            enabled.TextColor3=active and colors.background or colors.text
+            text.TextColor3=active and colors.text or colors.muted
+            icon.ImageTransparency=active and 0 or .45
+            fill.BackgroundColor3=active and colors.accent or colors.muted
+            knob.BackgroundColor3=fill.BackgroundColor3
         end
-        button.Activated:Connect(function()
-            token_priority[id]=((token_priority[id] or 1)+1)%4
+        local function set_weight(weight)
+            token_priority[id]=math.clamp(math.floor(weight+.5),1,200)
+            refresh()
+        end
+        hit.InputBegan:Connect(function(input)
+            local touch=input.UserInputType==Enum.UserInputType.Touch
+            if not touch and input.UserInputType~=Enum.UserInputType.MouseButton1 then return end
+            if drag then return end
+            if value:IsFocused() then value:ReleaseFocus() end
+            drag={input=input,touch=touch,track=track,set=set_weight,was_scrolling=tokens.ScrollingEnabled}
+            tokens.ScrollingEnabled=false
+            update_drag(input.Position.X)
+        end)
+        value.FocusLost:Connect(function()
+            local n=tonumber(value.Text)
+            if n and n==n and math.abs(n)<math.huge then set_weight(n) end
+            value.Text=tostring(token_priority[id])
+        end)
+        enabled.Activated:Connect(function()
+            token_enabled[id]=not token_enabled[id]
             refresh()
         end)
         refresh()
-        rows[index]={entry=entry,frame=frame,icon=icon}
+        rows[index]={entry=entry,frame=frame}
     end
-    local function update_rows()
-        for index=rendered+1,#token_entries do
-            append_row(token_entries[index],index)
-        end
-        rendered=#token_entries
-        rendered_revision=token_revision
+    local function build_rows()
+        if built then return end
+        built=true
+        for index,entry in ipairs(token_entries) do append_row(entry,index) end
         refresh_visibility()
     end
     filter.Activated:Connect(function()
@@ -2814,26 +2954,15 @@ do
     end)
     search:GetPropertyChangedSignal("Text"):Connect(refresh_visibility)
     tokens:GetPropertyChangedSignal("Visible"):Connect(function()
-        if tokens.Visible and rendered_revision~=token_revision then update_rows() end
+        if tokens.Visible then build_rows() else end_drag() end
     end)
-    -- Build only when this tab is opened. Discover newly replicated icons
-    -- without adding unrelated movement, requests, or executor asset calls.
-    task.spawn(function()
-        while session.active and gui.Parent do
-            if tokens.Visible and main.Visible then
-                local folder=workspace:FindFirstChild("Collectibles")
-                if folder then
-                    for _,item in ipairs(folder:GetChildren()) do
-                        if item:IsA("BasePart") then
-                            local decal=token_decal(item)
-                            if decal and decal.Transparency<.75 then remember_token(decal) end
-                        end
-                    end
-                end
-                if rendered_revision~=token_revision then update_rows() end
-            end
-            task.wait(1)
-        end
+    main:GetPropertyChangedSignal("Visible"):Connect(function()
+        if not main.Visible then end_drag() end
+    end)
+    gui.Destroying:Connect(function()
+        end_drag()
+        changed:Disconnect()
+        ended:Disconnect()
     end)
 end
 toggle(quests,"Auto Quests (UI only)","quests")
