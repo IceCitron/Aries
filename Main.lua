@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.3",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v3.4",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -224,43 +224,71 @@ local function field_destinations(target,character,root)
     local params=RaycastParams.new()
     params.FilterType=Enum.RaycastFilterType.Exclude
     params.RespectCanCollide=true
-    local excluded={character}
-    -- An invisible zone marker is not the surface the character walks on.
-    if target:IsA("BasePart") and not target.CanCollide then
-        table.insert(excluded,target)
-    end
-    params.FilterDescendantsInstances=excluded
-    local points={}
-    local seen={}
-    local function add(x,z)
-        local point=cf:PointToWorldSpace(Vector3.new(x,0,z))
-        local origin=Vector3.new(point.X,cf.Position.Y+math.max(size.Y/2+12,16),point.Z)
-        local hit=workspace:Raycast(origin,Vector3.new(0,-math.max(size.Y+45,65),0),params)
-        if not hit or hit.Normal.Y<.55 then return end
-        local pos=hit.Position+Vector3.new(0,.15,0)
+    params.FilterDescendantsInstances={character}
+    local points,seen={},{}
+    local function add_position(pos)
         local key=math.floor(pos.X+.5)..":"..math.floor(pos.Y+.5)..":"..math.floor(pos.Z+.5)
         if not seen[key] then
             seen[key]=true
             table.insert(points,pos)
         end
     end
-    -- Try the center and interior points on all sides of the field.
-    local dx,dz=size.X*.32,size.Z*.32
+    local function add(x,z)
+        local point=cf:PointToWorldSpace(Vector3.new(x,0,z))
+        -- A named field's center is a useful target even if a ground ray misses.
+        -- Try the zone elevation as well as the nearby collidable surface.
+        local origin=point+Vector3.new(0,math.max(size.Y/2+4,6),0)
+        local hit=workspace:Raycast(origin,Vector3.new(0,-math.max(size.Y+24,30),0),params)
+        if hit and hit.Normal.Y>.5 and math.abs(hit.Position.Y-point.Y)<math.max(size.Y/2+12,18) then
+            add_position(hit.Position+Vector3.new(0,2.5,0))
+        end
+        add_position(point+Vector3.new(0,2.5,0))
+    end
     add(0,0)
+    local dx,dz=size.X*.3,size.Z*.3
     add(dx,0);add(-dx,0);add(0,dz);add(0,-dz)
     add(dx,dz);add(dx,-dz);add(-dx,dz);add(-dx,-dz)
-    table.sort(points,function(l,r)
-        return (l-root.Position).Magnitude<(r-root.Position).Magnitude
-    end)
-    return points,cf,size
+    return points
 end
 
 local function navigation_active(current,humanoid)
     return current==generation and session.active and humanoid.Parent~=nil and humanoid.Health>0
 end
 
+local function at_position(root,point,radius)
+    local delta=root.Position-point
+    return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=6
+end
+
+local function move_to_point(humanoid,root,point,current,is_blocked,timeout)
+    local started=os.clock()
+    local last_progress=started
+    local last_position=root.Position
+    local last_command=started
+    humanoid:MoveTo(point)
+    while navigation_active(current,humanoid) do
+        if at_position(root,point,2.8) then return true end
+        if is_blocked and is_blocked() then return false end
+        local now=os.clock()
+        if now-started>=timeout then return false end
+        if (root.Position-last_position).Magnitude>.65 then
+            last_position=root.Position
+            last_progress=now
+        elseif now-last_progress>3 then
+            return false
+        end
+        -- Refresh ordinary MoveTo before its built-in timeout.
+        if now-last_command>=2.5 then
+            humanoid:MoveTo(point)
+            last_command=now
+        end
+        task.wait(.1)
+    end
+    return false
+end
+
 local function follow_field_path(path,humanoid,root,destination,current)
-    local blocked_index=nil
+    local blocked_index
     local connection=path.Blocked:Connect(function(index)
         blocked_index=index
     end)
@@ -268,36 +296,40 @@ local function follow_field_path(path,humanoid,root,destination,current)
         connection:Disconnect()
         return ok
     end
-    local waypoints=path:GetWaypoints()
-    for index,waypoint in ipairs(waypoints) do
+    for index,waypoint in ipairs(path:GetWaypoints()) do
         if not navigation_active(current,humanoid) then return finish(false) end
         if blocked_index and blocked_index>=index then return finish(false) end
-        local delta=root.Position-waypoint.Position
-        if Vector2.new(delta.X,delta.Z).Magnitude>1.8 or math.abs(delta.Y)>5 then
-            if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
-            humanoid:MoveTo(waypoint.Position)
-            local deadline=os.clock()+math.clamp(delta.Magnitude/math.max(humanoid.WalkSpeed,1)+3,3,9)
-            local last_position=root.Position
-            local last_progress=os.clock()
-            while navigation_active(current,humanoid) do
-                local remaining=root.Position-waypoint.Position
-                if Vector2.new(remaining.X,remaining.Z).Magnitude<=2.5 and math.abs(remaining.Y)<=5 then break end
-                if blocked_index and blocked_index>=index then return finish(false) end
-                if os.clock()>deadline then return finish(false) end
-                if (root.Position-last_position).Magnitude>.75 then
-                    last_position=root.Position
-                    last_progress=os.clock()
-                elseif os.clock()-last_progress>2.5 then
-                    return finish(false)
-                end
-                navigation_status="Walking: "..math.floor((root.Position-destination).Magnitude).." studs"
-                task.wait(.12)
+        if waypoint.Action==Enum.PathWaypointAction.Jump then
+            humanoid.Jump=true
+        end
+        if not at_position(root,waypoint.Position,2) then
+            navigation_status="Walking: "..math.floor((root.Position-destination).Magnitude).." studs"
+            local timeout=math.clamp((root.Position-waypoint.Position).Magnitude/math.max(humanoid.WalkSpeed,1)+4,4,12)
+            if not move_to_point(humanoid,root,waypoint.Position,current,function()
+                return blocked_index~=nil and blocked_index>=index
+            end,timeout) then
+                return finish(false)
             end
-            if not navigation_active(current,humanoid) then return finish(false) end
         end
     end
-    local remaining=root.Position-destination
-    return finish(Vector2.new(remaining.X,remaining.Z).Magnitude<=5 and math.abs(remaining.Y)<=7)
+    return finish(at_position(root,destination,5))
+end
+
+local function clear_direct_route(character,root,destination)
+    local delta=destination-root.Position
+    if math.abs(delta.Y)>5 or delta.Magnitude>80 then return false end
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances={character}
+    params.RespectCanCollide=true
+    local horizontal=Vector3.new(delta.X,0,delta.Z)
+    -- Don't attempt to walk through a physical gate or wall.
+    for _,height in ipairs({-1,0,1}) do
+        if workspace:Raycast(root.Position+Vector3.new(0,height,0),horizontal,params) then
+            return false
+        end
+    end
+    return true
 end
 
 local function navigate()
@@ -307,49 +339,69 @@ local function navigate()
     local field_name=settings.field
     navigation_status="Finding "..field_name
     task.spawn(function()
-        local character=player.Character
-        if not character or current~=generation or not session.active then return end
-        local humanoid=character:FindFirstChildOfClass("Humanoid")
-        local root=character:FindFirstChild("HumanoidRootPart")
-        if not humanoid or not root then navigation_status="Character parts missing";return end
-        local target,target_error=selected_field_target(root,field_name)
-        if not target then navigation_status=target_error or "Field target unavailable";return end
-        local points,cf,size=field_destinations(target,character,root)
-        if #points==0 then navigation_status="No walkable ground: "..field_name;return end
-        -- Try several valid points, and replan after blocked waypoints.
-        local attempts=0
-        for _,destination in ipairs(points) do
-            if not navigation_active(current,humanoid) then return end
-            if attempts>=8 then break end
-            for _=1,2 do
-                if not navigation_active(current,humanoid) or attempts>=8 then break end
+        local ok,err=pcall(function()
+            local character=player.Character
+            if current~=generation or not session.active then return end
+            if not character then navigation_status="Character unavailable";return end
+            local humanoid=character:FindFirstChildOfClass("Humanoid")
+            local root=character:FindFirstChild("HumanoidRootPart")
+            if not humanoid or not root then navigation_status="Character parts missing";return end
+            local target,target_error=selected_field_target(root,field_name)
+            if not target then navigation_status=target_error or "Field target unavailable";return end
+            navigation_status="Found: "..target.Name.." | planning"
+            local points=field_destinations(target,character,root)
+            local attempts=0
+            local last_reason="NoPath"
+            for _,destination in ipairs(points) do
+                if not navigation_active(current,humanoid) then return end
+                if attempts>=12 then break end
+                if at_position(root,destination,5) then
+                    humanoid:MoveTo(root.Position)
+                    navigation_status="Destination reached"
+                    return
+                end
                 attempts+=1
-                navigation_status="Pathfinding "..field_name.." ("..attempts.."/8)"
+                navigation_status="Pathfinding "..field_name.." ("..attempts.."/12)"
                 local path=PathfindingService:CreatePath({
                     AgentRadius=2,AgentHeight=5,AgentCanJump=true,
                     AgentCanClimb=true,WaypointSpacing=4
                 })
-                local ok=pcall(function() path:ComputeAsync(root.Position,destination) end)
+                local computed,compute_error=pcall(function()
+                    path:ComputeAsync(root.Position,destination)
+                end)
                 if not navigation_active(current,humanoid) then return end
-                if ok and path.Status==Enum.PathStatus.Success then
+                if computed and path.Status==Enum.PathStatus.Success then
                     if follow_field_path(path,humanoid,root,destination,current) then
-                        if not navigation_active(current,humanoid) then return end
                         humanoid:MoveTo(root.Position)
                         navigation_status="Destination reached"
                         return
                     end
-                    if not navigation_active(current,humanoid) then return end
-                    humanoid:MoveTo(root.Position)
-                    navigation_status="Route blocked; replanning"
+                    last_reason="Blocked waypoint"
                 else
-                    break
+                    last_reason=computed and path.Status.Name or tostring(compute_error):sub(1,80)
                 end
-                task.wait(.15)
+                if not navigation_active(current,humanoid) then return end
+                if clear_direct_route(character,root,destination) then
+                    navigation_status="Walking along clear route"
+                    if move_to_point(humanoid,root,destination,current,nil,12) then
+                        humanoid:MoveTo(root.Position)
+                        navigation_status="Destination reached"
+                        return
+                    end
+                    last_reason="Movement blocked"
+                end
+                if not navigation_active(current,humanoid) then return end
+                humanoid:MoveTo(root.Position)
+                task.wait(.12)
             end
-        end
-        if navigation_active(current,humanoid) then
-            humanoid:MoveTo(root.Position)
-            navigation_status="No reachable path: "..field_name
+            if navigation_active(current,humanoid) then
+                humanoid:MoveTo(root.Position)
+                navigation_status="No reachable path: "..field_name.." ("..last_reason..")"
+            end
+        end)
+        if not ok and current==generation and session.active then
+            cancel_navigation()
+            navigation_status="Navigation error: "..tostring(err):sub(1,130)
         end
     end)
 end
@@ -393,7 +445,7 @@ local function start_farming()
             if navigation_status:find("missing") or navigation_status:find("unavailable")
                 or navigation_status:find("not supported") or navigation_status:find("No BaseParts")
                 or navigation_status:find("No reachable path") or navigation_status:find("No walkable ground")
-                or navigation_status:find("Field not found") then
+                or navigation_status:find("Field not found") or navigation_status:find("Navigation error") then
                 farm_status="Navigation failed: "..navigation_status
                 return
             end
