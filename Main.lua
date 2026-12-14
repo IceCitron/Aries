@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.4",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.5",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -452,56 +452,74 @@ local function stop_hive_claim()
     hive_generation+=1
     hive_status="Stopped"
 end
-local function find_hive_destination(root)
-    -- Only a visible, enabled CLAIM HIVE prompt is sufficiently clear evidence
-    -- that a hive might be available. Never select arbitrary honeycomb geometry.
-    local best_part,best_prompt,best_distance
-    local checked=0
+local selected_hive_index=1
+local hive_candidates={}
+local function hive_claimed(part)
+    local node=part
+    for _=1,4 do
+        if not node or node==workspace then break end
+        for _,attr in ipairs({"Claimed","Occupied","IsClaimed"}) do
+            if node:GetAttribute(attr)==true then return true end
+        end
+        for _,key in ipairs({"Owner","ClaimedBy","OwnerName"}) do
+            local owner=node:FindFirstChild(key)
+            if owner then
+                if owner:IsA("ObjectValue") and owner.Value then return true end
+                if owner:IsA("StringValue") and owner.Value~="" then return true end
+                if owner:IsA("IntValue") and owner.Value>0 then return true end
+            end
+        end
+        node=node.Parent
+    end
+    return false
+end
+local function refresh_hive_candidates()
+    local found,seen={},{}
     for _,item in ipairs(workspace:GetDescendants()) do
-        if item:IsA("ProximityPrompt") and item.Enabled then
-            local action=(item.ActionText or ""):lower()
-            local caption=(item.ObjectText or ""):lower()
+        if item:IsA("BasePart") then
+            local name=item.Name:lower()
             local parent=item.Parent
-            local parent_name=parent and parent.Name:lower() or ""
-            local context=action.." "..caption.." "..parent_name
-            if action:find("claim") and
-                (context:find("hive") or context:find("honeycomb")) then
-                checked+=1
-                local part=parent and (parent:IsA("BasePart") and parent
-                    or parent:FindFirstAncestorWhichIsA("BasePart"))
-                if not part and parent and parent:IsA("Model") then
-                    part=parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart",true)
-                end
-                if part then
-                    -- Reject occupied prompts when ownership metadata is visible.
-                    local occupied=false
-                    local scope=parent
-                    for _=1,3 do
-                        if not scope then break end
-                        local owner=scope:FindFirstChild("Owner") or scope:FindFirstChild("ClaimedBy")
-                        if owner and ((owner:IsA("ObjectValue") and owner.Value~=nil)
-                            or (owner:IsA("StringValue") and owner.Value~="")
-                            or (owner:IsA("IntValue") and owner.Value~=0)) then
-                            occupied=true
-                            break
-                        end
-                        if scope:GetAttribute("Claimed")==true or scope:GetAttribute("Occupied")==true then
-                            occupied=true
-                            break
-                        end
-                        scope=scope.Parent
-                    end
-                    if not occupied then
-                        local distance=(root.Position-part.Position).Magnitude
-                        if not best_distance or distance<best_distance then
-                            best_part,best_prompt,best_distance=part,item,distance
-                        end
-                    end
+            local p_name=parent and parent.Name:lower() or ""
+            local grand=parent and parent.Parent
+            local g_name=grand and grand.Name:lower() or ""
+            local ancestry=p_name.." "..g_name
+            local inside_hives=ancestry:find("hive") or ancestry:find("honeycomb")
+            local is_pad=name:find("claim") or name:find("pad")
+                or name:find("platform") or name:find("base")
+            -- Prefer claim platforms rather than the nearest entire honeycomb.
+            if (inside_hives and is_pad) or name:find("hiveclaim")
+                or name:find("claimhive") then
+                local key=math.floor(item.Position.X/8)..":"..math.floor(item.Position.Z/8)
+                if not seen[key] and not hive_claimed(item) then
+                    seen[key]=true
+                    table.insert(found,item)
                 end
             end
         end
     end
-    return best_part,best_prompt,checked
+    table.sort(found,function(left,right)
+        if math.abs(left.Position.X-right.Position.X)>4 then
+            return left.Position.X<right.Position.X
+        end
+        return left.Position.Z<right.Position.Z
+    end)
+    hive_candidates=found
+    if selected_hive_index>#found then selected_hive_index=1 end
+    return #found
+end
+local function selected_hive_target()
+    refresh_hive_candidates()
+    local target=hive_candidates[selected_hive_index]
+    if not target then return nil,nil,"No claim pads detected" end
+    local prompt
+    for _,child in ipairs(target:GetDescendants()) do
+        if child:IsA("ProximityPrompt") and child.Enabled
+            and child.ActionText:lower():find("claim") then
+            prompt=child
+            break
+        end
+    end
+    return target,prompt
 end
 
 local function claim_hive()
@@ -515,12 +533,16 @@ local function claim_hive()
         local humanoid=character:FindFirstChildOfClass("Humanoid")
         local root=character:FindFirstChild("HumanoidRootPart")
         if not humanoid or not root then hive_status="Character unavailable"; return end
-        local destination_part,prompt,possible_prompts=find_hive_destination(root)
+        local destination_part,prompt,target_error=selected_hive_target()
         if not destination_part then
-            hive_status="No verifiable unclaimed hive prompt ("..possible_prompts.." claim prompts)"
+            hive_status=target_error or "No hive claim pads found"
             return
         end
-        hive_status=prompt and "Claim prompt found" or "Hive found; interaction unverified"
+        if hive_claimed(destination_part) then
+            hive_status="Selected hive already claimed"
+            return
+        end
+        hive_status=prompt and "Claim prompt found" or "Selected pad; claim may be manual"
         -- Aim for the TOP CENTER of the claim platform, not the hive wall.
         -- Move only when a valid claim prompt was found, and stop within range.
         local position=destination_part.Position+
@@ -653,6 +675,45 @@ end)
 toggle(farming,"Auto Farm (activate collector)","farming",function(enabled)
     if enabled then start_farming() else stop_farming() end
 end)
+local hive_selector=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,42),
+    BackgroundColor3=colors.card,
+    TextColor3=colors.text,
+    Text="SELECT HIVE",
+    Font=Enum.Font.GothamMedium,
+    TextSize=12,
+    TextWrapped=true
+})
+rounded(hive_selector,8)
+local function update_hive_selector()
+    local count=refresh_hive_candidates()
+    if count==0 then
+        hive_selector.Text="NO CLAIM PADS DETECTED"
+        hive_status="No claim pads detected; map structure unknown"
+    else
+        local target=hive_candidates[selected_hive_index]
+        hive_selector.Text="HIVE "..selected_hive_index.." / "..count..
+            "  ›  ("..math.floor(target.Position.X)..", "..math.floor(target.Position.Z)..")"
+        hive_status="Selected hive "..selected_hive_index.." (occupancy not fully verified)"
+    end
+end
+hive_selector.Activated:Connect(function()
+    local count=refresh_hive_candidates()
+    if count>0 then selected_hive_index=selected_hive_index%count+1 end
+    update_hive_selector()
+end)
+local refresh_hives_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,34),
+    BackgroundColor3=colors.disabled,
+    TextColor3=colors.text,
+    Text="REFRESH HIVE LIST",
+    Font=Enum.Font.GothamMedium,
+    TextSize=12
+})
+rounded(refresh_hives_button,8)
+refresh_hives_button.Activated:Connect(update_hive_selector)
+update_hive_selector()
+
 local claim_button=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,42),
     BackgroundColor3=colors.accent,
@@ -681,7 +742,7 @@ stop_claim_button.Activated:Connect(function()
     local root=character and character:FindFirstChild("HumanoidRootPart")
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end)
-card(hives,"Claim depends on visible game interaction")
+card(hives,"Select an unoccupied pad before walking")
 toggle(farming,"Auto Convert (UI only)","convert")
 toggle(tokens,"Collect Tokens (UI only)","tokens")
 toggle(quests,"Auto Quests (UI only)","quests")
