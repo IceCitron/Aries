@@ -545,7 +545,7 @@ do
         local now=os.clock()
         for i=#entries,1,-1 do
             local e=entries[i]
-            if e.blocked or now-e.created>180 or not e.target.Parent or e.character~=player.Character then
+            if e.blocked or now-e.created>45 or not e.target.Parent or e.character~=player.Character then
                 table.remove(entries,i);dispose(e,false)
             end
         end
@@ -583,7 +583,7 @@ do
         if (cf.Position-e.target_cf.Position).Magnitude>1 or (size-e.target_size).Magnitude>1
             or cf.LookVector:Dot(e.target_cf.LookVector)<.995 or cf.UpVector:Dot(e.target_cf.UpVector)<.995 then return false end
         local delta=e.origin-root.Position
-        return Vector2.new(delta.X,delta.Z).Magnitude<=5 and math.abs(delta.Y)<=2.5
+        return Vector2.new(delta.X,delta.Z).Magnitude<=2.5 and math.abs(delta.Y)<=1.5
     end
     function route_cache.has(target,character,root)
         prune()
@@ -1479,12 +1479,12 @@ local function navigate(target_override,label_override)
                 navigation_detail=method.." | "..string.format("%.1fs",os.clock()-nav_started)
             end
             if not target_override and arrived() then done("Already inside field");return end
-            local cached=route_cache.take(target,character,root,humanoid)
+            local cached=not target_override and route_cache.take(target,character,root,humanoid)
             if cached then
                 navigation_status="Following prepared route"
                 local reached=follow_field_path(cached.path,humanoid,root,cached.destination,current)
                 if not navigation_active(current,humanoid) then cached.path:Destroy();return end
-                if reached and (target_override or arrived()) then
+                if reached and arrived() then
                     route_cache.stats.hits+=1
                     route_cache.store(cached.path,cached.origin,cached.destination,target,character,cached.jump,cached.group)
                     done("Cached route");return
@@ -1525,7 +1525,7 @@ local function navigate(target_override,label_override)
             if is_rose then
                 local reached,reason=rose_approach(humanoid,root,target,cf,size,current)
                 if not navigation_active(current,humanoid) then return end
-                if reached then
+                if reached and arrived() then
                     humanoid:MoveTo(root.Position)
                     navigation_status="Destination reached"
                     navigation_detail=reason
@@ -1553,7 +1553,7 @@ local function navigate(target_override,label_override)
             end
             for _,destination in ipairs(points) do
                 if not navigation_active(current,humanoid) then return end
-                if at_position(root,destination,4) then
+                if at_position(root,destination,4) and arrived() then
                     humanoid:MoveTo(root.Position)
                     navigation_status="Destination reached"
                     navigation_detail=field_name
@@ -1581,7 +1581,7 @@ local function navigate(target_override,label_override)
                     last_reason=computed and path.Status.Name or tostring(compute_error):sub(1,100)
                 end
                 if not navigation_active(current,humanoid) then path:Destroy();return end
-                if reached then
+                if reached and arrived() then
                     route_cache.store(path,path_origin,destination,target,character,path_jump,root.CollisionGroup)
                     done("Native route");return
                 end
@@ -1608,13 +1608,16 @@ local function navigate(target_override,label_override)
                     reason=stage_reason.." | "..reason
                 end
                 humanoid:MoveTo(root.Position)
-                navigation_status=reached and "Destination reached" or ("No reachable path: "..field_name)
+                navigation_status=arrived() and "Destination reached" or ("No reachable path: "..field_name)
                 navigation_detail=info.."\nCurrent: "..vec(root.Position).."\n"..ramp_report.."\nPath: "..last_reason.." | "..reason.." | "..string.format("%.1fs",os.clock()-nav_started)
             end
         end)
         if current==generation then route_cache.busy=false end
         if not ok and current==generation and session.active then
-            cancel_navigation()
+            local character=player.Character
+            local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+            local root=character and character:FindFirstChild("HumanoidRootPart")
+            if humanoid and root then humanoid:MoveTo(root.Position) end
             navigation_status="Navigation error"
             navigation_detail=tostring(err):sub(1,200)
         end
@@ -1800,6 +1803,7 @@ local function release_collector()
     end
 end
 local function stop_farming()
+    session.farm_after_claim=false
     local was_running=farm_running
     farm_generation+=1
     farm_running=false
@@ -1946,7 +1950,9 @@ local function wait_farm_navigation(id,nav_id,timeout)
     if not nav_id then return false,"Navigation unavailable" end
     local deadline=os.clock()+timeout
     while farm_active(id) and generation==nav_id and os.clock()<deadline do
-        if navigation_status=="Destination reached" then return true end
+        if not route_cache.busy then
+            return navigation_status=="Destination reached",navigation_status
+        end
         local status=navigation_status:lower()
         if status:find("no reachable",1,true) or status:find("not found",1,true)
             or status:find("unavailable",1,true) or status:find("missing",1,true)
@@ -1978,7 +1984,7 @@ local function clear_farm_walk(root,target,params)
     if math.abs(delta.Y)>5 then return false end
     local direction=Vector3.new(delta.X,0,delta.Z)
     if direction.Magnitude<.5 then return true end
-    return not workspace:Blockcast(CFrame.new(root.Position),Vector3.new(2.5,2.4,2.5),delta,params)
+    return not workspace:Blockcast(CFrame.new(root.Position+Vector3.new(0,.75,0)),Vector3.new(2.2,1.8,2.2),delta,params)
 end
 local function make_farm_pattern(cf,size,params,root_height,ground_y)
     local points={}
@@ -2017,7 +2023,23 @@ do
             return horizontal(root.Position,point)<=2 and math.abs(root.Position.Y-point.Y)<=3
         end
         if near() then return true end
-        if not clear_farm_walk(root,point,params) then return false end
+        if not clear_farm_walk(root,point,params) then
+            local nav_id=generation
+            local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4})
+            local ok=pcall(function() path:ComputeAsync(root.Position,point) end)
+            local waypoints=ok and path.Status==Enum.PathStatus.Success and path:GetWaypoints() or nil
+            path:Destroy()
+            if not active(id,character,humanoid,root) or nav_id~=generation or not waypoints then return false end
+            for _,wp in ipairs(waypoints) do
+                if not inside_farm(full_cf,full_size,wp.Position,0) then return false end
+            end
+            for _,wp in ipairs(waypoints) do
+                if not active(id,character,humanoid,root) or nav_id~=generation then return false end
+                if wp.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
+                if not walk_segment(humanoid,root,wp.Position,nav_id,5,nil,4) then return false end
+            end
+            return near()
+        end
         local deadline=os.clock()+math.clamp(horizontal(root.Position,point)/math.max(humanoid.WalkSpeed,1)+3,4,12)
         humanoid:MoveTo(point)
         while active(id,character,humanoid,root) and os.clock()<deadline do
@@ -2039,8 +2061,8 @@ do
         for _,offset in ipairs({{0,0},{-.23,0},{.23,0},{0,-.23},{0,.23},{-.23,-.23},{.23,.23},{-.23,.23},{.23,-.23}}) do
             local sample=cf:PointToWorldSpace(Vector3.new(offset[1]*size.X,0,offset[2]*size.Z))
             local p=farm_floor(cf,size,sample,params,root_height,ground_y)
-            if p and clear_farm_walk(root,p,params) then
-                local d=horizontal(root.Position,p)
+            if p then
+                local d=horizontal(root.Position,p)+(clear_farm_walk(root,p,params) and 0 or 1000)
                 if not best_distance or d<best_distance then best,best_distance=p,d end
             end
         end
@@ -2112,18 +2134,22 @@ do
                     local point,distance=center_point(cf,size,root,params,root_height,ground_y)
                     if point and (not best_distance or distance<best_distance) then q,best_distance=index,distance end
                 end
-                if q==nil then return nil,nil,"No reachable farming quadrant" end
+                if q==nil then q=0;state.anchor_fallback=true end
             end
             state.quadrant=q
         end
         local cf,size=bounds(full_cf,full_size,q)
-        state.label=q==0 and "Whole field" or names[q]
+        state.label=q==0 and (state.anchor_fallback and "Whole field (anchor unavailable)" or "Whole field") or names[q]
         if not inside_farm(cf,size,root.Position,2.5) then
             local point=center_point(cf,size,root,params,root_height,ground_y)
             farm_status="Walking to "..state.label.." anchor"
             if not point or not walk(id,character,humanoid,root,point,full_cf,full_size,params)
                 or not inside_farm(cf,size,root.Position,0) then
-                return nil,nil,"Could not reach "..state.label.." anchor"
+                if settings.quadrant~=0 then return nil,nil,"Could not reach "..state.label.." anchor" end
+                if not active(id,character,humanoid,root) then return nil,nil,"Stopped" end
+                if not inside_farm(full_cf,full_size,root.Position,0) then return nil,nil,"Outside field" end
+                state.quadrant=0;state.anchor_fallback=true;state.label="Whole field (anchor unavailable)"
+                cf,size=full_cf,full_size
             end
         end
         if not settings.sprinklers then state.sprinkler_status="Sprinklers off";return cf,size end
@@ -2835,8 +2861,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local next_swing=0
     local last_gain=os.clock()
     local last_pollen,_,last_honey=backpack_stats()
+    local collector_mode="tool"
+    local last_switch=os.clock()
+    local facing_failed=false
     local next_status=0
-    local next_warm=0
     local consecutive_blocked=0
     local next_roam_retry=0
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
@@ -2851,24 +2879,52 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             if job then return "planter",job end
         end
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
-        if settings.convert and now>=next_warm and route_cache.warm then
-            next_warm=now+12
-            route_cache.warm(id,character,root,"hive")
-        end
         -- Unknown capacity disables only the conversion decision, not digging.
         if (pollen and last_pollen and pollen~=last_pollen) or (honey and last_honey and honey>last_honey) then
             last_gain=now
         end
         last_pollen,last_honey=pollen,honey
 
-        if main.Visible then release_touch() end
-        facing.update(humanoid,root,cf,size)
+        if main.Visible then release_collector() end
+        if not facing_failed and not target_point and humanoid.MoveDirection.Magnitude<.1 then
+            local ok=pcall(facing.update,humanoid,root,cf,size)
+            if not ok then facing.release();facing_failed=true end
+        else
+            if facing.gyro then facing.release() end
+        end
         if now>=next_swing then
-            local ok,method,new_hold=dig_once(character,humanoid)
-            if not farm_active(id) then return "failed","Stopped" end
-            dig_method=method
-            if new_hold then farm_attempts+=1 end
-            next_swing=now+(ok and .25 or 1)
+            if not main.Visible and pollen~=nil and now-last_gain>=9 and now-last_switch>=9 then
+                release_collector()
+                collector_mode=collector_mode=="tool" and "touch" or "tool"
+                last_switch=now
+            end
+            local tool=character:FindFirstChildOfClass("Tool")
+            if main.Visible then
+                dig_method="Minimize Aries to resume collector"
+                next_swing=now+.3
+                last_switch=now
+            elseif collector_mode=="tool" and tool then
+                release_touch()
+                if farm_tool then
+                    pcall(function() farm_tool:Deactivate() end)
+                    farm_tool=nil
+                end
+                local ok=pcall(function() tool:Activate() end)
+                if ok then
+                    farm_tool=tool;farm_attempts+=1;dig_method="Equipped tool activation"
+                    next_swing=now+.55
+                else
+                    collector_mode="touch";last_switch=now;next_swing=now+.15
+                    dig_method="Tool activation unavailable; switching input"
+                end
+            else
+                if farm_tool then pcall(function() farm_tool:Deactivate() end);farm_tool=nil end
+                local ok,method,new_hold=dig_once(character,humanoid)
+                if not farm_active(id) then return "failed","Stopped" end
+                dig_method=method
+                if new_hold then farm_attempts+=1 end
+                next_swing=now+(ok and .25 or 1)
+            end
         end
 
         if target_token and (not target_token.Parent or not settings.tokens) then
@@ -2915,6 +2971,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 target_token,target_point,target_level=token,point,level
                 token_status=detail
                 target_deadline=now+5
+                if facing.gyro then facing.release() end
                 humanoid:MoveTo(point)
             elseif not target_token then
                 token_status=detail
@@ -2927,6 +2984,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 if (root.Position-p).Magnitude>=2 and clear_farm_walk(root,p,params) then
                     target_point=p
                     target_deadline=now+math.clamp((root.Position-p).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,7)
+                    if facing.gyro then facing.release() end
                     humanoid:MoveTo(p)
                     break
                 end
@@ -2936,6 +2994,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 if point then
                     target_point=point
                     target_deadline=now+5
+                    if facing.gyro then facing.release() end
                     humanoid:MoveTo(point)
                 else
                     humanoid:MoveTo(root.Position)
@@ -2946,7 +3005,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if now>=next_status then
             next_status=now+.5
             local prefix=target_token and "Walking to token" or (target_point and "Digging + roaming" or "Digging in place")
-            farm_status=prefix.." | "..field_name.." / "..(region_state.label or "Field").." | "..(region_state.sprinkler_status or "").." | "..farm_attempts.." holds | "..dig_method
+            farm_status=prefix.." | "..field_name.." / "..(region_state.label or "Field").." | "..(region_state.sprinkler_status or "").." | "..farm_attempts.." activations | "..dig_method
             if facing.status~="Idle" then farm_status=farm_status.." | "..facing.status end
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
             if now-last_gain>18 and pollen~=nil then farm_status=farm_status.." | No stat gain detected" end
@@ -2960,7 +3019,16 @@ local function start_farming()
     if not session.active then return end
     if session.hive_claim_active then
         settings.farming=false
-        farm_status="Wait for hive claim or cancel it in the Hive tab"
+        farm_status="Waiting for hive claim; farm queued"
+        if session.farm_after_claim then return end
+        session.farm_after_claim=true
+        local id=farm_generation
+        task.spawn(function()
+            while session.active and session.hive_claim_active and id==farm_generation and session.farm_after_claim do task.wait(.2) end
+            local queued=session.farm_after_claim
+            session.farm_after_claim=false
+            if session.active and queued and id==farm_generation then start_farming() end
+        end)
         return
     end
     stop_dig_test()
@@ -4217,16 +4285,21 @@ do
 end
 walk_button.Activated:Connect(function()
     stop_dig_test()
-    if farm_running or settings.farming then stop_farming() end
+    if farm_running or settings.farming then
+        main.Visible=false
+        return
+    end
     navigate()
 end)
 
 toggle(farming,"Auto farm","farming",function(enabled)
-    if enabled then start_farming() else stop_farming() end
+    if enabled then
+        if session.farm_after_claim then stop_farming() else start_farming() end
+    else stop_farming() end
 end)
 do
     local function changed()
-        if farm_running then stop_farming() end
+        if farm_running then start_farming() end
     end
     toggle(farming,"Anchor to one quadrant","anchor",changed)
     local quadrant=make("TextButton",farming,{
@@ -4658,7 +4731,7 @@ task.spawn(function()
         if settings.dig_test then
             farm_status_label.Text="Dig test: "..dig_status
         end
-        cycle_label.Text="Farm cycles: "..farm_cycles.." | Touch holds: "..farm_attempts
+        cycle_label.Text="Farm cycles: "..farm_cycles.." | Collector activations: "..farm_attempts
         token_live.Text="Tokens: "..token_status.." | Visits: "..farm_token_visits
         for _,sync in pairs(toggle_views) do sync() end
         task.wait(.25)
