@@ -105,12 +105,14 @@ local subtitle=label(sidebar,"BEE EDITION",UDim2.new(1,-20,0,30))
 subtitle.Position=UDim2.fromOffset(10,6)
 subtitle.TextSize=10
 subtitle.TextColor3=colors.muted
-local nav=make("Frame",sidebar,{
+local nav=make("ScrollingFrame",sidebar,{
     Position=UDim2.fromOffset(8,42),
-    Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
+    Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1,
+    BorderSizePixel=0,ScrollBarThickness=2,
+    AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1214,6 +1216,7 @@ local farm_token_visits=0
 local farm_running=false
 local farm_tool=nil
 local dig_status="Idle"
+local dig_method="Not started"
 local dig_attempts=0
 local dig_generation=0
 local token_status="Idle"
@@ -1278,16 +1281,35 @@ end
 -- BSS may expose the collector through a game-specific collection event
 -- rather than a standard Roblox Tool instance.
 local function dig_once(character,humanoid)
-    local tool=character:FindFirstChildWhichIsA("Tool",true)
-    if tool then
-        local ok,err=pcall(function() tool:Activate() end)
-        if ok then return true,tool.Name,tool end
+    if not character or character~=player.Character or humanoid.Health<=0 then
+        return false,"Character unavailable",nil
     end
+    -- Prefer the current BSS collection interface. Tool:Activate returning
+    -- normally does not prove a collection request was actually sent.
     local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
     local collect=events and events:FindFirstChild("ToolCollect")
     if collect and collect:IsA("RemoteEvent") then
         local ok,err=pcall(function() collect:FireServer() end)
-        if ok then return true,"ToolCollect",nil end
+        if ok then return true,"ToolCollect (request sent)",nil end
+        return false,"ToolCollect: "..tostring(err):sub(1,80),nil
+    end
+    -- Legacy collectors can carry their own ClickEvent rather than a Tool.
+    local click
+    for _,object in ipairs(character:GetDescendants()) do
+        if object:IsA("RemoteEvent") and object.Name=="ClickEvent" then
+            if click then click=nil;break end
+            click=object
+        end
+    end
+    if click then
+        local ok,err=pcall(function() click:FireServer() end)
+        if ok then return true,click.Parent.Name..".ClickEvent (request sent)",nil end
+        return false,tostring(err):sub(1,100),nil
+    end
+    local tool=character:FindFirstChildWhichIsA("Tool",true)
+    if tool then
+        local ok,err=pcall(function() tool:Activate() end)
+        if ok then return true,tool.Name.." (activation attempted)",tool end
         return false,tostring(err):sub(1,100),nil
     end
     return false,"No supported collector interface found",nil
@@ -1305,7 +1327,9 @@ local function start_dig_test()
     dig_generation+=1
     local id=dig_generation
     dig_attempts=0
+    dig_method="Detecting collector"
     dig_status="Starting stationary dig test"
+    local initial_pollen=backpack_stats()
     task.spawn(function()
         while session.active and settings.dig_test and id==dig_generation do
             local character=player.Character
@@ -1315,15 +1339,20 @@ local function start_dig_test()
                 task.wait(.75)
             else
                 local ok,method,tool=dig_once(character,humanoid)
+                dig_method=method
                 if ok then
                     dig_attempts+=1
                     dig_status=method.." | Attempts: "..dig_attempts
+                    local pollen=backpack_stats()
+                    if pollen~=nil and initial_pollen~=nil then
+                        dig_status=dig_status.." | Pollen change: "..string.format("%+.0f",pollen-initial_pollen)
+                    end
                 else
                     dig_status=method
                 end
                 task.wait(.15)
                 if tool then pcall(function() tool:Deactivate() end) end
-                task.wait(.55)
+                task.wait(.40)
             end
         end
     end)
@@ -1470,15 +1499,15 @@ local function gather_field(id,field_name,character,humanoid,root,target)
         if farm_tool and now>=deactivate_at then release_collector() end
         if now>=next_swing then
             local ok,method,tool=dig_once(character,humanoid)
-            if not ok then
-                farm_status="Digging: "..method
-                task.wait(.75)
-                continue
+            dig_method=method
+            if ok then
+                farm_tool=tool
+                farm_attempts+=1
+                deactivate_at=now+.12
+                next_swing=now+.55
+            else
+                next_swing=now+1
             end
-            farm_tool=tool
-            farm_attempts+=1
-            deactivate_at=now+.12
-            next_swing=now+.55
         end
 
         if target_token and (not target_token.Parent or not settings.tokens) then
@@ -1542,7 +1571,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
         if now>=next_status then
             next_status=now+.5
             local prefix=target_token and "Walking to token" or (target_point and "Digging + roaming" or "Digging in place")
-            farm_status=prefix.." | "..field_name.." | "..farm_attempts.." swings"
+            farm_status=prefix.." | "..field_name.." | "..farm_attempts.." attempts | "..dig_method
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
             if now-last_gain>18 and pollen~=nil then farm_status=farm_status.." | No stat gain detected" end
         end
@@ -1562,6 +1591,7 @@ local function start_farming()
     local id=farm_generation
     local field_name=settings.field
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
+    dig_method="Detecting collector"
     farm_status="Starting "..field_name
     task.spawn(function()
         local ok,err=pcall(function()
@@ -2034,6 +2064,8 @@ local config=new_page("Config")
 toggle(config,"Digging test","dig_test",function(enabled)
     if enabled then start_dig_test() else stop_dig_test() end
 end)
+local _,dig_live=card(config,"Dig test: Idle",96)
+dig_live.TextWrapped=true
 local _,honey_label=card(dashboard,"Honey: reading stats")
 local _,pollen_label=card(dashboard,"Pollen: reading stats")
 local _,cycle_label=card(dashboard,"Farm cycles: 0")
@@ -2336,6 +2368,7 @@ task.spawn(function()
         local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
         honey_label.Text="Honey: "..number_text(honey)
         pollen_label.Text="Pollen: "..number_text(pollen).." / "..number_text(capacity)
+        dig_live.Text="Dig test: "..dig_status
         if settings.dig_test then
             farm_status_label.Text="Dig test: "..dig_status
         end
