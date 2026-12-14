@@ -22,13 +22,13 @@ for _,previous in ipairs(pg:GetChildren()) do
 end
 local colors={
     background=Color3.fromRGB(242,242,244),
-    sidebar=Color3.fromRGB(229,229,232),
-    card=Color3.fromRGB(235,235,238),
-    accent=Color3.fromRGB(48,48,52),
+    sidebar=Color3.fromRGB(232,232,235),
+    card=Color3.fromRGB(253,253,254),
+    accent=Color3.fromRGB(40,40,45),
     text=Color3.fromRGB(38,38,42),
-    muted=Color3.fromRGB(128,128,134),
-    disabled=Color3.fromRGB(212,212,216),
-    border=Color3.fromRGB(218,218,221)
+    muted=Color3.fromRGB(105,105,112),
+    disabled=Color3.fromRGB(219,219,224),
+    border=Color3.fromRGB(222,222,227)
 }
 local field_names={
     "Sunflower Field","Dandelion Field","Mushroom Field",
@@ -42,6 +42,11 @@ local settings={farming=false,dig_test=false,field=field_names[field_index],jump
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
+    if parent and instance:IsA("GuiObject") and parent:GetAttribute("AriesPage") then
+        local order=(parent:GetAttribute("AriesOrder") or 0)+1
+        parent:SetAttribute("AriesOrder",order)
+        if not properties or properties.LayoutOrder==nil then instance.LayoutOrder=order end
+    end
     instance.Parent=parent
     return instance
 end
@@ -65,30 +70,43 @@ local gui=make("ScreenGui",pg,{Name="AriesUI",ResetOnSpawn=false,DisplayOrder=10
 local main=make("Frame",gui,{
     AnchorPoint=Vector2.new(.5,.5),
     Position=UDim2.fromScale(.5,.5),
-    Size=UDim2.fromScale(.9,.8),
+    Size=UDim2.fromScale(.94,.86),
     BackgroundColor3=colors.background,
     BorderSizePixel=0,ClipsDescendants=true
 })
-rounded(main,14)
-make("UISizeConstraint",main,{MaxSize=Vector2.new(700,460)})
+rounded(main,18)
+make("UIStroke",main,{Color=colors.border,Thickness=1})
+make("UISizeConstraint",main,{MaxSize=Vector2.new(810,550)})
 local header=make("Frame",main,{
-    Size=UDim2.new(1,0,0,48),
-    BackgroundColor3=colors.background,BorderSizePixel=0,Active=true
+    Size=UDim2.new(1,0,0,56),
+    BackgroundColor3=colors.card,BorderSizePixel=0,Active=true
 })
-local title=label(header,"[A]  ARIES",UDim2.new(1,-122,1,0))
-title.Position=UDim2.fromOffset(16,0)
+do
+    local mark=make("TextLabel",header,{
+        Position=UDim2.fromOffset(12,11),Size=UDim2.fromOffset(34,34),
+        BackgroundColor3=colors.accent,TextColor3=colors.background,
+        Text="[A]",TextSize=16,Font=Enum.Font.Code,BorderSizePixel=0,Active=false
+    })
+    rounded(mark,10)
+    make("Frame",header,{
+        Position=UDim2.new(0,0,1,-1),Size=UDim2.new(1,0,0,1),
+        BackgroundColor3=colors.border,BorderSizePixel=0
+    })
+end
+local title=label(header,"ARIES",UDim2.new(1,-174,1,0))
+title.Position=UDim2.fromOffset(55,0)
 title.TextSize=20
 title.Font=Enum.Font.GothamBold
 local close=make("TextButton",header,{
-    Position=UDim2.new(1,-38,0,9),
-    Size=UDim2.fromOffset(30,30),
-    Text="×",TextSize=22,
+    Position=UDim2.new(1,-44,0,10),
+    Size=UDim2.fromOffset(34,36),
+    Text="–",TextSize=22,
     BackgroundColor3=colors.sidebar,TextColor3=colors.text
 })
 rounded(close)
 local stop_button=make("TextButton",header,{
-    Position=UDim2.new(1,-106,0,9),
-    Size=UDim2.fromOffset(62,30),
+    Position=UDim2.new(1,-112,0,10),
+    Size=UDim2.fromOffset(60,36),
     Text="STOP",TextSize=12,
     Font=Enum.Font.GothamBold,
     BackgroundColor3=colors.accent,
@@ -97,26 +115,36 @@ local stop_button=make("TextButton",header,{
 })
 rounded(stop_button)
 local sidebar=make("Frame",main,{
-    Position=UDim2.fromOffset(0,48),
-    Size=UDim2.new(.28,0,1,-48),
+    Position=UDim2.fromOffset(0,56),
+    Size=UDim2.new(.28,0,1,-56),
     BackgroundColor3=colors.sidebar,BorderSizePixel=0
 })
 local nav=make("ScrollingFrame",sidebar,{
-    Position=UDim2.fromOffset(8,8),
-    Size=UDim2.new(1,-16,1,-42),BackgroundTransparency=1,
+    Position=UDim2.fromOffset(7,12),
+    Size=UDim2.new(1,-14,1,-48),BackgroundTransparency=1,
     BorderSizePixel=0,ScrollBarThickness=2,
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
-make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"v5.9",UDim2.new(1,-20,0,20))
+make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
+local version=label(sidebar,"v6.0",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
 local body=make("Frame",main,{
-    Position=UDim2.new(.28,12,0,60),
-    Size=UDim2.new(.72,-24,1,-72),
+    Position=UDim2.new(.28,12,0,66),
+    Size=UDim2.new(.72,-24,1,-78),
     BackgroundTransparency=1
 })
+do
+    local function layout_window()
+        local width=math.clamp(math.floor(main.AbsoluteSize.X*.23),94,158)
+        sidebar.Size=UDim2.new(0,width,1,-56)
+        body.Position=UDim2.fromOffset(width+10,66)
+        body.Size=UDim2.new(1,-width-20,1,-78)
+    end
+    main:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout_window)
+    layout_window()
+end
 local pages={}
 local tabs={}
 local function select_page(name)
@@ -124,29 +152,41 @@ local function select_page(name)
         local active=key==name
         page.Visible=active
         animate(tabs[key],{
-            BackgroundColor3=active and colors.accent or colors.card,
+            BackgroundColor3=active and colors.accent or colors.sidebar,
             TextColor3=active and colors.background or colors.text
         })
+        local marker=tabs[key]:FindFirstChild("ActiveMark")
+        if marker then marker.Visible=active end
     end
 end
 local function new_page(name)
+    local order=({Dashboard=1,Farming=2,Tokens=3,Hive=4,Quests=5,Settings=6,Config=7})[name] or 8
     local tab=make("TextButton",nav,{
-        Size=UDim2.new(1,0,0,36),Text=name,TextSize=12,
-        BackgroundColor3=colors.card,TextColor3=colors.text,
-        Font=Enum.Font.GothamMedium
+        LayoutOrder=order,Size=UDim2.new(1,-2,0,42),Text=name,TextSize=12,
+        TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
+        BackgroundColor3=colors.sidebar,TextColor3=colors.text,
+        Font=Enum.Font.GothamMedium,AutoButtonColor=false,BorderSizePixel=0
     })
-    rounded(tab)
+    rounded(tab,9)
+    make("UIPadding",tab,{PaddingLeft=UDim.new(0,12),PaddingRight=UDim.new(0,5)})
+    local marker=make("Frame",tab,{
+        Name="ActiveMark",Position=UDim2.new(0,-8,.5,-9),Size=UDim2.fromOffset(3,18),
+        BackgroundColor3=colors.background,BorderSizePixel=0,Visible=false
+    })
+    rounded(marker,2)
     tabs[name]=tab
     local page=make("ScrollingFrame",body,{
         Size=UDim2.fromScale(1,1),
         BackgroundTransparency=1,BorderSizePixel=0,
         AutomaticCanvasSize=Enum.AutomaticSize.Y,
         CanvasSize=UDim2.new(),
-        ScrollBarThickness=3,Visible=false
+        ScrollBarThickness=3,ScrollBarImageColor3=colors.muted,Visible=false
     })
-    make("UIListLayout",page,{Padding=UDim.new(0,8)})
-    local heading=label(page,name,UDim2.new(1,-6,0,36))
-    heading.TextSize=22
+    page:SetAttribute("AriesPage",true)
+    make("UIListLayout",page,{Padding=UDim.new(0,9),SortOrder=Enum.SortOrder.LayoutOrder})
+    local heading=label(page,name,UDim2.new(1,-6,0,38))
+    heading.LayoutOrder=-100
+    heading.TextSize=23
     heading.Font=Enum.Font.GothamBold
     pages[name]=page
     tab.Activated:Connect(function() select_page(name) end)
@@ -157,10 +197,11 @@ local function card(parent,value,height)
         Size=UDim2.new(1,-6,0,height or 48),
         BackgroundColor3=colors.card,BorderSizePixel=0
     })
-    rounded(frame)
+    rounded(frame,11)
     make("UIStroke",frame,{Color=colors.border,Thickness=1})
     local text=label(frame,value,UDim2.new(1,-24,1,0))
     text.Position=UDim2.fromOffset(12,0)
+    text.TextWrapped=true
     return frame,text
 end
 local stop_hive_claim=function() end
@@ -2607,23 +2648,28 @@ end
 
 local toggle_views={}
 local function toggle(parent,title,key,callback)
-    local frame,text=card(parent,title)
-    text.Size=UDim2.new(1,-76,1,0)
+    local frame,text=card(parent,title,50)
+    text.Size=UDim2.new(1,-80,1,0)
+    text.TextSize=12
     local button=make("TextButton",frame,{
-        Position=UDim2.new(1,-60,.5,-13),
-        Size=UDim2.fromOffset(48,26),
-        BackgroundColor3=colors.disabled,Text=""
+        Position=UDim2.new(1,-62,.5,-14),
+        Size=UDim2.fromOffset(50,28),
+        BackgroundColor3=colors.disabled,Text="",BorderSizePixel=0,AutoButtonColor=false
     })
     rounded(button,20)
     local knob=make("Frame",button,{
-        Size=UDim2.fromOffset(20,20),
+        Size=UDim2.fromOffset(22,22),
         Position=UDim2.fromOffset(3,3),
-        BackgroundColor3=colors.background
+        BackgroundColor3=colors.card,BorderSizePixel=0
     })
     rounded(knob,20)
+    local previous=nil
     local function sync()
-        button.BackgroundColor3=settings[key] and colors.accent or colors.disabled
-        knob.Position=UDim2.fromOffset(settings[key] and 25 or 3,3)
+        local enabled=settings[key]==true
+        if enabled==previous then return end
+        previous=enabled
+        animate(button,{BackgroundColor3=enabled and colors.accent or colors.disabled})
+        animate(knob,{Position=UDim2.fromOffset(enabled and 25 or 3,3)})
     end
     toggle_views[key]=sync
     sync()
@@ -2648,14 +2694,59 @@ dig_live.TextWrapped=true
 local _,dig_scan_live=card(config,"Touch input not tested",108)
 dig_scan_live.TextWrapped=true
 dig_scan_live.TextSize=11
-local _,honey_label=card(dashboard,"Honey: reading stats")
-local _,pollen_label=card(dashboard,"Pollen: reading stats")
-local _,cycle_label=card(dashboard,"Farm cycles: 0")
-local _,timer=card(dashboard,"Session: 00:00:00")
-local _,status=card(dashboard,"Navigation: Idle")
-local _,selected_field_status=card(dashboard,"Field: "..settings.field)
-local _,farm_status_label=card(dashboard,"Farming: Idle")
-local _,hive_status_label=card(dashboard,"Hive: Idle")
+local honey_label,pollen_label
+do
+    local metrics=make("Frame",dashboard,{
+        LayoutOrder=-90,Size=UDim2.new(1,-6,0,172),
+        BackgroundTransparency=1,BorderSizePixel=0
+    })
+    local function metric(caption)
+        local frame=make("Frame",metrics,{
+            BackgroundColor3=colors.card,BorderSizePixel=0,
+            Size=UDim2.new(1,0,0,82)
+        })
+        rounded(frame,12)
+        make("UIStroke",frame,{Color=colors.border,Thickness=1})
+        local heading=label(frame,caption,UDim2.new(1,-24,0,22))
+        heading.Position=UDim2.fromOffset(12,7)
+        heading.TextSize=11
+        heading.TextColor3=colors.muted
+        local value=label(frame,"...",UDim2.new(1,-24,0,33))
+        value.Position=UDim2.fromOffset(12,26)
+        value.Font=Enum.Font.GothamBold
+        value.TextSize=20
+        value.TextScaled=true
+        make("UITextSizeConstraint",value,{MinTextSize=10,MaxTextSize=20})
+        return frame,value
+    end
+    local honey,pollen
+    honey,honey_label=metric("HONEY")
+    pollen,pollen_label=metric("BACKPACK")
+    local track=make("Frame",pollen,{
+        Name="CapacityTrack",Position=UDim2.new(0,12,1,-15),Size=UDim2.new(1,-24,0,6),
+        BackgroundColor3=colors.disabled,BorderSizePixel=0,ClipsDescendants=true
+    })
+    rounded(track,3)
+    local fill=make("Frame",track,{
+        Name="Fill",Size=UDim2.fromScale(0,1),BackgroundColor3=colors.accent,BorderSizePixel=0
+    })
+    rounded(fill,3)
+    local function resize()
+        local wide=metrics.AbsoluteSize.X>=355
+        metrics.Size=UDim2.new(1,-6,0,wide and 82 or 172)
+        honey.Size=UDim2.new(wide and .5 or 1,wide and -4 or 0,0,82)
+        pollen.Size=honey.Size
+        pollen.Position=wide and UDim2.new(.5,4,0,0) or UDim2.fromOffset(0,90)
+    end
+    metrics:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize)
+    resize()
+end
+local _,selected_field_status=card(dashboard,"Field: "..settings.field,48)
+local _,farm_status_label=card(dashboard,"Farming: Idle",76)
+local _,status=card(dashboard,"Navigation: Idle",56)
+local _,hive_status_label=card(dashboard,"Hive: Idle",56)
+local _,cycle_label=card(dashboard,"Farm cycles: 0",48)
+local _,timer=card(dashboard,"Session: 00:00:00",48)
 -- Mobile field dropdown. The Farming page scrolls the expanded list,
 -- so there is no competing nested scrolling region.
 local farming_layout=farming:FindFirstChildOfClass("UIListLayout")
@@ -3074,28 +3165,44 @@ local walk_button=make("TextButton",farming,{
     Size=UDim2.new(1,-6,0,40),
     BackgroundColor3=colors.accent,
     TextColor3=colors.background,
-    Text="WALK TO SELECTED FIELD",
+    Text="Walk to selected field",
     Font=Enum.Font.GothamBold,
     TextSize=12
 })
 rounded(walk_button,8)
 local nav_card,nav_live=card(farming,"Navigation: Idle",64)
-nav_card.LayoutOrder=-79
+nav_card.LayoutOrder=90
 nav_live.TextWrapped=true
 local farm_state_card,farm_state_live=card(farming,"Farming: Idle",80)
-farm_state_card.LayoutOrder=-78
+farm_state_card.LayoutOrder=91
 farm_state_live.TextWrapped=true
 local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",220)
-detail_card.LayoutOrder=-77
+detail_card.LayoutOrder=93
+detail_card.Visible=false
 nav_detail_live.TextWrapped=true
-nav_detail_live.TextSize=12
+nav_detail_live.TextSize=11
+nav_detail_live.Font=Enum.Font.Code
+do
+    local show=make("TextButton",farming,{
+        LayoutOrder=92,Size=UDim2.new(1,-6,0,38),
+        BackgroundColor3=colors.card,TextColor3=colors.text,
+        Font=Enum.Font.GothamMedium,TextSize=12,
+        Text="Navigation details  +",AutoButtonColor=false,BorderSizePixel=0
+    })
+    rounded(show,9)
+    make("UIStroke",show,{Color=colors.border,Thickness=1})
+    show.Activated:Connect(function()
+        detail_card.Visible=not detail_card.Visible
+        show.Text=detail_card.Visible and "Navigation details  -" or "Navigation details  +"
+    end)
+end
 walk_button.Activated:Connect(function()
     stop_dig_test()
     if farm_running or settings.farming then stop_farming() end
     navigate()
 end)
 
-toggle(farming,"Auto Farm (dig + roam)","farming",function(enabled)
+toggle(farming,"Auto farm","farming",function(enabled)
     if enabled then start_farming() else stop_farming() end
 end)
 do
@@ -3132,7 +3239,7 @@ do
     end)
 end
 toggle(farming,"Jump shortcuts","jump_routes")
-toggle(farming,"Red Cannon (native automatic prompt)","cannon_routes")
+toggle(farming,"Red Cannon","cannon_routes")
 local hive_selector=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,50),
     BackgroundColor3=colors.card,
@@ -3227,8 +3334,8 @@ stop_claim_button.Activated:Connect(function()
     local root=character and character:FindFirstChild("HumanoidRootPart")
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end)
-toggle(farming,"Auto Convert at owned hive","convert")
-toggle(tokens,"Collect nearby field tokens","tokens")
+toggle(farming,"Auto convert","convert")
+toggle(tokens,"Collect bee tokens","tokens")
 toggle(tokens,"Token priorities","token_priorities")
 local _,token_live=card(tokens,"Tokens: Idle",64)
 token_live.TextWrapped=true
@@ -3292,7 +3399,7 @@ do
     end
     local function append_row(entry,index)
         local id,name=entry[1],entry[2]
-        local frame,text=card(tokens,name,82)
+        local frame,text=card(tokens,name,88)
         frame.LayoutOrder=index
         text.Position=UDim2.fromOffset(52,0)
         text.Size=UDim2.new(1,-112,0,44)
@@ -3319,7 +3426,7 @@ do
         })
         rounded(value,6)
         local hit=make("TextButton",frame,{
-            Position=UDim2.fromOffset(12,45),Size=UDim2.new(1,-78,0,30),
+            Position=UDim2.fromOffset(14,45),Size=UDim2.new(1,-84,0,36),
             BackgroundTransparency=1,Text="",AutoButtonColor=false,Active=true
         })
         local track=make("Frame",hit,{
@@ -3333,9 +3440,10 @@ do
         rounded(fill,4)
         local knob=make("Frame",track,{
             AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromScale(0,.5),
-            Size=UDim2.fromOffset(15,15),BackgroundColor3=colors.accent,BorderSizePixel=0,Active=false
+            Size=UDim2.fromOffset(19,19),BackgroundColor3=colors.accent,BorderSizePixel=0,Active=false
         })
-        rounded(knob,8)
+        rounded(knob,10)
+        make("UIStroke",knob,{Color=colors.card,Thickness=2})
         local enabled=make("TextButton",frame,{
             Position=UDim2.new(1,-55,0,46),Size=UDim2.fromOffset(46,28),
             TextSize=11,Font=Enum.Font.GothamMedium,AutoButtonColor=false
@@ -3420,11 +3528,12 @@ local launcher=make("TextButton",gui,{
     Position=UDim2.fromOffset(14,65),
     Size=UDim2.fromOffset(84,36),
     Text="[A] ARIES",TextSize=12,
-    Font=Enum.Font.GothamBold,
+    Font=Enum.Font.GothamBold,BorderSizePixel=0,
     BackgroundColor3=colors.accent,
     TextColor3=colors.background
 })
-rounded(launcher)
+rounded(launcher,12)
+make("UIStroke",launcher,{Color=colors.border,Thickness=1})
 launcher.Activated:Connect(function()
     main.Visible=not main.Visible
     if main.Visible then release_touch() end
@@ -3479,8 +3588,13 @@ task.spawn(function()
         hive_status_label.Text="Hive: "..hive_status
         local pollen,capacity,honey=backpack_stats()
         local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
-        honey_label.Text="Honey: "..number_text(honey)
-        pollen_label.Text="Pollen: "..number_text(pollen).." / "..number_text(capacity)
+        honey_label.Text=number_text(honey)
+        pollen_label.Text=number_text(pollen).." / "..number_text(capacity)
+        local track=pollen_label.Parent:FindFirstChild("CapacityTrack")
+        local fill=track and track:FindFirstChild("Fill")
+        if fill then
+            fill.Size=UDim2.fromScale(pollen and capacity and capacity>0 and math.clamp(pollen/capacity,0,1) or 0,1)
+        end
         dig_live.Text="Dig test: "..dig_status
         dig_scan_live.Text=dig_inventory
         if settings.dig_test then
