@@ -1,6 +1,7 @@
 -- Luau | Loader.lua | Roblox Luau executor | Aries diagnostic remote loader
 -- Requires an executor that supports loadstring and HTTP requests.
 local MAIN_URL = "https://raw.githubusercontent.com/IceCitron/Aries/main/Main.lua"
+local BUILD = "1.8"
 
 local function report(message, is_error)
     local full = "[ARIES] " .. tostring(message)
@@ -15,7 +16,7 @@ local function report(message, is_error)
 end
 
 if not game:IsLoaded() then game.Loaded:Wait() end
-report("Loader started", false)
+report("Loader v" .. BUILD .. " started", false)
 
 local function fetch(url)
     if type(game.HttpGet) == "function" then
@@ -44,7 +45,7 @@ local function fetch(url)
     return nil, "No supported HTTP API"
 end
 
-local source, fetch_error = fetch(MAIN_URL .. "?cache_bust=" .. tostring(DateTime.now().UnixTimestampMillis))
+local source, fetch_error = fetch(MAIN_URL .. "?build=" .. BUILD .. "&cache_bust=" .. tostring(DateTime.now().UnixTimestampMillis))
 if not source then
     report("Download failed: " .. tostring(fetch_error), true)
     return
