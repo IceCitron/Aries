@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.8",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.9",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -797,6 +797,52 @@ hive_selector.Activated:Connect(function()
         end
     end)
 end)
+-- Passive RemoteEvent inventory. No remotes are fired or invoked.
+local remote_status_label
+local function inspect_hive_remotes()
+    if not session.active then return end
+    local names={}
+    local scanned=0
+    for _,remote in ipairs(game:GetDescendants()) do
+        if remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction") then
+            scanned+=1
+            local path=remote:GetFullName()
+            local normalized=path:lower()
+            if normalized:find("hive") or normalized:find("claim") then
+                table.insert(names,path)
+            end
+        end
+    end
+    table.sort(names)
+    if #names==0 then
+        remote_status_label.Text="Remote scan: "..scanned.." remotes, no hive/claim match"
+        hive_status="No matching remote names; claiming method unknown"
+    else
+        local first=names[1]
+        remote_status_label.Text="Remote matches: "..#names.." (tap to inspect)"
+        hive_status="Hive remote candidate: "..first:sub(1,95)
+    end
+    shared_env.AriesHiveRemoteDiagnostics={
+        scanned=scanned,
+        matches=names,
+        note="Inventory only. Remote names do not reveal required arguments."
+    }
+    print("[ARIES] Passive hive remote inventory, "..#names.." matches")
+    for _,path in ipairs(names) do print("[ARIES]",path) end
+end
+local scan_remote_button=make("TextButton",hives,{
+    Size=UDim2.new(1,-6,0,39),
+    BackgroundColor3=colors.disabled,
+    TextColor3=colors.text,
+    Text="INSPECT HIVE REMOTES (READ ONLY)",
+    Font=Enum.Font.GothamMedium,
+    TextSize=11
+})
+rounded(scan_remote_button,8)
+scan_remote_button.Activated:Connect(inspect_hive_remotes)
+local _,remote_label=card(hives,"Remote scan: not started")
+remote_status_label=remote_label
+
 local claim_button=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,42),
     BackgroundColor3=colors.accent,
