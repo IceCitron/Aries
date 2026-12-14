@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.9",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.0",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -169,8 +169,13 @@ local stop_hive_claim=function() end
 local generation=0
 local navigation_status="Idle"
 local navigation_detail="Select a field and tap Walk"
+local taught_routes={}
+local active_recording=nil
+local recording_serial=0
 local function cancel_navigation()
     generation+=1
+    recording_serial+=1
+    active_recording=nil
     local character=player.Character
     local humanoid=character and character:FindFirstChildOfClass("Humanoid")
     local root=character and character:FindFirstChild("HumanoidRootPart")
@@ -667,7 +672,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             and math.abs(q.Z)<=math.max(2,size.Z*.46)
             and math.abs(q.Y)<=math.max(7,size.Y/2+4)
     end
-    for stage=1,6 do
+    for stage=1,9 do
         if not navigation_active(current,humanoid) then return false,"Cancelled" end
         if os.clock()>deadline then return false,"Stage time limit reached" end
         if inside() then return true,"Reached field through checkpoints" end
@@ -688,19 +693,43 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             local horizontal=Vector2.new(delta.X,delta.Z).Magnitude
             local progress=remaining-distance(cp.p)
             local vertical_gain=math.abs(current_pos.Y-final.Y)-math.abs(cp.p.Y-final.Y)
-            if not visited[cp.key] and horizontal>=12 and horizontal<=185
-                and math.abs(delta.Y)<=34 and (progress>5 or vertical_gain>6) then
-                table.insert(ranked,{cp=cp,score=distance(cp.p)+horizontal*.25+math.abs(delta.Y)*.25})
+            if not visited[cp.key] and horizontal>=10 and horizontal<=185
+                and math.abs(delta.Y)<=34 then
+                -- Do not require immediate progress toward the destination:
+                -- a ramp can start in the opposite direction.
+                local score=horizontal+math.abs(delta.Y)*2-math.clamp(progress,-70,70)*.35
+                table.insert(ranked,{cp=cp,score=score})
+            end
+        end
+        -- Add short, grounded approach points around the current position.
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={humanoid.Parent}
+        params.RespectCanCollide=true
+        params.CollisionGroup=root.CollisionGroup
+        for _,radius in ipairs({22,42}) do
+            for i=0,7 do
+                local angle=i*math.pi/4
+                local p=current_pos+Vector3.new(math.cos(angle)*radius,0,math.sin(angle)*radius)
+                local hit=workspace:Raycast(p+Vector3.new(0,5,0),Vector3.new(0,-13,0),params)
+                if hit and hit.Normal.Y>=.55 then
+                    local point=hit.Position+Vector3.new(0,2.5,0)
+                    local key=math.floor(point.X/5+.5)..":"..math.floor(point.Y/4+.5)..":"..math.floor(point.Z/5+.5)
+                    if not visited[key] then
+                        local progress=remaining-distance(point)
+                        table.insert(ranked,{cp={name="local approach",p=point,key=key},score=radius+12-math.clamp(progress,-70,70)*.35})
+                    end
+                end
             end
         end
         table.sort(ranked,function(a,b) return a.score<b.score end)
         local advanced=false
         local fallback={}
-        for i=1,math.min(#ranked,5) do
+        for i=1,math.min(#ranked,8) do
             if not navigation_active(current,humanoid) or os.clock()>deadline then break end
             local cp=ranked[i].cp
             navigation_status="Stage "..stage..": "..cp.name
-            navigation_detail="Testing checkpoint "..i.."/"..math.min(#ranked,5).." | "..math.floor((root.Position-cp.p).Magnitude).." studs"
+            navigation_detail="Testing checkpoint "..i.."/"..math.min(#ranked,8).." | "..math.floor((root.Position-cp.p).Magnitude).." studs"
             if stage_native(humanoid,root,cp.p,current) and at_position(root,cp.p,5) then
                 visited[cp.key]=true
                 advanced=true
@@ -708,6 +737,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             end
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
             humanoid:MoveTo(root.Position)
+            visited[cp.key]=true
             if (root.Position-cp.p).Magnitude<=115 then table.insert(fallback,cp) end
         end
         if not advanced then
@@ -727,6 +757,147 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
         end
     end
     return inside(),"Checkpoint stage limit reached"
+end
+
+-- Learn actual user-walked routes rather than inventing map coordinates.
+-- Routes are held locally for this script instance, not sent anywhere.
+local function field_contains(target,position)
+    local cf,size=zone_bounds(target)
+    local p=cf:PointToObjectSpace(position)
+    return math.abs(p.X)<=size.X*.47 and math.abs(p.Z)<=size.Z*.47
+        and math.abs(p.Y)<=math.max(7,size.Y/2+4)
+end
+
+local function begin_route_recording(field_name)
+    if not session.active then return false end
+    local character=player.Character
+    local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+    local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not root or not humanoid then
+        navigation_status="Character unavailable"
+        return false
+    end
+    local target,err=selected_field_target(root,field_name)
+    if not target then navigation_status=err or "Field target unavailable";return false end
+    if field_contains(target,root.Position) then
+        navigation_status="Start recording outside the selected field"
+        return false
+    end
+    cancel_navigation()
+    stop_hive_claim()
+    local serial=recording_serial
+    local record={field=field_name,points={{p=root.Position,jump=false}}}
+    active_recording=record
+    navigation_status="Recording route to "..field_name
+    navigation_detail="Walk normally to the field. No cannon or teleport during recording."
+    task.spawn(function()
+        local deadline=os.clock()+360
+        local airborne=false
+        while session.active and recording_serial==serial and active_recording==record do
+            if player.Character~=character or humanoid.Health<=0 or not root.Parent
+                or not target.Parent or os.clock()>deadline then
+                navigation_status="Route recording cancelled"
+                navigation_detail="Character changed, field unloaded, or recording timed out."
+                break
+            end
+            local last=record.points[#record.points].p
+            local delta=root.Position-last
+            local grounded=humanoid.FloorMaterial~=Enum.Material.Air
+            if not grounded then airborne=true end
+            if grounded and (delta.Magnitude>=3.5 or (airborne and delta.Magnitude>=1.5)) then
+                if delta.Magnitude>15 or math.abs(delta.Y)>9 then
+                    navigation_status="Route recording cancelled"
+                    navigation_detail="Large movement detected; record a normal walking route."
+                    break
+                end
+                table.insert(record.points,{p=root.Position,jump=airborne})
+                airborne=false
+            end
+            if grounded and field_contains(target,root.Position) then
+                if (root.Position-record.points[#record.points].p).Magnitude>1 then
+                    table.insert(record.points,{p=root.Position,jump=false})
+                end
+                if #record.points>=2 then
+                    taught_routes[field_name]=record.points
+                    navigation_status="Route saved: "..field_name
+                    navigation_detail=#record.points.." checkpoints. Return to the starting area and tap Walk."
+                else
+                    navigation_status="Route too short; record again"
+                end
+                break
+            end
+            if #record.points>=700 then
+                navigation_status="Recording limit reached; no route saved"
+                break
+            end
+            navigation_detail="Recorded "..#record.points.." points | Walk to "..field_name
+            task.wait(.1)
+        end
+        if active_recording==record then active_recording=nil end
+    end)
+    return true
+end
+
+local function replay_recorded_route(humanoid,root,target,field_name,current)
+    local route=taught_routes[field_name]
+    if not route then return false,"No recorded route" end
+    -- Only join a close checkpoint on the correct elevation, or reach one
+    -- through native pathfinding. Never jump directly across a wall.
+    local nearby={}
+    for index,node in ipairs(route) do
+        local d=node.p-root.Position
+        local horizontal=Vector2.new(d.X,d.Z).Magnitude
+        if horizontal<=70 and math.abs(d.Y)<=12 then
+            table.insert(nearby,{index=index,score=d.Magnitude})
+        end
+    end
+    table.sort(nearby,function(a,b) return a.score<b.score end)
+    local first
+    for i=1,math.min(#nearby,5) do
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        local index=nearby[i].index
+        local point=route[index].p
+        if (root.Position-point).Magnitude<=3 or stage_native(humanoid,root,point,current) then
+            if (root.Position-point).Magnitude<=6 then first=index;break end
+        end
+    end
+    if not first then return false,"Return near recorded route start" end
+    local deadline=os.clock()+180
+    for index=first+1,#route do
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        if os.clock()>deadline then return false,"Recorded route timed out" end
+        local node=route[index]
+        navigation_status="Recorded route "..index.."/"..#route
+        navigation_detail=field_name
+        local delta=node.p-root.Position
+        if delta.Magnitude>17 then return false,"Recorded checkpoint too far away" end
+        if node.jump then
+            if humanoid.FloorMaterial==Enum.Material.Air then
+                local until_ground=os.clock()+2
+                while navigation_active(current,humanoid) and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<until_ground do task.wait(.1) end
+            end
+            if not navigation_active(current,humanoid) or humanoid.FloorMaterial==Enum.Material.Air then
+                return false,"Jump start not grounded"
+            end
+            humanoid.Jump=true
+        end
+        humanoid:MoveTo(node.p)
+        local until_point=os.clock()+4
+        local arrived=false
+        while navigation_active(current,humanoid) and os.clock()<until_point do
+            local d=root.Position-node.p
+            if Vector2.new(d.X,d.Z).Magnitude<=1.7 and math.abs(d.Y)<=2.5
+                and humanoid.FloorMaterial~=Enum.Material.Air then
+                arrived=true;break
+            end
+            task.wait(.08)
+        end
+        if not arrived then
+            if navigation_active(current,humanoid) then humanoid:MoveTo(root.Position) end
+            return false,"Recorded checkpoint blocked: "..index
+        end
+    end
+    return field_contains(target,root.Position),"Recorded route finished"
 end
 
 local function navigate()
@@ -752,6 +923,18 @@ local function navigate()
             end
             local target,target_error=selected_field_target(root,field_name)
             if not target then navigation_status=target_error or "Field target unavailable";return end
+            if taught_routes[field_name] then
+                local reached,reason=replay_recorded_route(humanoid,root,target,field_name,current)
+                if not navigation_active(current,humanoid) then return end
+                if reached then
+                    humanoid:MoveTo(root.Position)
+                    navigation_status="Destination reached"
+                    navigation_detail="Recorded route: "..field_name
+                    return
+                end
+                humanoid:MoveTo(root.Position)
+                navigation_detail=reason.." | Trying automatic route"
+            end
             local points,cf,size=field_destinations(target,character,root)
             if settings.cannon_routes and cannon_fields[field_name] and math.abs(root.Position.Y-cf.Position.Y)>12 then
                 local landed,reason=use_red_cannon(humanoid,root,cf,current)
@@ -828,7 +1011,7 @@ local function navigate()
                 if not navigation_active(current,humanoid) then return end
                 humanoid:MoveTo(root.Position)
                 navigation_status=reached and "Destination reached" or ("No reachable path: "..field_name)
-                navigation_detail=info.."\nPath: "..last_reason.." | "..stage_reason..reason
+                navigation_detail=info.."\nCurrent: "..vec(root.Position).."\nPath: "..last_reason.." | "..stage_reason..reason
             end
         end)
         if not ok and current==generation and session.active then
@@ -1372,10 +1555,33 @@ rounded(walk_button,8)
 local nav_card,nav_live=card(farming,"Navigation: Idle",64)
 nav_card.LayoutOrder=-79
 nav_live.TextWrapped=true
-local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",168)
+local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",190)
 detail_card.LayoutOrder=-78
 nav_detail_live.TextWrapped=true
 nav_detail_live.TextSize=12
+local teach_button=make("TextButton",farming,{
+    LayoutOrder=-77,
+    Size=UDim2.new(1,-6,0,44),
+    BackgroundColor3=colors.disabled,
+    TextColor3=colors.text,
+    Font=Enum.Font.GothamMedium,
+    TextSize=12,
+    Text="TEACH ROUTE (WALK MANUALLY)"
+})
+rounded(teach_button,8)
+teach_button.Activated:Connect(function()
+    if active_recording then
+        recording_serial+=1
+        active_recording=nil
+        navigation_status="Recording cancelled"
+        navigation_detail="Previously saved routes are unchanged"
+        return
+    end
+    settings.farming=false
+    settings.walking=false
+    stop_farming()
+    if begin_route_recording(settings.field) then main.Visible=false end
+end)
 walk_button.Activated:Connect(function()
     if settings.farming then settings.farming=false; stop_farming() end
     navigate()
@@ -1553,6 +1759,7 @@ task.spawn(function()
         status.Text="Navigation: "..navigation_status
         nav_live.Text="Navigation: "..navigation_status
         nav_detail_live.Text=navigation_detail
+        teach_button.Text=active_recording and "CANCEL ROUTE RECORDING" or (taught_routes[settings.field] and "RECORD ROUTE AGAIN (SAVED)" or "TEACH ROUTE (WALK MANUALLY)")
         selected_field_status.Text="Field: "..settings.field
         farm_status_label.Text="Farming: "..farm_status
         hive_status_label.Text="Hive: "..hive_status
