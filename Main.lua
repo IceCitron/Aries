@@ -38,16 +38,17 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
--- Keep farming and digging off on startup; hive claiming is the one startup action.
+-- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
+-- Planter automation and cross-field travel require explicit opt-in each session.
 local config_store={schema=1,status="Defaults",dirty=false,scheduled=false,closed=false}
 do
     local C=config_store
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"jump_routes","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","planters","quests"}
+    local allowed={"jump_routes","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -1099,8 +1100,8 @@ local function stage_checkpoints(target,character,root)
 end
 
 local native_failures={generation=-1,entries={}}
-local function stage_native(humanoid,root,point,current,wide)
-    if not navigation_active(current,humanoid) then return false end
+local function stage_native(humanoid,root,point,current,wide,abort)
+    if not navigation_active(current,humanoid) or (abort and abort()) then return false end
     if at_position(root,point,4) then return true end
     if native_failures.generation~=current then
         native_failures={generation=current,entries={}}
@@ -1117,10 +1118,10 @@ local function stage_native(humanoid,root,point,current,wide)
         AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=wide and 8 or 4
     })
     local ok=pcall(function() path:ComputeAsync(root.Position,point) end)
-    if not navigation_active(current,humanoid) then path:Destroy();return false end
+    if not navigation_active(current,humanoid) or (abort and abort()) then path:Destroy();return false end
     local reached=false
     if ok and path.Status==Enum.PathStatus.Success then
-        reached=follow_field_path(path,humanoid,root,point,current)
+        reached=follow_field_path(path,humanoid,root,point,current,abort)
     elseif ok and path.Status==Enum.PathStatus.NoPath and native_failures.generation==current then
         native_failures.entries[cache_key]=os.clock()
     end
@@ -2671,11 +2672,46 @@ do
         P.uncertain=uncertain
         return result
     end
+    -- require() and Get() may yield indefinitely in an incompatible remake.
+    -- Never execute them on the farm/movement worker. One read-only worker
+    -- per session, with a freshness limit and no concurrent retry storm.
     local function inventory()
-        local module=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
-        if not module or not module:IsA("ModuleScript") then return nil end
-        local ok,stats=pcall(function() return require(module):Get() end)
-        return ok and type(stats)=="table" and type(stats.Eggs)=="table" and stats.Eggs or nil
+        local now=os.clock()
+        local data=P.inventory_data
+        local fresh=data and now-(P.inventory_time or 0)<=45
+        if not P.inventory_pending and now>=(P.inventory_retry or 0) then
+            local module=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
+            P.inventory_retry=now+15
+            if module and module:IsA("ModuleScript") then
+                P.inventory_pending=true
+                P.inventory_started=now
+                task.defer(function()
+                    if not session.active or not settings.planters then P.inventory_pending=false;return end
+                    local ok,stats=pcall(function() return require(module):Get() end)
+                    if not session.active then return end
+                    local eggs=ok and type(stats)=="table" and stats.Eggs
+                    if type(eggs)=="table" then
+                        local snapshot={}
+                        for key,n in pairs(eggs) do
+                            if type(key)=="string" and type(n)=="number" then snapshot[key]=n end
+                        end
+                        P.inventory_data=snapshot
+                        P.inventory_time=os.clock()
+                    else
+                        P.inventory_data=nil
+                    end
+                    P.inventory_pending=false
+                    P.inventory_retry=os.clock()+15
+                end)
+            end
+        end
+        if fresh then return data end
+        if P.inventory_pending then
+            P.status=now-(P.inventory_started or now)>5 and "Inventory read stalled; farming continues" or "Reading planter inventory"
+        else
+            P.status="Inventory unavailable; farming continues"
+        end
+        return nil
     end
     local function count_owned(eggs,kind)
         local key=kind:gsub(" Planter$","").."Planter"
@@ -2688,8 +2724,8 @@ do
         end
         return 0
     end
-    function P.next_job(id,root)
-        if not settings.planters or not farm_active(id) or os.clock()<P.next_check then return nil end
+    function P.next_job(id,root,field_name)
+        if not settings.planters or not farm_active(id) or P.running or os.clock()<P.next_check then return nil end
         P.next_check=os.clock()+20
         local list=P.scan()
         local levels=P.nectar()
@@ -2699,7 +2735,7 @@ do
             if m.field then occupied[m.field]=true end
             used[m.kind]=true
             if m.nectar then working[m.nectar]=true end
-            if m.field and m.growth and m.growth>=P.harvest_at and (P.blocked[m.field] or 0)<=os.clock() then
+            if m.field and (settings.planter_travel or m.field==field_name) and m.growth and m.growth>=P.harvest_at and (P.blocked[m.field] or 0)<=os.clock() then
                 return {action="harvest",field=m.field,model=m.model,kind=m.kind}
             end
         end
@@ -2707,7 +2743,7 @@ do
         if #list>=P.limit then P.status="Growing | "..#list.."/"..P.limit.." slots";return nil end
         local eggs=inventory()
         if not farm_active(id) or not settings.planters then return nil end
-        if not eggs then P.status="Inventory unavailable; no placement";return nil end
+        if not eggs then return nil end
         local best,best_score
         for _,entry in ipairs(P.types) do
             local nectar=entry[1]
@@ -2726,7 +2762,7 @@ do
                 end
                 if kind then
                     for _,field in ipairs(entry[3]) do
-                        if not occupied[field] and (P.blocked[field] or 0)<=os.clock() then
+                        if (settings.planter_travel or field==field_name) and not occupied[field] and (P.blocked[field] or 0)<=os.clock() then
                             local zone=selected_field_target(root,field)
                             if zone then
                                 local cf=zone_bounds(zone)
@@ -2743,7 +2779,7 @@ do
                 end
             end
         end
-        if not best then P.status="No eligible reusable planter / nectar target" end
+        if not best then P.status=settings.planter_travel and "No eligible planter / nectar target" or "No eligible planter job in farming field" end
         return best
     end
     local function get_current(job)
@@ -2751,9 +2787,9 @@ do
         if not list then return nil end
         for _,m in ipairs(list) do if m.model==job.model and m.field==job.field then return m end end
     end
-    local function wait_route(id,nav_id,character)
-        local until_time=os.clock()+210
-        while settings.planters and farm_active(id) and player.Character==character
+    local function wait_route(id,nav_id,character,job_deadline)
+        local until_time=math.min(os.clock()+40,job_deadline)
+        while settings.planters and settings.planter_travel and farm_active(id) and player.Character==character
             and generation==nav_id and os.clock()<until_time do
             if not route_cache.busy then return navigation_status=="Destination reached" end
             task.wait(.2)
@@ -2802,13 +2838,15 @@ do
         end)
     end
     function P.perform(id,job,character,humanoid,root)
+        local deadline=os.clock()+(job.field==settings.field and 20 or 55)
         local function active()
-            return farm_active(id) and settings.planters and player.Character==character and root.Parent and humanoid.Health>0
+            return farm_active(id) and settings.planters and (settings.planter_travel or job.field==settings.field)
+                and player.Character==character and root.Parent and humanoid.Health>0 and os.clock()<deadline
         end
         local function fail(reason)
             P.status=reason
             P.blocked[job.field]=os.clock()+180
-            P.next_check=os.clock()+20
+            P.next_check=math.max(P.next_check,os.clock()+120)
         end
         if not active() then return end
         P.status=(job.action=="plant" and "Planting " or "Harvesting ")..job.kind.." | "..job.field
@@ -2817,8 +2855,9 @@ do
         if not zone then fail("Planter field unavailable");return end
         local cf,size=zone_bounds(zone)
         if not inside_farm(cf,size,root.Position,0) then
-            if not wait_route(id,navigate(nil,job.field),character) then
-                if active() then fail("Planter route failed: "..job.field) end
+            if not settings.planter_travel then fail("Planter travel disabled");return end
+            if not wait_route(id,navigate(nil,job.field),character,deadline) then
+                if farm_active(id) then fail("Planter route failed or timed out: "..job.field) end
                 return
             end
         end
@@ -2834,7 +2873,7 @@ do
             if flat(root.Position,m.pos)>5 then
                 if not approach then fail("No grounded planter approach");return end
                 local nav_id=generation
-                if not stage_native(humanoid,root,approach,nav_id) then
+                if not stage_native(humanoid,root,approach,nav_id,false,function() return not active() end) then
                     if active() then fail("Planter approach failed") end
                     return
                 end
@@ -2858,7 +2897,7 @@ do
             for _,offset in ipairs({Vector3.zero,Vector3.new(4,0,0),Vector3.new(0,0,4),Vector3.new(-4,0,0),Vector3.new(0,0,-4)}) do
                 if not active() then break end
                 local p=farm_floor(cf,size,m.pos+offset,params,height,root.Position.Y-height)
-                if p and clear_farm_walk(root,p,params) then walk_segment(humanoid,root,p,generation,3,nil,3) end
+                if p and clear_farm_walk(root,p,params) then walk_segment(humanoid,root,p,generation,3,function() return not active() end,3) end
             end
         else
             local list=P.scan()
@@ -2894,7 +2933,7 @@ do
             P.placed+=1
             P.status="Planted "..job.kind.." | "..job.field
         end
-        P.next_check=os.clock()+20
+        P.next_check=math.max(P.next_check,os.clock()+120)
     end
 end
 
@@ -2957,6 +2996,8 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local next_token_scan=0
     local next_swing=0
     local last_gain=os.clock()
+    local gathering_since=last_gain
+    local confirmed_gain=false
     local last_pollen,_,last_honey=backpack_stats()
     local collector_mode="tool"
     local last_switch=os.clock()
@@ -2970,17 +3011,32 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if not inside_farm(cf,size,root.Position,0) then return "reenter","Left "..(region_state.label or "field").." boundary" end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity then return "full","Backpack full" end
-        if settings.planters and now>=planter_service.next_check then
-            local job=planter_service.next_job(id,root)
-            if not farm_active(id) then return "failed","Stopped" end
-            if job then return "planter",job end
-        end
+
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
         -- Unknown capacity disables only the conversion decision, not digging.
         if (pollen and last_pollen and pollen~=last_pollen) or (honey and last_honey and honey>last_honey) then
             last_gain=now
         end
+        if pollen and last_pollen and pollen>last_pollen then confirmed_gain=true end
         last_pollen,last_honey=pollen,honey
+
+        -- Planters may borrow the farm worker only after a productive
+        -- gathering interval, never immediately after reaching a field.
+        if settings.planters and now>=planter_service.next_check then
+            if now-gathering_since<30 or not confirmed_gain or now-last_gain>10 or main.Visible then
+                planter_service.status="Waiting for stable farming and pollen gain"
+                planter_service.next_check=now+5
+            else
+                local ok,job=pcall(planter_service.next_job,id,root,field_name)
+                if not farm_active(id) then return "failed","Stopped" end
+                if not ok then
+                    planter_service.status="Planter scan error: "..tostring(job):sub(1,100)
+                    planter_service.next_check=now+120
+                elseif job then
+                    return "planter",job
+                end
+            end
+        end
 
         if main.Visible then release_collector() end
         if not facing_failed and not target_point and humanoid.MoveDirection.Magnitude<.1 then
@@ -3176,8 +3232,20 @@ local function start_farming()
                     humanoid:MoveTo(root.Position)
                     if result=="full" then recovery=0
                     elseif result=="planter" then
-                        planter_service.perform(id,detail,character,humanoid,root)
+                        local P=planter_service
+                        P.running=id
+                        P.next_check=math.max(P.next_check,os.clock()+120)
+                        local job_ok,job_err=pcall(P.perform,id,detail,character,humanoid,root)
+                        if P.running==id then P.running=nil end
                         if not farm_active(id) then return end
+                        if route_cache.busy then cancel_navigation() end
+                        humanoid:MoveTo(root.Position)
+                        P.next_check=math.max(P.next_check,os.clock()+120)
+                        if not job_ok then
+                            P.status="Planter job error: "..tostring(job_err):sub(1,100)
+                            P.blocked[detail.field]=os.clock()+180
+                        end
+                        farm_status="Resuming "..field_name.." after planter job"
                         recovery=0
                     elseif result=="reenter" then
                         recovery+=1
@@ -3717,7 +3785,7 @@ local function toggle(parent,title,key,callback)
     sync()
     button.Activated:Connect(function()
         settings[key]=not settings[key]
-        if key~="farming" and key~="dig_test" then config_store.changed(true) end
+        if key~="farming" and key~="dig_test" and key~="planters" and key~="planter_travel" then config_store.changed(true) end
         if callback then callback(settings[key]) end
         sync()
     end)
@@ -3732,10 +3800,15 @@ local config=new_page("Config")
 do
     local P=planter_service
     local planters=new_page("Planters")
-    toggle(planters,"Auto planters (with Auto Farm)","planters",function(enabled)
-        P.next_check=0
-        P.status=enabled and "Waiting for Auto Farm" or "Off"
+    toggle(planters,"Auto planters (session only)","planters",function(enabled)
+        P.next_check=math.max(P.next_check,os.clock()+5)
+        P.status=enabled and "Waiting for stable farming" or "Off"
     end)
+    toggle(planters,"Allow cross-field planter travel (session only)","planter_travel",function()
+        P.next_check=math.max(P.next_check,os.clock()+5)
+    end)
+    local _,isolation_note=card(planters,"Planter automation starts off. Enable only after normal farming is working; field travel is separate.",72)
+    isolation_note.TextSize=11
     local _,current=card(planters,"Planters: Idle",64)
     local function selector(title,values,initial,set)
         local index=initial
@@ -3752,7 +3825,7 @@ do
             index=index%#values+1
             set(values[index])
             config_store.changed(true)
-            P.next_check=0
+            P.next_check=math.max(P.next_check,os.clock()+5)
             refresh()
         end)
     end
@@ -3788,7 +3861,7 @@ do
         enabled.Activated:Connect(function()
             P.wanted[entry[1]]=not P.wanted[entry[1]]
             config_store.changed(true)
-            P.next_check=0
+            P.next_check=math.max(P.next_check,os.clock()+5)
             sync()
         end)
         sync()
