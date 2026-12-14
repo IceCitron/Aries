@@ -1329,7 +1329,7 @@ local function nearest_farm_token(cf,size,root,params,root_height,ignored)
     local best,best_position,best_distance
     for _,item in ipairs(folder:GetChildren()) do
         if item:IsA("BasePart") and (ignored[item] or 0)<=os.clock()
-            and item.Transparency<1 and inside_farm(cf,size,item.Position,3) then
+            and inside_farm(cf,size,item.Position,3) then
             -- Restrict candidates to visible, plausibly local/public tokens.
             local owner=item:FindFirstChild("Owner")
             local other=owner and owner:IsA("ObjectValue") and owner.Value~=nil and owner.Value~=player
@@ -1420,6 +1420,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
                 consecutive_blocked+=1
             end
         end
+        if consecutive_blocked>=6 then return "reenter","Field movement repeatedly blocked" end
         if settings.tokens and not target_token and now>=next_token_scan then
             next_token_scan=now+.45
             local token,point,detail=nearest_farm_token(cf,size,root,params,root_height,ignored)
@@ -1460,6 +1461,8 @@ end
 local function start_farming()
     if not session.active then return end
     stop_farming()
+    stop_hive_claim()
+    cancel_navigation()
     settings.farming=true
     settings.walking=false
     farm_running=true
@@ -1734,6 +1737,7 @@ convert_at_owned_hive=function(id)
     if not reached then return false,"Hive route failed: "..reason end
     local character=player.Character
     local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not settings.convert then return false,"Auto Convert disabled" end
     if not root or not pad.Parent or not hive_owned_by_player(hive) then return false,"Hive ownership unavailable" end
     local delta=root.Position-pad.Position
     if Vector2.new(delta.X,delta.Z).Magnitude>7 or math.abs(delta.Y)>10 then
@@ -1749,7 +1753,10 @@ convert_at_owned_hive=function(id)
     local current_pollen=read_stat("Pollen")
     if current_pollen==nil then return false,"Pollen stat unavailable" end
     if current_pollen>=before then
-        if not hive_owned_by_player(hive) then return false,"Hive ownership changed" end
+        if not settings.convert then return false,"Auto Convert disabled" end
+        if not root.Parent or player.Character~=character or not hive_owned_by_player(hive) then return false,"Hive ownership or character changed" end
+        local distance=root.Position-pad.Position
+        if Vector2.new(distance.X,distance.Z).Magnitude>7 or math.abs(distance.Y)>10 then return false,"Moved away from owned hive" end
         local ok=pcall(function() remote:FireServer("ToggleHoneyMaking") end)
         if not ok then return false,"Conversion request failed" end
     end
