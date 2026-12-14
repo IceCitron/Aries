@@ -2550,20 +2550,52 @@ do
         return Vector2.new(a.X-b.X,a.Z-b.Z).Magnitude
     end
     local function find_field(pos)
-        local zones=workspace:FindFirstChild("FlowerZones")
-        if not zones then return nil end
         local best,best_y
-        for _,zone in ipairs(zones:GetChildren()) do
-            if by_field[zone.Name] and (zone:IsA("BasePart") or zone:IsA("Model")) then
-                local cf,size=zone_bounds(zone)
-                local q=cf:PointToObjectSpace(pos)
-                if math.abs(q.X)<=size.X*.5 and math.abs(q.Z)<=size.Z*.5
-                    and math.abs(q.Y)<=12 and (not best_y or math.abs(q.Y)<best_y) then
-                    best,best_y=zone.Name,math.abs(q.Y)
+        local containers={}
+        local zones=workspace:FindFirstChild("Zones")
+        for _,parent in ipairs({workspace,zones or workspace}) do
+            for _,name in ipairs({"FlowerZones","FieldZones","Fields"}) do
+                local folder=parent:FindFirstChild(name)
+                if folder then containers[folder]=true end
+            end
+        end
+        for folder in pairs(containers) do
+            for _,zone in ipairs(folder:GetChildren()) do
+                if zone:IsA("BasePart") or zone:IsA("Model") then
+                    local field
+                    for _,name in ipairs(field_names) do
+                        local normalized=normalize_name(name)
+                        local short=normalized:gsub("field$",""):gsub("patch$",""):gsub("forest$","")
+                        if normalize_name(zone.Name)==normalized or normalize_name(zone.Name)==short then field=name;break end
+                    end
+                    if field then
+                        local cf,size=zone_bounds(zone)
+                        local q=cf:PointToObjectSpace(pos)
+                        if math.abs(q.X)<=size.X*.5 and math.abs(q.Z)<=size.Z*.5
+                            and math.abs(q.Y)<=math.max(12,size.Y*.5+4) and (not best_y or math.abs(q.Y)<best_y) then
+                            best,best_y=field,math.abs(q.Y)
+                        end
+                    end
                 end
             end
         end
         return best
+    end
+    local function growth_text(container)
+        if not container then return nil end
+        for _,text in ipairs(container:GetDescendants()) do
+            if text:IsA("TextLabel") then
+                local n=tonumber(text.Text:match("%((%d+%.?%d*)%%%)") or text.Text:match("^%s*(%d+%.?%d*)%%%s*$"))
+                if n and n>=0 and n<=100 then return n end
+            end
+        end
+    end
+    local function growth_value(model)
+        local v=value(model,"GrowthPercent")
+        if type(v)=="number" and v>=0 and v<=100 then return v<=1 and v*100 or v end
+        v=value(model,"Growth")
+        if type(v)=="number" and v>=0 and v<=1 then return v*100 end
+        return nil
     end
     function P.nectar()
         local levels={}
@@ -2607,20 +2639,18 @@ do
     function P.scan()
         local folder=workspace:FindFirstChild("Planters")
         local result,models,bulbs={},{},{}
-        if not folder then P.rows={};return nil end
+        if not folder then P.rows={};P.scan_detail="Workspace.Planters missing";return nil end
         for _,obj in ipairs(folder:GetChildren()) do
             if obj:IsA("Model") then
                 local soil=obj:FindFirstChild("Soil",true)
                 local kind=by_kind[normalize_name(obj.Name)]
-                if soil and soil:IsA("BasePart") and kind then
-                    models[#models+1]={model=obj,soil=soil,kind=kind,pos=soil.Position,owner=own(obj)}
+                if kind then
+                    if not soil or not soil:IsA("BasePart") then soil=obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true) end
+                    if soil then models[#models+1]={model=obj,soil=soil,kind=kind,pos=soil.Position,owner=own(obj)} end
                 end
             elseif obj:IsA("BasePart") then
-                local attach=obj:FindFirstChild("Gui Attach")
-                local display=attach and attach:FindFirstChild("Planter Gui")
-                local bar=display and display:FindFirstChild("Bar")
-                local text=bar and bar:FindFirstChild("TextLabel")
-                local n=text and text:IsA("TextLabel") and tonumber(text.Text:match("%((%d+%.?%d*)%%%)"))
+                local display=obj:FindFirstChild("Planter Gui",true)
+                local n=growth_text(display)
                 if n and n>=0 and n<=100 and own(obj)~=false then
                     bulbs[#bulbs+1]={obj=obj,pos=obj.Position,growth=n,owner=own(obj)}
                 end
@@ -2649,14 +2679,12 @@ do
             local bulb=matches[m]
             if bulb==false then uncertain=true end
             if m.owner==true or (bulb and m.owner~=false) then
-                local growth=bulb and bulb.growth
-                local gp=value(m.model,"GrowthPercent")
-                if growth==nil and type(gp)=="number" and gp>=0 and gp<=1 then growth=gp*100 end
+                local growth=bulb and bulb.growth or growth_value(m.model) or growth_text(m.model:FindFirstChild("Planter Gui",true))
                 m.growth=growth
                 m.bulb=bulb and bulb.obj
                 m.field=find_field(m.pos)
                 m.nectar=m.field and by_field[m.field]
-                m.actor=value(m.model,"ActorID") or (m.bulb and value(m.bulb,"ActorID"))
+                m.actor=value(m.model,"ActorID") or value(m.model,"ActorId") or (m.bulb and (value(m.bulb,"ActorID") or value(m.bulb,"ActorId")))
                 if type(m.actor)~="number" and type(m.actor)~="string" then m.actor=nil end
                 result[#result+1]=m
             end
@@ -2669,6 +2697,7 @@ do
             if not found then uncertain=true end
         end
         P.rows=result
+        P.scan_detail=string.format("Models: %d | Growth labels: %d | Detected: %d",#models,#bulbs,#result)
         P.uncertain=uncertain
         return result
     end
@@ -2724,21 +2753,32 @@ do
         end
         return 0
     end
-    function P.next_job(id,root,field_name)
+    function P.next_job(id,root,field_name,harvest_only)
         if not settings.planters or not farm_active(id) or P.running or os.clock()<P.next_check then return nil end
         P.next_check=os.clock()+20
         local list=P.scan()
-        local levels=P.nectar()
         if not list then P.status="Planter folder unavailable";return nil end
         local occupied,used,working={},{},{}
+        local best_harvest,best_distance,ready_elsewhere,unknown= nil,nil,0,0
         for _,m in ipairs(list) do
             if m.field then occupied[m.field]=true end
             used[m.kind]=true
             if m.nectar then working[m.nectar]=true end
-            if m.field and (settings.planter_travel or m.field==field_name) and m.growth and m.growth>=P.harvest_at and (P.blocked[m.field] or 0)<=os.clock() then
-                return {action="harvest",field=m.field,model=m.model,kind=m.kind}
+            if not m.growth or not m.field then unknown+=1 end
+            if m.field and m.growth and m.growth>=P.harvest_at then
+                if not settings.planter_travel and m.field~=field_name then ready_elsewhere+=1
+                elseif (P.blocked[m.field] or 0)<=os.clock() then
+                    local d=(root.Position-m.pos).Magnitude
+                    if not best_distance or d<best_distance then
+                        best_harvest={action="harvest",field=m.field,model=m.model,kind=m.kind};best_distance=d
+                    end
+                end
             end
         end
+        if best_harvest then return best_harvest end
+        if ready_elsewhere>0 then P.status="Mature planter in another field; enable cross-field travel or select its field";return nil end
+        if harvest_only then P.status=unknown>0 and "Harvest waiting: growth or field unknown" or "No mature planter ready";return nil end
+        local levels=P.nectar()
         if P.uncertain then P.status="Planter ownership/slot count uncertain";return nil end
         if #list>=P.limit then P.status="Growing | "..#list.."/"..P.limit.." slots";return nil end
         local eggs=inventory()
@@ -2788,7 +2828,7 @@ do
         for _,m in ipairs(list) do if m.model==job.model and m.field==job.field then return m end end
     end
     local function wait_route(id,nav_id,character,job_deadline)
-        local until_time=math.min(os.clock()+40,job_deadline)
+        local until_time=math.min(os.clock()+50,job_deadline-12)
         while settings.planters and settings.planter_travel and farm_active(id) and player.Character==character
             and generation==nav_id and os.clock()<until_time do
             if not route_cache.busy then return navigation_status=="Destination reached" end
@@ -2797,48 +2837,85 @@ do
         if generation==nav_id then cancel_navigation() end
         return false
     end
-    local function interact(m,root)
-        local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-        local collect=events and events:FindFirstChild("PlanterModelCollect")
-        if m.actor~=nil and collect and collect:IsA("RemoteEvent") then
-            return pcall(function() collect:FireServer(m.actor) end)
+    local function interact(m,root,active)
+        local function visible(obj)
+            local node=obj
+            while node and node~=pg do
+                if node:IsA("GuiObject") and not node.Visible then return false end
+                if node:IsA("LayerCollector") and not node.Enabled then return false end
+                node=node.Parent
+            end
+            return node==pg
         end
+        local function harvest_text(text)
+            local n=normalize_name(text or "")
+            return n=="harvestplanter" or n=="collectplanter" or n=="harvest" or n=="collect"..normalize_name(m.kind)
+                or n=="harvest"..normalize_name(m.kind)
+        end
+        -- Prefer the actual planter's interaction, including hold prompts.
         local prompt=m.model:FindFirstChildWhichIsA("ProximityPrompt",true)
         if not prompt and m.bulb then prompt=m.bulb:FindFirstChildWhichIsA("ProximityPrompt",true) end
-        if prompt and prompt.Enabled and (root.Position-m.pos).Magnitude<=math.min(8,prompt.MaxActivationDistance)
-            and prompt.HoldDuration<=.1 then
-            return pcall(function() prompt:InputHoldBegin();prompt:InputHoldEnd() end)
-        end
-        -- Mobile interaction button, only if the game's visible UI explicitly
-        -- identifies it as a planter harvest/collection action.
-        local screen=pg:FindFirstChild("ScreenGui")
-        if not screen or main.Visible then return false end
-        local chosen
-        for _,obj in ipairs(screen:GetDescendants()) do
-            if obj:IsA("TextButton") and obj.Visible and obj.Active and obj.AbsoluteSize.X>10 and obj.AbsoluteSize.Y>10 then
-                local name=normalize_name(obj.Text)
-                if name=="harvestplanter" or name=="collectplanter" then
-                    if chosen then return false end
-                    local visible=true
-                    local ancestor=obj.Parent
-                    while ancestor and ancestor~=screen do
-                        if ancestor:IsA("GuiObject") and not ancestor.Visible then visible=false;break end
-                        ancestor=ancestor.Parent
-                    end
-                    if visible then chosen=obj end
+        if prompt and prompt.Enabled and harvest_text(prompt.ActionText) then
+            local parent=prompt.Parent
+            local pos=parent:IsA("Attachment") and parent.WorldPosition or (parent:IsA("BasePart") and parent.Position or m.pos)
+            if (root.Position-pos).Magnitude<=prompt.MaxActivationDistance and prompt.HoldDuration<=4 then
+                local began=pcall(function() prompt:InputHoldBegin() end)
+                if began then
+                    local until_time=os.clock()+prompt.HoldDuration+.1
+                    while active() and os.clock()<until_time do task.wait(.05) end
+                    pcall(function() prompt:InputHoldEnd() end)
+                    return active(),"Planter prompt"
                 end
             end
         end
-        if not chosen then return false end
-        local pos=chosen.AbsolutePosition+chosen.AbsoluteSize*.5
-        local vim=game:GetService("VirtualInputManager")
-        return pcall(function()
-            vim:SendTouchEvent(2,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
-            vim:SendTouchEvent(2,Enum.UserInputState.End.Value,pos.X,pos.Y)
-        end)
+        -- A harvest button can contain a nested label rather than its own Text.
+        -- Allow only a unique visible harvest control; never generic Yes/Collect.
+        if not main.Visible then
+            local chosen
+            local until_time=os.clock()+2
+            repeat
+                chosen=nil
+                local ambiguous=false
+                for _,obj in ipairs(pg:GetDescendants()) do
+                    if obj:IsA("GuiButton") and obj.Active and visible(obj) and obj.AbsoluteSize.X>10 and obj.AbsoluteSize.Y>10 then
+                        local match=obj:IsA("TextButton") and harvest_text(obj.Text)
+                        if not match then
+                            for _,child in ipairs(obj:GetDescendants()) do
+                                if child:IsA("TextLabel") and visible(child) and harvest_text(child.Text) then match=true;break end
+                            end
+                        end
+                        if match then
+                            if chosen then ambiguous=true;break end
+                            chosen=obj
+                        end
+                    end
+                end
+                if ambiguous then chosen=nil;break end
+                if chosen or not active() then break end
+                task.wait(.15)
+            until os.clock()>=until_time
+            if chosen and active() then
+                local pos=chosen.AbsolutePosition+chosen.AbsoluteSize*.5
+                local ok=pcall(function()
+                    local vim=game:GetService("VirtualInputManager")
+                    vim:SendTouchEvent(2,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
+                    task.wait(.08)
+                    vim:SendTouchEvent(2,Enum.UserInputState.End.Value,pos.X,pos.Y)
+                end)
+                if ok then return true,"Harvest button" end
+            end
+        end
+        if not active() then return false,"Cancelled" end
+        local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+        local collect=events and events:FindFirstChild("PlanterModelCollect")
+        if m.actor~=nil and collect and collect:IsA("RemoteEvent") then
+            local sent=pcall(function() collect:FireServer(m.actor) end)
+            return sent,"Existing actor ID request"
+        end
+        return false,"No harvest prompt/button or replicated actor ID"
     end
     function P.perform(id,job,character,humanoid,root)
-        local deadline=os.clock()+(job.field==settings.field and 20 or 55)
+        local deadline=os.clock()+(job.field==settings.field and 30 or 75)
         local function active()
             return farm_active(id) and settings.planters and (settings.planter_travel or job.field==settings.field)
                 and player.Character==character and root.Parent and humanoid.Health>0 and os.clock()<deadline
@@ -2869,26 +2946,41 @@ do
             local params=ground_params(character,root)
             local floor=workspace:Raycast(root.Position,Vector3.new(0,-10,0),params)
             local height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
-            local approach=farm_floor(cf,size,m.pos,params,height,root.Position.Y-height)
-            if flat(root.Position,m.pos)>5 then
-                if not approach then fail("No grounded planter approach");return end
+            local approaches={}
+            for _,offset in ipairs({Vector3.new(3,0,0),Vector3.new(-3,0,0),Vector3.new(0,0,3),Vector3.new(0,0,-3),Vector3.new(2,0,2),Vector3.new(-2,0,-2)}) do
+                local point=farm_floor(cf,size,m.pos+offset,params,height,root.Position.Y-height)
+                if point then approaches[#approaches+1]=point end
+            end
+            table.sort(approaches,function(a,b) return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
+            if flat(root.Position,m.pos)>4.5 or math.abs(root.Position.Y-m.pos.Y)>7 then
+                local reached=false
                 local nav_id=generation
-                if not stage_native(humanoid,root,approach,nav_id,false,function() return not active() end) then
-                    if active() then fail("Planter approach failed") end
-                    return
+                for i=1,math.min(#approaches,3) do
+                    if not active() then break end
+                    local point=approaches[i]
+                    local abort=function() return not active() end
+                    if clear_farm_walk(root,point,params) then
+                        reached=walk_segment(humanoid,root,point,nav_id,5,abort,3)
+                    else
+                        reached=stage_native(humanoid,root,point,nav_id,false,abort)
+                    end
+                    if reached and flat(root.Position,m.pos)<=6 then break end
+                    reached=false
                 end
+                if not reached then if active() then fail("Planter approach failed: no reachable side") end;return end
             end
             if not active() then return end
             humanoid:MoveTo(root.Position)
             m=get_current(job)
             if not m or not m.growth or m.growth<P.harvest_at or flat(root.Position,m.pos)>6
                 or math.abs(root.Position.Y-m.pos.Y)>7 then fail("Harvest proximity/state unconfirmed");return end
-            local sent=interact(m,root)
-            if not sent then fail("No confirmed harvest interaction; collect manually");return end
-            local deadline=os.clock()+8
-            while active() and m.model.Parent and os.clock()<deadline do task.wait(.2) end
+            local sent,method=interact(m,root,active)
+            if not sent then fail(method or "Harvest action unavailable");return end
+            P.status="Verifying harvest | "..method
+            local verify_until=os.clock()+8
+            while active() and m.model.Parent and os.clock()<verify_until do task.wait(.2) end
             if not active() then return end
-            if m.model.Parent then fail("Harvest unconfirmed");return end
+            if m.model.Parent then fail("Harvest unconfirmed via "..method.."; check game prompt");return end
             P.harvested+=1
             P.last_fields[job.field]=os.clock()
             P.status="Harvested "..job.kind
@@ -2998,6 +3090,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local last_gain=os.clock()
     local gathering_since=last_gain
     local confirmed_gain=false
+    local planter_tick=last_gain
     local last_pollen,_,last_honey=backpack_stats()
     local collector_mode="tool"
     local last_switch=os.clock()
@@ -3020,14 +3113,19 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if pollen and last_pollen and pollen>last_pollen then confirmed_gain=true end
         last_pollen,last_honey=pollen,honey
 
-        -- Planters may borrow the farm worker only after a productive
-        -- gathering interval, never immediately after reaching a field.
-        if settings.planters and now>=planter_service.next_check then
-            if now-gathering_since<30 or not confirmed_gain or now-last_gain>10 or main.Visible then
-                planter_service.status="Waiting for stable farming and pollen gain"
-                planter_service.next_check=now+5
+        -- Mature harvests do not depend on pollen-stat availability or a
+        -- single uninterrupted backpack cycle. Placement still requires gain.
+        local P=planter_service
+        if P.farm_id~=id then P.farm_id=id;P.farm_seconds=0 end
+        if not main.Visible then P.farm_seconds=(P.farm_seconds or 0)+math.clamp(now-planter_tick,0,.5) end
+        planter_tick=now
+        if settings.planters and now>=P.next_check then
+            if P.farm_seconds<10 or main.Visible then
+                P.status="Waiting for 10s of farming"
+                P.next_check=now+2
             else
-                local ok,job=pcall(planter_service.next_job,id,root,field_name)
+                local harvest_only=now-gathering_since<30 or not confirmed_gain or now-last_gain>10
+                local ok,job=pcall(P.next_job,id,root,field_name,harvest_only)
                 if not farm_active(id) then return "failed","Stopped" end
                 if not ok then
                     planter_service.status="Planter scan error: "..tostring(job):sub(1,100)
@@ -3809,7 +3907,7 @@ do
     end)
     local _,isolation_note=card(planters,"Planter automation starts off. Enable only after normal farming is working; field travel is separate.",72)
     isolation_note.TextSize=11
-    local _,current=card(planters,"Planters: Idle",64)
+    local _,current=card(planters,"Planters: Idle",90)
     local function selector(title,values,initial,set)
         local index=initial
         local button=make("TextButton",planters,{
@@ -3914,6 +4012,7 @@ do
         end
         current.Text=not settings.planters and "Auto planters: Off"
             or (not farm_running and "Enable Auto Farm to run planter jobs" or P.status)
+        current.Text=current.Text.."\n"..(P.scan_detail or "Scanning planter data")
         summary.Text="Placed: "..P.placed.." | Harvested: "..P.harvested
     end
     task.spawn(function()
