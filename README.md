@@ -10,9 +10,9 @@ Light-monochrome Roblox Studio UI prototype for the Bee Swarm Simulator Remake.
 
 The navigation looks for `Workspace.Zones.Flowers` and walks to a nearby flower using PathfindingService. This path is based on the remake's reported hierarchy, but **has not been runtime verified**.
 
-Auto Convert, Tokens, and Quests are interface placeholders. The client code only runs in Roblox Studio.
+Auto Convert, Tokens, and Quests are interface placeholders. The client code is not restricted to Roblox Studio, but has only been designed around the remake's flower hierarchy and has not been tested in the original Bee Swarm Simulator.
 
 ## Remote loader
-The repository is private. Unauthenticated raw GitHub URLs will not fetch private code. A public release would be needed before a raw-URL one-line loader could work; a one-line Studio-compatible alternative is a published Roblox ModuleScript.
+The repository is public. For an executor environment that supports HttpGet and loadstring, use:\n\n```lua\nloadstring(game:HttpGet("https://raw.githubusercontent.com/IceCitron/Aries/main/Loader.lua"))()\n```\n\nRoblox Studio LocalScripts do not provide executor-specific loading APIs; paste Main.lua in StarterPlayerScripts for Studio testing.
 
 Do not paste GitHub access tokens into Roblox scripts.
