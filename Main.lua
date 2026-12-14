@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.1",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.2",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -221,6 +221,35 @@ local function zone_bounds(target)
     return target:GetBoundingBox()
 end
 
+-- Decorative roofs are not navigation surfaces. Keep them solid in
+-- collision queries: reject their tops instead of ignoring their collisions.
+local function decorative_surface(part)
+    local node=part
+    for _=1,6 do
+        if not node or node==workspace then break end
+        local n=normalize_name(node.Name)
+        if n:find("tent",1,true) or n:find("canopy",1,true)
+            or n:find("roof",1,true) or n:find("motherbear",1,true) then
+            return true
+        end
+        node=node.Parent
+    end
+    return false
+end
+
+local function ground_params(character,root)
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances={character}
+    params.RespectCanCollide=true
+    params.CollisionGroup=root.CollisionGroup
+    return params
+end
+
+local function surface_at(point,params)
+    return workspace:Raycast(point+Vector3.new(0,4,0),Vector3.new(0,-12,0),params)
+end
+
 local function field_destinations(target,character,root)
     local cf,size=zone_bounds(target)
     local points,seen={},{}
@@ -242,7 +271,7 @@ local function field_destinations(target,character,root)
         local hit=workspace:Raycast(origin,Vector3.new(0,-math.max(28,size.Y+20),0),params)
         -- Navigation mesh endpoints should be above a real floor, not on
         -- the upper face of an invisible field-volume marker.
-        if hit and hit.Normal.Y>.5 and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(12,size.Y/2+5) then
+        if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>.5 and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(12,size.Y/2+5) then
             add_point(hit.Position+Vector3.new(0,1.5,0))
             add_point(hit.Position+Vector3.new(0,3,0))
         end
@@ -265,9 +294,13 @@ local function at_position(root,point,radius)
     return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=7
 end
 
-local function walk_segment(humanoid,root,point,current,timeout,blocked)
+local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance)
     if not navigation_active(current,humanoid) then return false end
-    if at_position(root,point,2.2) then return true end
+    local function close(radius)
+        local d=root.Position-point
+        return Vector2.new(d.X,d.Z).Magnitude<=radius and math.abs(d.Y)<= (vertical_tolerance or 7)
+    end
+    if close(2.2) then return true end
     local finished,reached=false,false
     local connection=humanoid.MoveToFinished:Connect(function(success)
         finished=true
@@ -277,7 +310,7 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked)
     local start_position=root.Position
     humanoid:MoveTo(point)
     while navigation_active(current,humanoid) and os.clock()-started<timeout do
-        if at_position(root,point,2.8) or (finished and reached) then
+        if close(2.8) or (finished and reached and close(3)) then
             connection:Disconnect()
             return true
         end
@@ -287,11 +320,20 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked)
         task.wait(.1)
     end
     connection:Disconnect()
-    return navigation_active(current,humanoid) and at_position(root,point,3)
+    return navigation_active(current,humanoid) and close(3)
 end
 
 local function follow_field_path(path,humanoid,root,destination,current)
     local waypoints=path:GetWaypoints()
+    local params=ground_params(humanoid.Parent,root)
+    -- Reject paths whose waypoints land on decorative geometry.
+    for _,waypoint in ipairs(waypoints) do
+        local floor=surface_at(waypoint.Position,params)
+        if floor and decorative_surface(floor.Instance) then
+            navigation_detail="Rejected decorative surface: "..floor.Instance:GetFullName()
+            return false
+        end
+    end
     local blocked_index
     local connection=path.Blocked:Connect(function(index)
         blocked_index=index
@@ -305,6 +347,7 @@ local function follow_field_path(path,humanoid,root,destination,current)
         if not navigation_active(current,humanoid) then return finish(false) end
         if blocked_index and blocked_index>=index then return finish(false) end
         local jumping=waypoint.Action==Enum.PathWaypointAction.Jump
+        if jumping and not settings.jump_routes then return finish(false) end
         if jumping or not at_position(root,waypoint.Position,2.2) then
             if jumping and humanoid.FloorMaterial~=Enum.Material.Air then
                 humanoid.Jump=true
@@ -345,7 +388,7 @@ local function approach_field(humanoid,root,cf,size,current,budget)
     local function floor_at(x,z,reference_y)
         local reach=math.max(3.5,spacing*.9)
         local hit=workspace:Raycast(Vector3.new(x,reference_y+reach,z),Vector3.new(0,-2*reach,0),params)
-        if not hit or hit.Normal.Y<.55 or math.abs(hit.Position.Y-reference_y)>reach then return nil end
+        if not hit or decorative_surface(hit.Instance) or hit.Normal.Y<.55 or math.abs(hit.Position.Y-reference_y)>reach then return nil end
         return hit.Position
     end
     local gravity=workspace.Gravity
@@ -354,7 +397,7 @@ local function approach_field(humanoid,root,cf,size,current,budget)
     local function jump_floor(x,z,from)
         if not settings.jump_routes or max_rise<2.2 then return nil end
         local hit=workspace:Raycast(Vector3.new(x,from.Y+max_rise+.3,z),Vector3.new(0,-max_rise,0),params)
-        if not hit or hit.Normal.Y<.7 then return nil end
+        if not hit or decorative_surface(hit.Instance) or hit.Normal.Y<.7 then return nil end
         local rise=hit.Position.Y-from.Y
         if rise<.8 or rise>max_rise then return nil end
         return hit.Position
@@ -376,25 +419,23 @@ local function approach_field(humanoid,root,cf,size,current,budget)
         return not workspace:Blockcast(CFrame.new(to+offset+Vector3.new(0,.5,0)),body,Vector3.new(0,-.45,0),params)
     end
     local function clear_edge(from,to)
-        local middle=(from+to)/2
-        local mid_floor=floor_at(middle.X,middle.Z,middle.Y)
-        if not mid_floor then return false end
-        local offset=Vector3.new(0,3.3,0)
         local delta=to-from
+        local horizontal=Vector2.new(delta.X,delta.Z).Magnitude
         if delta.Magnitude<.1 then return true end
-        local horizontal_length=Vector2.new(delta.X,delta.Z).Magnitude
-        if math.abs(delta.Y)>horizontal_length*.85+1 then return false end
-        local hit=workspace:Blockcast(CFrame.new(from+offset),Vector3.new(3.2,3.0,3.2),delta,params)
-        if hit then return false end
-        -- Additional body-height rays guard against a cast starting in contact.
-        local horizontal=Vector3.new(delta.X,0,delta.Z)
-        if horizontal.Magnitude>.1 then
-            local side=Vector3.new(-horizontal.Z,0,horizontal.X).Unit*1.4
-            for _,shift in ipairs({Vector3.zero,side,-side}) do
-                if workspace:Raycast(from+Vector3.new(0,2.5,0)+shift,delta,params) then
-                    return false
-                end
-            end
+        local max_slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,55)))
+        local count=math.max(1,math.ceil(horizontal/2))
+        local previous=from
+        for i=1,count do
+            local expected=from:Lerp(to,i/count)
+            local ground=i==count and to or floor_at(expected.X,expected.Z,expected.Y)
+            if not ground or math.abs(ground.Y-expected.Y)>1.8 then return false end
+            local step=ground-previous
+            local distance=Vector2.new(step.X,step.Z).Magnitude
+            if math.abs(step.Y)>distance*max_slope+.45 then return false end
+            -- Follow the ramp in small sweeps; allow clearance at its toes.
+            if workspace:Blockcast(CFrame.new(previous+Vector3.new(0,3.5,0)),
+                Vector3.new(2.6,2.6,2.6),step,params) then return false end
+            previous=ground
         end
         return true
     end
@@ -548,7 +589,7 @@ local function approach_field(humanoid,root,cf,size,current,budget)
                 if humanoid.FloorMaterial==Enum.Material.Air then failed=true;break end
                 humanoid.Jump=true
             end
-            if not walk_segment(humanoid,root,target,current,6) then
+            if not walk_segment(humanoid,root,target,current,6,nil,2.8) then
                 blocked_edges[node.edge]=true
                 failed=true
                 break
@@ -665,7 +706,7 @@ local function stage_checkpoints(target,character,root)
     end
     local function sample(name,p,height)
         local hit=workspace:Raycast(p+Vector3.new(0,height,0),Vector3.new(0,-(height+18),0),params)
-        if hit and hit.Normal.Y>=.55 then
+        if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>=.55 then
             add(name,hit.Position+Vector3.new(0,2.5,0))
         end
     end
@@ -771,7 +812,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
                 local angle=i*math.pi/4
                 local p=current_pos+Vector3.new(math.cos(angle)*radius,0,math.sin(angle)*radius)
                 local hit=workspace:Raycast(p+Vector3.new(0,5,0),Vector3.new(0,-13,0),params)
-                if hit and hit.Normal.Y>=.55 then
+                if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>=.55 then
                     local point=hit.Position+Vector3.new(0,2.5,0)
                     local key=math.floor(point.X/5+.5)..":"..math.floor(point.Y/4+.5)..":"..math.floor(point.Z/5+.5)
                     if not visited[key] then
@@ -818,6 +859,121 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
     return inside(),"Checkpoint stage limit reached"
 end
 
+-- Discover sloped blue walking surfaces and named ramp geometry.
+-- Use real raycast hits to trace an uphill centerline, not model pivots.
+local function discover_ramps(humanoid,root)
+    local ramps={}
+    local params=ground_params(humanoid.Parent,root)
+    for _,part in ipairs(workspace:GetDescendants()) do
+        if part:IsA("BasePart") and part.CanCollide and not decorative_surface(part) then
+            local name=normalize_name(part.Name)
+            local color=part.Color
+            local blue=color.B>color.R*1.12 and color.B>color.G*1.04
+            local inclined=math.abs(part.CFrame.UpVector.Y)<.97 or part:IsA("WedgePart")
+            if (name:find("ramp",1,true) or (blue and inclined)) and
+                math.max(part.Size.X,part.Size.Z)>=8 and (part.Position-root.Position).Magnitude<700 then
+                -- Try both local horizontal axes, accepting only a continuous slope.
+                for _,axis in ipairs({"X","Z"}) do
+                    local length=axis=="X" and part.Size.X or part.Size.Z
+                    if length>=8 then
+                        local samples={}
+                        local steps=math.clamp(math.ceil(length/3),4,28)
+                        for i=0,steps do
+                            local along=(i/steps-.5)*length*.88
+                            local local_point=axis=="X" and Vector3.new(along,0,0) or Vector3.new(0,0,along)
+                            local p=part.CFrame:PointToWorldSpace(local_point)
+                            local height=math.min(45,part.Size.Y/2+10)
+                            local hit=workspace:Raycast(p+Vector3.new(0,height,0),Vector3.new(0,-height*2,0),params)
+                            if hit and hit.Instance==part and hit.Normal.Y>=.5 then
+                                table.insert(samples,hit.Position)
+                            else
+                                samples={}
+                                break
+                            end
+                        end
+                        if #samples>=5 then
+                            local rise=samples[#samples].Y-samples[1].Y
+                            if math.abs(rise)>=2.5 then
+                                if rise<0 then
+                                    local reversed={}
+                                    for i=#samples,1,-1 do table.insert(reversed,samples[i]) end
+                                    samples=reversed
+                                end
+                                local valid=true
+                                for i=2,#samples do
+                                    local d=samples[i]-samples[i-1]
+                                    local flat=Vector2.new(d.X,d.Z).Magnitude
+                                    if d.Y<-.5 or d.Y>flat*1.2+.4 then valid=false;break end
+                                end
+                                if valid then
+                                    table.insert(ramps,{part=part,points=samples,low=samples[1],high=samples[#samples]})
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return ramps
+end
+
+local function climb_ramps(humanoid,root,cf,current)
+    local ramps=discover_ramps(humanoid,root)
+    local used={}
+    local params=ground_params(humanoid.Parent,root)
+    local floor=surface_at(root.Position,params)
+    local root_height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
+    local climbed=0
+    for _=1,5 do
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        if root.Position.Y>=cf.Position.Y-7 then return climbed>0,"Reached target elevation" end
+        local candidates={}
+        for _,ramp in ipairs(ramps) do
+            local d=ramp.low-root.Position
+            if not used[ramp.part] and math.abs(d.Y+root_height)<=15 and d.Magnitude<230
+                and ramp.high.Y+root_height>root.Position.Y+1.5
+                and ramp.high.Y<=cf.Position.Y+8 then
+                table.insert(candidates,{ramp=ramp,score=d.Magnitude+
+                    (ramp.high-cf.Position).Magnitude*.18})
+            end
+        end
+        table.sort(candidates,function(a,b) return a.score<b.score end)
+        local advanced=false
+        for i=1,math.min(#candidates,4) do
+            if not navigation_active(current,humanoid) then return false,"Cancelled" end
+            local ramp=candidates[i].ramp
+            used[ramp.part]=true
+            local entrance=ramp.low+Vector3.new(0,root_height,0)
+            navigation_status="Approaching ramp"
+            navigation_detail=ramp.part:GetFullName()
+            local reached=(root.Position-entrance).Magnitude<=4 or stage_native(humanoid,root,entrance,current)
+            if not reached and (root.Position-entrance).Magnitude<=110 and navigation_active(current,humanoid) then
+                reached=approach_field(humanoid,root,CFrame.new(entrance),Vector3.new(6,1,6),current,22)
+            end
+            if reached and navigation_active(current,humanoid) and (root.Position-entrance).Magnitude<=6 then
+                local complete=true
+                for index,p in ipairs(ramp.points) do
+                    if not navigation_active(current,humanoid) then return false,"Cancelled" end
+                    local hit=surface_at(p,params)
+                    if not hit or hit.Instance~=ramp.part then complete=false;break end
+                    navigation_status="Climbing ramp "..index.."/"..#ramp.points
+                    navigation_detail=ramp.part:GetFullName()
+                    humanoid.Jump=false
+                    if not walk_segment(humanoid,root,p+Vector3.new(0,root_height,0),current,5,nil,2) then
+                        complete=false;break
+                    end
+                end
+                if complete then climbed+=1;advanced=true;break end
+            end
+            if not navigation_active(current,humanoid) then return false,"Cancelled" end
+            humanoid:MoveTo(root.Position)
+        end
+        if not advanced then break end
+    end
+    return climbed>0,"Ramp scan: "..#ramps.." candidates; "..climbed.." climbed"
+end
+
 local function navigate()
     if not session.active then return end
     stop_hive_claim()
@@ -842,6 +998,13 @@ local function navigate()
             local target,target_error=selected_field_target(root,field_name)
             if not target then navigation_status=target_error or "Field target unavailable";return end
             local points,cf,size=field_destinations(target,character,root)
+            local ramp_report=""
+            if cf.Position.Y-root.Position.Y>15 then
+                navigation_status="Scanning uphill ramps"
+                local _,reason=climb_ramps(humanoid,root,cf,current)
+                if not navigation_active(current,humanoid) then return end
+                ramp_report=reason
+            end
             if settings.cannon_routes and cannon_fields[field_name] and math.abs(root.Position.Y-cf.Position.Y)>12 then
                 local landed,reason=use_red_cannon(humanoid,root,cf,current)
                 if not navigation_active(current,humanoid) then return end
@@ -912,7 +1075,7 @@ local function navigate()
                 end
                 humanoid:MoveTo(root.Position)
                 navigation_status=reached and "Destination reached" or ("No reachable path: "..field_name)
-                navigation_detail=info.."\nCurrent: "..vec(root.Position).."\nPath: "..last_reason.." | "..reason
+                navigation_detail=info.."\nCurrent: "..vec(root.Position).."\n"..ramp_report.."\nPath: "..last_reason.." | "..reason
             end
         end)
         if not ok and current==generation and session.active then
@@ -1456,7 +1619,7 @@ rounded(walk_button,8)
 local nav_card,nav_live=card(farming,"Navigation: Idle",64)
 nav_card.LayoutOrder=-79
 nav_live.TextWrapped=true
-local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",190)
+local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",220)
 detail_card.LayoutOrder=-78
 nav_detail_live.TextWrapped=true
 nav_detail_live.TextSize=12
