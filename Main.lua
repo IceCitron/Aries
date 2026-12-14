@@ -112,7 +112,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v5.0",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v5.1",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2156,6 +2156,29 @@ do
         {"...###...","..##+##..",".##+#+##.","#########","##+###++#","##+####+#",".#######.","..#####..","........."},
         {".....##..","....##...","..####...","..#####..","...####..","..####...","..###....",".###.....","##......."}
     }
+    -- Original BSS stamp artwork, as linked by the Russian Bee Swarm
+    -- Simulator Wiki's "Косметические предметы" page.
+    -- https://bee-swarm-simulator.fandom.com/ru/wiki/Косметические_предметы
+    -- Artwork belongs to its respective game creators; URL metadata from Fandom.
+    local wiki_stamp_urls={
+        ["Sunflower Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/5/59/Hivesticker_Sunflower_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145933&path-prefix=ru",
+        ["Dandelion Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/4/41/Hivesticker_Dandelion_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145924&path-prefix=ru",
+        ["Mushroom Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/0/00/Hivesticker_Mushroom_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145926&path-prefix=ru",
+        ["Blue Flower Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/3/39/Hivesticker_Blue_Flower_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145921&path-prefix=ru",
+        ["Clover Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/8/86/Hivesticker_Clover_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145922&path-prefix=ru",
+        ["Spider Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/c/ca/Hivesticker_Spider_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145931&path-prefix=ru",
+        ["Bamboo Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/9/9b/Hivesticker_Bamboo_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145920&path-prefix=ru",
+        ["Strawberry Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/6/6e/Hivesticker_Strawberry_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145932&path-prefix=ru",
+        ["Pineapple Patch"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/9/9b/Hivesticker_Pineapple_Patch_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145928&path-prefix=ru",
+        ["Pumpkin Patch"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/7/77/Hivesticker_Pumpkin_Patch_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145929&path-prefix=ru",
+        ["Cactus Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/5/54/Hivesticker_Cactus_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145922&path-prefix=ru",
+        ["Rose Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/8/8a/Hivesticker_Rose_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145930&path-prefix=ru",
+        ["Pine Tree Forest"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/2/29/Hivesticker_Pine_Tree_Forest_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145929&path-prefix=ru",
+        ["Stump Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/1/11/Hivesticker_Stump_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145933&path-prefix=ru",
+        ["Mountain Top Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/b/b2/Hivesticker_Mountain_Top_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145925&path-prefix=ru",
+        ["Coconut Field"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/4/4b/Hivesticker_Coconut_Field_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145923&path-prefix=ru",
+        ["Pepper Patch"]="https://static.wikia.nocookie.net/bee-swarm-simulator/images/1/1d/Hivesticker_Pepper_Patch_Stamp.png/revision/latest/scale-to-width-down/80?cb=20231214145927&path-prefix=ru",
+    }
     local native_stamps={}
     local stamp_lookup={}
     for index,name in ipairs(field_names) do
@@ -2206,7 +2229,7 @@ do
         local native=native_stamps[index]
         if native then
             local image=make("ImageLabel",frame,{
-                Name="NativeFieldStamp",Position=UDim2.fromOffset(2,2),
+                Name=native.source=="wiki" and "WikiFieldStamp" or "NativeFieldStamp",Position=UDim2.fromOffset(2,2),
                 Size=UDim2.new(1,-4,1,-4),BackgroundTransparency=1,
                 Image=native.image,ImageRectOffset=native.offset,ImageRectSize=native.rect,
                 ScaleType=Enum.ScaleType.Fit,Active=false,ImageTransparency=1
@@ -2245,7 +2268,7 @@ do
     local row_gap=4
     local list_height=#field_names*row_height+(#field_names-1)*row_gap
     local field_menu=make("Frame",select_card,{
-        Position=UDim2.fromOffset(10,88),Size=UDim2.new(1,-20,0,list_height),
+        Position=UDim2.fromOffset(10,103),Size=UDim2.new(1,-20,0,list_height),
         BackgroundTransparency=1,Visible=false
     })
     make("UIListLayout",field_menu,{
@@ -2312,7 +2335,8 @@ do
                 if not session.active then return end
                 local changed=false
                 for index,data in pairs(candidates) do
-                    if not conflict[index] and (not native_stamps[index] or native_stamps[index].key~=data.key) then
+                    if not conflict[index] and (not native_stamps[index] or
+                        (native_stamps[index].source~="wiki" and native_stamps[index].key~=data.key)) then
                         native_stamps[index]=data
                         paint_stamp(field_options[index].stamp,index)
                         changed=true
@@ -2324,12 +2348,108 @@ do
         end)
     end
 
+    -- Roblox ImageLabel cannot reliably render an external HTTPS URL.
+    -- When the client supports local custom assets, cache the exact wiki PNG
+    -- and register that local file. Never execute anything from the CDN.
+    local wiki_running=false
+    local wiki_last_scan=-math.huge
+    local wiki_note=label(select_card,"Stamp artwork: BSS Wiki",UDim2.new(1,-20,0,14))
+    wiki_note.Position=UDim2.fromOffset(10,80)
+    wiki_note.TextSize=9
+    wiki_note.TextColor3=colors.muted
+    local function valid_png(bytes)
+        return type(bytes)=="string" and #bytes>=33 and #bytes<=512*1024
+            and bytes:sub(1,8)==string.char(137,80,78,71,13,10,26,10)
+            and bytes:sub(13,16)=="IHDR"
+    end
+    local function refresh_wiki_stamps()
+        if wiki_running or os.clock()-wiki_last_scan<45 then return end
+        wiki_running=true
+        wiki_last_scan=os.clock()
+        task.spawn(function()
+            local ok=pcall(function()
+                local asset_loader=type(getcustomasset)=="function" and getcustomasset
+                    or (type(getsynasset)=="function" and getsynasset)
+                if not asset_loader or type(writefile)~="function" then
+                    wiki_note.Text="Stamps: native/local fallback"
+                    return
+                end
+                local prefix="Aries_stamp_v1_"
+                if type(makefolder)=="function" then
+                    local folder_ok=pcall(function()
+                        if type(isfolder)~="function" or not isfolder("AriesStamps") then
+                            makefolder("AriesStamps")
+                        end
+                    end)
+                    if folder_ok then prefix="AriesStamps/v1_" end
+                end
+                local loaded=0
+                for index,name in ipairs(field_names) do
+                    if not session.active or not select_card.Parent then return end
+                    if native_stamps[index] and native_stamps[index].source=="wiki" then
+                        loaded+=1
+                    else
+                        local success=pcall(function()
+                            local path=prefix..name:gsub(" ","_")..".png"
+                            local bytes
+                            if type(readfile)=="function" then
+                                local found,cached=pcall(readfile,path)
+                                if found and valid_png(cached) then bytes=cached end
+                            end
+                            if not bytes then
+                                local url=wiki_stamp_urls[name]
+                                local fetched,body=pcall(function() return game:HttpGet(url) end)
+                                if fetched and valid_png(body) then bytes=body end
+                                if not bytes then
+                                    local http=type(request)=="function" and request
+                                        or (type(http_request)=="function" and http_request)
+                                    if http then
+                                        local requested,response=pcall(http,{
+                                            Url=url,Method="GET",
+                                            Headers={Accept="image/png"}
+                                        })
+                                        if requested and type(response)=="table"
+                                            and response.StatusCode==200 and valid_png(response.Body) then
+                                            bytes=response.Body
+                                        end
+                                    end
+                                end
+                                if not bytes then return end
+                                if not session.active then return end
+                                writefile(path,bytes)
+                            end
+                            if not session.active then return end
+                            local content=asset_loader(path)
+                            if type(content)~="string" or content=="" then return end
+                            native_stamps[index]={source="wiki",image=content,
+                                offset=Vector2.zero,rect=Vector2.zero,key="wiki:"..path}
+                            paint_stamp(field_options[index].stamp,index)
+                            if index==field_index then paint_stamp(selected_stamp,index) end
+                            loaded+=1
+                        end)
+                    end
+                    if not session.active then return end
+                    wiki_note.Text="Wiki stamps: "..loaded.."/"..#field_names
+                    task.wait(.06)
+                end
+                if loaded<#field_names then
+                    wiki_note.Text="Wiki: "..loaded.."/"..#field_names.." | fallback for rest"
+                end
+            end)
+            wiki_running=false
+            if not ok and session.active then wiki_note.Text="Stamps: native/local fallback" end
+        end)
+    end
+
     local function set_dropdown(open)
         dropdown_open=open
         field_menu.Visible=open
-        select_card.Size=UDim2.new(1,-6,0,open and (98+list_height) or 90)
+        select_card.Size=UDim2.new(1,-6,0,open and (114+list_height) or 102)
         arrow.Text=open and "^" or "v"
-        if open then refresh_native_stamps() end
+        if open then
+            refresh_wiki_stamps()
+            refresh_native_stamps()
+        end
     end
     for index,field_name in ipairs(field_names) do
         local option=make("TextButton",field_menu,{
@@ -2369,6 +2489,7 @@ do
     end)
     refresh_field_options()
     set_dropdown(false)
+    refresh_wiki_stamps()
     refresh_native_stamps()
 end
 
