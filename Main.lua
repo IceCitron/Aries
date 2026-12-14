@@ -108,7 +108,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"v5.4",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v5.5",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1465,65 +1465,196 @@ end
 -- retain the old proximity-based collection behavior.
 -- Asset identifiers from public BSS decal metadata and community token lists;
 -- these can change between game versions.
-local token_priority={
-    ["Token Link"]=3,["Baby Love"]=3,["Melody"]=3,["Focus"]=2,
-    ["Haste"]=2,["Field boosts"]=2,["Inspire"]=3,
-    ["Morphs"]=3,["Special abilities"]=2,["Marks"]=2,
-    ["Bombs"]=1,["Items"]=1,["Honey"]=1,["Other"]=1
+-- Public decal and item metadata, plus observed collectible texture identifiers.
+-- Distinct appearances get distinct settings. When variants share an image,
+-- group them until the client exposes a reliable distinction.
+local token_entries={
+    {"1629547638","Token Link","Boosts",3},
+    {"1472256444","Baby Love","Boosts",3},
+    {"253828517","Melody","Boosts",3},
+    {"1629649299","Focus","Boosts",2},
+    {"65867881","Haste / Haste+ / Pollen Boost / Rage+","Boosts",2},
+    {"1442863423","Blue Boost","Boosts",2},
+    {"1442859163","Red Boost","Boosts",2},
+    {"3877732821","White Boost","Boosts",2},
+    {"2000457501","Inspire","Boosts",3},
+    {"1442700745","Rage","Boosts",2},
+    {"4528208186","Flame Fuel","Boosts",2},
+    {"2652424740","Festive Blessing","Boosts",2},
+    {"2652364563","Beesmas Cheer","Boosts",2},
+    {"1442725244","Bomb (Red / Blue / Buzz)","Bombs & marks",1},
+    {"1442764904","Bomb+ (Red / Blue / Buzz)","Bombs & marks",1},
+    {"1874692303","Blue Bomb Sync","Bombs & marks",2},
+    {"1874704640","Red Bomb Sync","Bombs & marks",2},
+    {"2499514197","Honey Mark / Honey Mark+","Bombs & marks",2},
+    {"2499540966","Pollen Mark / Pollen Mark+","Bombs & marks",2},
+    {"6077288982","Festive Mark","Bombs & marks",2},
+    {"8173559749","Target Practice / Precise Mark","Bombs & marks",2},
+    {"4528379338","Mark Surge","Bombs & marks",2},
+    {"1671281844","Beamstorm","Bee abilities",2},
+    {"8083436978","Inflate Balloons","Bee abilities",2},
+    {"8083943936","Surprise Party","Bee abilities",2},
+    {"4528414666","Summon Frog","Bee abilities",2},
+    {"3582519526","Tornado","Bee abilities",2},
+    {"4519523935","Triangulate","Bee abilities",2},
+    {"4519549299","Inferno","Bee abilities",2},
+    {"4889322534","Fuzz Bombs","Bee abilities",2},
+    {"4889470194","Pollen Haze","Bee abilities",2},
+    {"5877998606","Mind Hack","Bee abilities",2},
+    {"5877939956","Glitch / Smile / Map Corruption","Bee abilities",2},
+    {"1839454544","Gumdrop Barrage / Gummy Storm","Bee abilities",2},
+    {"2319083910","Impale","Bee abilities",2},
+    {"3582501342","Rain Cloud / Rain Call","Bee abilities",2},
+    {"1753904608","Tabby Love","Bee abilities",2},
+    {"1104415222","Scratch / Bond","Bee abilities",2},
+    {"2319100769","Fetch","Bee abilities",2},
+    {"1874564120","Pulse / Festive Gift / Snowglobe Shake / Test Station / Mark","Bee abilities",2},
+    {"177997841","Bear Morph / Glob","Morphs",3},
+    {"1472425802","Brown Bear Morph","Morphs",3},
+    {"1472491940","Black Bear Morph","Morphs",3},
+    {"1472532912","Polar Bear Morph","Morphs",3},
+    {"1472580249","Panda Bear Morph","Morphs",3},
+    {"1489734171","Science Bear Morph","Morphs",3},
+    {"2032949183","Mother Bear Morph","Morphs",3},
+    {"1837410537","Gummy Bear Morph","Morphs",3},
+    {"1472135114","Honey / Honey Gift","Resources",1,{"1472108387"}},
+    {"2028574353","Treat","Resources",1},
+    {"1952740625","Strawberry","Resources",1},
+    {"2028453802","Blueberry / Blueberry Gift","Resources",1},
+    {"1952682401","Sunflower Seed","Resources",1},
+    {"1952796032","Pineapple","Resources",1},
+    {"3012679515","Coconut","Resources",1},
+    {"1471882621","Royal Jelly","Resources",2},
+    {"2319943273","Star Jelly","Resources",3},
+    {"1674871631","Ticket","Resources",3,{"1674686518"}},
+    {"2314214749","Stinger","Resources",2},
+    {"2306224708","Moon Charm","Resources",2},
+    {"4483236276","Bitterberry","Resources",2},
+    {"4483267595","Neonberry","Resources",2},
+    {"4520736128","Atomic Treat","Resources",3},
+    {"2028603146","Star Treat","Resources",3},
+    {"183390139","Cog","Resources",1,{"11804974001","11804999942"}},
+    {"5969465748","7-Pronged Cog","Resources",2},
+    {"6087969886","Snowflake","Resources",2},
+    {"6077173317","Gingerbread Bear","Resources",3},
+    {"2659216738","Present","Resources",2},
+    {"1838129169","Gumdrops","Consumables",1},
+    {"2504978518","Glue","Consumables",2},
+    {"2542899798","Glitter","Consumables",2},
+    {"2584584968","Enzymes","Consumables",2},
+    {"2545746569","Oil","Consumables",2},
+    {"2495935291","Red Extract","Consumables",2},
+    {"2495936060","Blue Extract","Consumables",2},
+    {"3835877932","Tropical Drink","Consumables",2},
+    {"4935580111","Purple Potion","Consumables",2},
+    {"5144657109","Super Smoothie","Consumables",3},
+    {"3080740120","Jelly Beans","Consumables",1,{"3080529618"}},
+    {"2529092020","Magic Bean","Consumables",2},
+    {"2676715441","Festive Bean","Consumables",3},
+    {"2863468407","Field Dice","Consumables",2},
+    {"8054996680","Smooth Dice","Consumables",2},
+    {"8055428094","Loaded Dice","Consumables",3},
+    {"3030569073","Cloud Vial","Consumables",2},
+    {"2863122826","Micro-Converter","Consumables",2},
+    {"8277901755","Honeysuckle","Consumables",1},
+    {"8277898895","Whirligig","Consumables",1},
+    {"2676671613","Night Bell","Consumables",3},
+    {"3027672238","Marshmallow Bee","Consumables",2},
+    {"4528640710","Box-O-Frogs","Consumables",2},
+    {"8058047989","Red Balloon","Consumables",2},
+    {"8058046728","Pink Balloon","Consumables",2},
+    {"8058049243","White Balloon","Consumables",2},
+    {"8058051899","Black Balloon","Consumables",3},
+    {"1471846464","Basic Egg","Eggs & rare drops",2},
+    {"1471848094","Silver Egg","Eggs & rare drops",3},
+    {"1471849394","Gold Egg","Eggs & rare drops",3},
+    {"1471850677","Diamond Egg","Eggs & rare drops",3},
+    {"4520739302","Mythic Egg","Eggs & rare drops",3},
+    {"2007771339","Star Egg","Eggs & rare drops",3},
+    {"1987253833","Gifted Silver Egg","Eggs & rare drops",3},
+    {"1987255318","Gifted Gold Egg","Eggs & rare drops",3},
+    {"1987257040","Gifted Diamond Egg","Eggs & rare drops",3},
+    {"6134473023","Gifted Mythic Egg","Eggs & rare drops",3},
+    {"3081760043","Plastic Egg","Eggs & rare drops",2},
+    {"2060626811","Ant Pass","Eggs & rare drops",2},
+    {"3036899811","Robo Pass","Eggs & rare drops",2},
+    {"13369738621","Broken Drive","Eggs & rare drops",2},
+    {"11782094454","Red Drive","Eggs & rare drops",3},
+    {"11782096305","Blue Drive","Eggs & rare drops",3},
+    {"11782092199","White Drive","Eggs & rare drops",3},
+    {"11782097887","Glitched Drive","Eggs & rare drops",3},
+    {"8277778300","Soft Wax","Planters & materials",2},
+    {"8277780065","Hard Wax","Planters & materials",2},
+    {"8277781666","Caustic Wax","Planters & materials",3},
+    {"8277783113","Swirled Wax","Planters & materials",3},
+    {"8310376128","Turpentine","Planters & materials",3},
+    {"8310368347","Paper Planter","Planters & materials",2},
+    {"8346910600","Ticket Planter","Planters & materials",3},
+    {"8310370747","Festive Planter","Planters & materials",3},
+    {"8284642158","Plastic Planter","Planters & materials",2},
+    {"8284643507","Candy Planter","Planters & materials",2},
+    {"8284644329","Red Clay Planter","Planters & materials",2},
+    {"8284645953","Blue Clay Planter","Planters & materials",2},
+    {"8284648621","Tacky Planter","Planters & materials",2},
+    {"8284650236","Pesticide Planter","Planters & materials",3},
+    {"8284652694","Heat-Treated Planter","Planters & materials",3},
+    {"8284655951","Hydroponic Planter","Planters & materials",3},
+    {"8284657454","Petal Planter","Planters & materials",3},
+    {"8310373847","Planter of Plenty","Planters & materials",3},
+    {"11715984593","Comforting Vial","Planters & materials",2},
+    {"11715985633","Invigorating Vial","Planters & materials",2},
+    {"11715986643","Satisfying Vial","Planters & materials",2},
+    {"11715987736","Motivating Vial","Planters & materials",2},
+    {"11715988800","Refreshing Vial","Planters & materials",2},
 }
-local token_catalog={
-    ["1629547638"]={"Token Link","Token Link"},
-    ["1472256444"]={"Baby Love","Baby Love"},
-    ["253828517"]={"Melody","Melody"},
-    ["1629649299"]={"Focus","Focus"},
-    ["65867881"]={"Haste","Haste"},
-    ["1442863423"]={"Blue Boost","Field boosts"},
-    ["1442859163"]={"Red Boost","Field boosts"},
-    ["2000457501"]={"Inspire","Inspire"},
-    ["177997841"]={"Bear Morph / Glob","Morphs"},
-    ["1472491940"]={"Bear Morph","Morphs"},
-    ["2499514197"]={"Honey Mark","Marks"},
-    ["2499540966"]={"Pollen Mark","Marks"},
-    ["1442725244"]={"Bomb","Bombs"},
-    ["1442764904"]={"Bomb+","Bombs"},
-    ["1671281844"]={"Beamstorm","Special abilities"},
-    ["8083436978"]={"Inflate Balloons","Special abilities"},
-    ["8083943936"]={"Surprise Party","Special abilities"},
-    ["4528414666"]={"Summon Frog","Special abilities"},
-    ["3582519526"]={"Tornado","Special abilities"},
-    ["4519523935"]={"Triangulate","Special abilities"},
-    ["4519549299"]={"Inferno","Special abilities"},
-    ["4889322534"]={"Fuzz Bombs","Special abilities"},
-    ["4889470194"]={"Pollen Haze","Special abilities"},
-    ["5877998606"]={"Mind Hack","Special abilities"},
-    ["5877939956"]={"Glitch / Smile","Special abilities"},
-    ["1839454544"]={"Gummy Storm","Special abilities"},
-    ["2319083910"]={"Impale","Special abilities"},
-    ["4528379338"]={"Mark Surge","Special abilities"},
-    ["3582501342"]={"Rain Call","Special abilities"},
-    ["8173559749"]={"Target Practice","Special abilities"},
-    ["1753904608"]={"Tabby Love","Special abilities"},
-    ["1104415222"]={"Scratch","Special abilities"},
-    ["2652424740"]={"Festive Blessing","Special abilities"},
-    ["2028574353"]={"Treat","Items"},
-    ["1952740625"]={"Strawberry","Items"},
-    ["2028453802"]={"Blueberry","Items"},
-    ["1952682401"]={"Sunflower Seed","Items"},
-    ["1952796032"]={"Pineapple","Items"},
-    ["1838129169"]={"Gumdrop","Items"},
-    ["3080529618"]={"Jelly Bean","Items"},
-    ["183390139"]={"Cog","Items"},
-    ["1472135114"]={"Honey","Honey"}
-}
+local token_catalog={}
+local token_priority={}
 local token_labels={[0]="Ignore",[1]="Normal",[2]="High",[3]="Critical"}
+local token_revision=0
+local token_unknown_count=0
+local token_unknown_default=1
+local function register_token(entry)
+    local id=entry[1]
+    token_catalog[id]=entry
+    token_priority[id]=entry[4]
+    for _,alias in ipairs(entry[5] or {}) do token_catalog[alias]=entry end
+end
+for _,entry in ipairs(token_entries) do register_token(entry) end
+local function token_decal(item)
+    local front=item:FindFirstChild("FrontDecal")
+    if front and front:IsA("Decal") and front.Texture~="" then return front end
+    return item:FindFirstChildWhichIsA("Decal",true)
+end
+local function token_asset(texture)
+    if type(texture)~="string" then return nil end
+    return texture:match("^rbxassetid://(%d+)$")
+        or texture:match("[?&]id=(%d+)")
+        or texture:match("^(%d+)$")
+end
+local function remember_token(decal)
+    local asset=decal and token_asset(decal.Texture)
+    if not asset or #asset>20 then return nil,asset end
+    local entry=token_catalog[asset]
+    if not entry and token_unknown_count<150 then
+        -- New or seasonal token artwork can appear without a catalog update.
+        -- Use the observed Roblox image ID, not a guessed name or image.
+        entry={asset,"Token #"..asset,"Discovered",token_unknown_default}
+        register_token(entry)
+        table.insert(token_entries,entry)
+        token_unknown_count+=1
+        token_revision+=1
+    end
+    if entry and not entry.texture then
+        entry.texture=decal.Texture
+        -- Match the actual observed image; the canonical ID is used until seen.
+    end
+    return entry,asset
+end
 local function token_rank(item,decal)
-    local asset=decal.Texture:match("rbxassetid://(%d+)")
-        or decal.Texture:match("[?&]id=(%d+)")
-        or decal.Texture:match("^(%d+)$")
-    local entry=asset and token_catalog[asset]
-    local name=entry and entry[1] or "Unknown token"
-    local family=entry and entry[2] or "Other"
-    local level=settings.token_priorities and (token_priority[family] or 1) or 1
+    local entry,asset=remember_token(decal)
+    local name=entry and entry[2] or "Unknown token"
+    local level=settings.token_priorities and
+        (entry and token_priority[entry[1]] or token_unknown_default) or 1
     return level,name,asset
 end
 local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground_y,current_token)
@@ -1541,7 +1672,7 @@ local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground
             if item.Name~="C" and item.Name~=player.Name then
                 named_for_other=Players:FindFirstChild(item.Name)~=nil
             end
-            local decal=item:FindFirstChildWhichIsA("Decal",true)
+            local decal=token_decal(item)
             local visible=decal and decal.Transparency<.75
             local distance=(item.Position-root.Position).Magnitude
             if visible and not other and not named_for_other and distance<=32 then
@@ -1655,7 +1786,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
         if settings.tokens and now>=next_token_scan and (not target_token or settings.token_priorities) then
             next_token_scan=now+.45
             if target_token then
-                local decal=target_token:FindFirstChildWhichIsA("Decal",true)
+                local decal=token_decal(target_token)
                 if decal then
                     target_level=token_rank(target_token,decal)
                 else
@@ -2588,31 +2719,122 @@ toggle(tokens,"Token priorities","token_priorities")
 local _,token_live=card(tokens,"Tokens: Idle",64)
 token_live.TextWrapped=true
 do
-    local order={"Token Link","Baby Love","Melody","Focus","Haste","Field boosts",
-        "Inspire","Morphs","Special abilities","Marks","Bombs","Items","Honey","Other"}
-    for _,family in ipairs(order) do
-        local frame,name=card(tokens,family,46)
-        name.Size=UDim2.new(1,-100,1,0)
-        name.TextSize=12
-        name.TextTruncate=Enum.TextTruncate.AtEnd
+    local layout=tokens:FindFirstChildOfClass("UIListLayout")
+    layout.SortOrder=Enum.SortOrder.LayoutOrder
+    local order=-100
+    for _,child in ipairs(tokens:GetChildren()) do
+        if child:IsA("GuiObject") then child.LayoutOrder=order;order+=1 end
+    end
+    local search=make("TextBox",tokens,{
+        LayoutOrder=-50,Size=UDim2.new(1,-6,0,38),
+        BackgroundColor3=colors.card,TextColor3=colors.text,
+        PlaceholderColor3=colors.muted,PlaceholderText="Search tokens",
+        Text="",ClearTextOnFocus=false,TextSize=13,Font=Enum.Font.GothamMedium
+    })
+    rounded(search,7)
+    local filter=make("TextButton",tokens,{
+        LayoutOrder=-49,Size=UDim2.new(1,-6,0,38),
+        BackgroundColor3=colors.card,TextColor3=colors.text,
+        Font=Enum.Font.GothamMedium,TextSize=12,Text="All tokens  v",
+        AutoButtonColor=false
+    })
+    rounded(filter,7)
+    local categories={"All tokens","Boosts","Bombs & marks","Bee abilities","Morphs",
+        "Resources","Consumables","Eggs & rare drops","Planters & materials","Discovered"}
+    local category_index=1
+    local rows={}
+    local rendered=0
+    local rendered_revision=-1
+    local function refresh_visibility()
+        local query=search.Text:lower()
+        local category=categories[category_index]
+        for _,row in ipairs(rows) do
+            local entry=row.entry
+            local matches=category=="All tokens" or entry[3]==category
+            local text_match=query=="" or entry[2]:lower():find(query,1,true)
+                or entry[1]:find(query,1,true)
+            row.frame.Visible=matches and not not text_match
+        end
+    end
+    local function append_row(entry,index)
+        local id,name,group=entry[1],entry[2],entry[3]
+        local frame,text=card(tokens,name,50)
+        frame.LayoutOrder=index
+        text.Position=UDim2.fromOffset(46,0)
+        text.Size=UDim2.new(1,-132,1,0)
+        text.TextSize=12
+        text.TextWrapped=true
+        text.TextTruncate=Enum.TextTruncate.AtEnd
+        local icon=make("ImageLabel",frame,{
+            Name="TokenIcon",Position=UDim2.new(0,8,.5,-16),
+            Size=UDim2.fromOffset(32,32),BackgroundTransparency=1,
+            Image="rbxassetid://"..id,ScaleType=Enum.ScaleType.Fit,
+            Active=false
+        })
+        local fallback=make("TextLabel",frame,{
+            Position=icon.Position,Size=icon.Size,BackgroundTransparency=1,
+            Text="?",Font=Enum.Font.Code,TextSize=17,TextColor3=colors.muted,
+            Active=false,Visible=not icon.IsLoaded
+        })
+        icon:GetPropertyChangedSignal("IsLoaded"):Connect(function()
+            fallback.Visible=not icon.IsLoaded
+        end)
         local button=make("TextButton",frame,{
-            Position=UDim2.new(1,-84,.5,-15),Size=UDim2.fromOffset(74,30),
+            Position=UDim2.new(1,-78,.5,-15),Size=UDim2.fromOffset(68,30),
             TextSize=11,Font=Enum.Font.GothamMedium,AutoButtonColor=false,
             TextColor3=colors.text,BackgroundColor3=colors.background
         })
         rounded(button,6)
         local function refresh()
-            local level=token_priority[family]
+            local level=token_priority[id] or 1
             button.Text=token_labels[level]
             button.BackgroundColor3=level>=2 and colors.accent or colors.background
             button.TextColor3=level>=2 and colors.background or colors.text
+            text.TextColor3=level==0 and colors.muted or colors.text
         end
         button.Activated:Connect(function()
-            token_priority[family]=(token_priority[family]+1)%4
+            token_priority[id]=((token_priority[id] or 1)+1)%4
             refresh()
         end)
         refresh()
+        rows[index]={entry=entry,frame=frame,icon=icon}
     end
+    local function update_rows()
+        for index=rendered+1,#token_entries do
+            append_row(token_entries[index],index)
+        end
+        rendered=#token_entries
+        rendered_revision=token_revision
+        refresh_visibility()
+    end
+    filter.Activated:Connect(function()
+        category_index=category_index%#categories+1
+        filter.Text=categories[category_index].."  v"
+        refresh_visibility()
+    end)
+    search:GetPropertyChangedSignal("Text"):Connect(refresh_visibility)
+    tokens:GetPropertyChangedSignal("Visible"):Connect(function()
+        if tokens.Visible and rendered_revision~=token_revision then update_rows() end
+    end)
+    -- Build only when this tab is opened. Discover newly replicated icons
+    -- without adding unrelated movement, requests, or executor asset calls.
+    task.spawn(function()
+        while session.active and gui.Parent do
+            if tokens.Visible and main.Visible then
+                local folder=workspace:FindFirstChild("Collectibles")
+                if folder then
+                    for _,item in ipairs(folder:GetChildren()) do
+                        if item:IsA("BasePart") then
+                            local decal=token_decal(item)
+                            if decal and decal.Transparency<.75 then remember_token(decal) end
+                        end
+                    end
+                end
+                if rendered_revision~=token_revision then update_rows() end
+            end
+            task.wait(1)
+        end
+    end)
 end
 toggle(quests,"Auto Quests (UI only)","quests")
 local terminate_settings=make("TextButton",options,{
