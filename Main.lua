@@ -19,7 +19,7 @@ local colors={
     disabled=Color3.fromRGB(212,212,216),
     border=Color3.fromRGB(218,218,221)
 }
-local settings={walking=false,field="Remake flower field",convert=false,tokens=false,quests=false}
+local settings={walking=false,farming=false,field="Remake flower field",convert=false,tokens=false,quests=false}
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -81,7 +81,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v1.8",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v1.9",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -250,6 +250,84 @@ local function navigate()
     end)
 end
 
+
+-- Farming uses ordinary equipped-tool activation; it does not invoke game remotes.
+local farm_generation=0
+local farm_status="Idle"
+local farm_attempts=0
+local function stop_farming()
+    farm_generation+=1
+    farm_status="Stopped"
+end
+local function get_gathering_tool(character, humanoid)
+    local tool=character:FindFirstChildOfClass("Tool")
+    if tool then return tool end
+    local backpack=player:FindFirstChildOfClass("Backpack")
+    local candidate=backpack and backpack:FindFirstChildOfClass("Tool")
+    if candidate then
+        humanoid:EquipTool(candidate)
+        return character:FindFirstChildOfClass("Tool")
+    end
+    return nil
+end
+local function start_farming()
+    stop_farming()
+    local farm_id=farm_generation
+    farm_attempts=0
+    task.spawn(function()
+        local character=player.Character or player.CharacterAdded:Wait()
+        if farm_id~=farm_generation then return end
+        local humanoid=character:FindFirstChildOfClass("Humanoid")
+        if not humanoid then farm_status="Humanoid unavailable"; return end
+
+        -- Navigate once, then operate the equipped collector tool.
+        farm_status="Walking to field"
+        navigate()
+        local deadline=os.clock()+35
+        while farm_id==farm_generation and os.clock()<deadline do
+            if navigation_status=="Destination reached" then break end
+            if navigation_status:find("missing") or navigation_status:find("unavailable")
+                or navigation_status:find("not supported") or navigation_status:find("No BaseParts")
+                or navigation_status:find("blocked") then
+                farm_status="Navigation failed: "..navigation_status
+                return
+            end
+            task.wait(.3)
+        end
+        if farm_id~=farm_generation then return end
+        if navigation_status~="Destination reached" then
+            farm_status="Could not reach field: "..navigation_status
+            return
+        end
+
+        while farm_id==farm_generation and settings.farming do
+            character=player.Character
+            humanoid=character and character:FindFirstChildOfClass("Humanoid")
+            if not humanoid or humanoid.Health<=0 then
+                farm_status="Character unavailable"
+                break
+            end
+            local tool=get_gathering_tool(character,humanoid)
+            if not tool then
+                farm_status="No Tool equipped; equip a collector"
+                break
+            end
+            local ok,err=pcall(function() tool:Activate() end)
+            if not ok then
+                farm_status="Activation error: "..tostring(err):sub(1,80)
+                break
+            end
+            farm_attempts+=1
+            farm_status="Activating "..tool.Name.." ("..farm_attempts..")"
+            task.wait(.55) -- avoid rapid activation; actual cooldown is game-specific
+            pcall(function() tool:Deactivate() end)
+        end
+        if farm_id==farm_generation and farm_status:find("Activating") then
+            farm_status="Stopped"
+        end
+    end)
+end
+
 local function toggle(parent,title,key,callback)
     local frame,text=card(parent,title)
     text.Size=UDim2.new(1,-76,1,0)
@@ -282,16 +360,20 @@ card(dashboard,"Pollen: not connected")
 local _,timer=card(dashboard,"Session: 00:00:00")
 local _,status=card(dashboard,"Navigation: Idle")
 card(dashboard,"Field: Remake flower field")
+local _,farm_status_label=card(dashboard,"Farming: Idle")
 toggle(farming,"Walk to nearest flower","walking",function(enabled)
     if enabled then navigate()
     else cancel_navigation(); navigation_status="Idle" end
+end)
+toggle(farming,"Auto Farm (activate collector)","farming",function(enabled)
+    if enabled then start_farming() else stop_farming() end
 end)
 toggle(farming,"Auto Convert (UI only)","convert")
 toggle(tokens,"Collect Tokens (UI only)","tokens")
 toggle(quests,"Auto Quests (UI only)","quests")
 card(options,"Project: ARIES")
 card(options,"Theme: Light Monochrome")
-card(options,"Mode: BSSR Studio test")
+card(options,"Mode: Field collector test")
 local launcher=make("TextButton",gui,{
     Position=UDim2.fromOffset(14,65),
     Size=UDim2.fromOffset(84,36),
@@ -328,6 +410,7 @@ local release=UIS.InputEnded:Connect(function(input)
 end)
 gui.Destroying:Connect(function()
     cancel_navigation()
+    stop_farming()
     movement:Disconnect()
     release:Disconnect()
 end)
@@ -339,6 +422,7 @@ task.spawn(function()
         timer.Text=string.format("Session: %02d:%02d:%02d",
             math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
         status.Text="Navigation: "..navigation_status
+        farm_status_label.Text="Farming: "..farm_status
         task.wait(.25)
     end
 end)
