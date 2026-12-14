@@ -6,8 +6,9 @@ local TweenService=game:GetService("TweenService")
 local UIS=game:GetService("UserInputService")
 local player=Players.LocalPlayer
 local pg=player:WaitForChild("PlayerGui")
-local previous=pg:FindFirstChild("AriesUI")
-if previous then previous:Destroy() end
+for _,previous in ipairs(pg:GetChildren()) do
+    if previous.Name=="AriesUI" then previous:Destroy() end
+end
 local colors={
     background=Color3.fromRGB(242,242,244),
     sidebar=Color3.fromRGB(229,229,232),
@@ -41,7 +42,7 @@ local function label(parent,value,size)
         Font=Enum.Font.GothamMedium
     })
 end
-local gui=make("ScreenGui",pg,{Name="AriesUI",ResetOnSpawn=false})
+local gui=make("ScreenGui",pg,{Name="AriesUI",ResetOnSpawn=false,DisplayOrder=100})
 local main=make("Frame",gui,{
     AnchorPoint=Vector2.new(.5,.5),
     Position=UDim2.fromScale(.5,.5),
@@ -80,7 +81,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v1.7",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v1.8",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
