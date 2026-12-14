@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v3.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v3.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -265,7 +265,7 @@ local function at_position(root,point,radius)
     return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=7
 end
 
-local function walk_segment(humanoid,root,point,current,timeout)
+local function walk_segment(humanoid,root,point,current,timeout,blocked)
     if not navigation_active(current,humanoid) then return false end
     if at_position(root,point,2.2) then return true end
     local finished,reached=false,false
@@ -281,6 +281,7 @@ local function walk_segment(humanoid,root,point,current,timeout)
             connection:Disconnect()
             return true
         end
+        if blocked and blocked() then break end
         if finished and not reached then break end
         if os.clock()-started>3 and (root.Position-start_position).Magnitude<.5 then break end
         task.wait(.1)
@@ -291,58 +292,179 @@ end
 
 local function follow_field_path(path,humanoid,root,destination,current)
     local waypoints=path:GetWaypoints()
+    local blocked_index
+    local connection=path.Blocked:Connect(function(index)
+        blocked_index=index
+    end)
+    local function finish(ok)
+        connection:Disconnect()
+        return ok
+    end
     navigation_detail="Path ready: "..#waypoints.." waypoints"
-    -- Same MoveTo/MoveToFinished movement mechanism used by hive walking.
     for index,waypoint in ipairs(waypoints) do
-        if not navigation_active(current,humanoid) then return false end
+        if not navigation_active(current,humanoid) then return finish(false) end
+        if blocked_index and blocked_index>=index then return finish(false) end
         if waypoint.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
         if not at_position(root,waypoint.Position,2.2) then
             navigation_status="Walking: "..math.floor((root.Position-destination).Magnitude).." studs"
-            navigation_detail="Waypoint "..index.."/"..#waypoints.." | speed "..math.floor(humanoid.WalkSpeed)
+            navigation_detail="Waypoint "..index.."/"..#waypoints
             local timeout=math.clamp((root.Position-waypoint.Position).Magnitude/math.max(humanoid.WalkSpeed,1)+4,4,8)
-            if not walk_segment(humanoid,root,waypoint.Position,current,timeout) then return false end
+            if not walk_segment(humanoid,root,waypoint.Position,current,timeout,function()
+                return blocked_index~=nil and blocked_index>=index
+            end) then return finish(false) end
         end
     end
-    return at_position(root,destination,5)
+    return finish(at_position(root,destination,5))
 end
 
--- If the navigation mesh cannot resolve a field, try ordinary walking
--- in short steps. Physical collisions and gates remain in effect.
+-- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
+-- No collision flags, gates, character speed, or positions are modified.
 local function approach_field(humanoid,root,cf,size,current)
-    local started=os.clock()
     local center=cf.Position
-    local max_height_difference=math.max(8,size.Y/2+5)
-    if math.abs(root.Position.Y-center.Y)>max_height_difference then
-        return false,"Field is on a different elevation"
+    local character=humanoid.Parent
+    local spacing=5
+    local height_limit=math.max(7,size.Y/2+4)
+    local function inside(p)
+        local q=cf:PointToObjectSpace(p)
+        return math.abs(q.X)<=math.max(2,size.X*.42)
+            and math.abs(q.Z)<=math.max(2,size.Z*.42)
+            and math.abs(q.Y)<=height_limit
     end
-    local function inside()
-        local p=cf:PointToObjectSpace(root.Position)
-        return math.abs(p.X)<=math.max(2,size.X*.43)
-            and math.abs(p.Z)<=math.max(2,size.Z*.43)
-            and math.abs(p.Y)<=max_height_difference
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances={character}
+    params.RespectCanCollide=true
+    params.CollisionGroup=root.CollisionGroup
+    local start_hit=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
+    if not start_hit or start_hit.Normal.Y<.5 then return false,"No floor below character" end
+    local root_height=math.clamp(root.Position.Y-start_hit.Position.Y,2,4.5)
+    local function floor_at(x,z,reference_y)
+        local hit=workspace:Raycast(Vector3.new(x,reference_y+3,z),Vector3.new(0,-6,0),params)
+        if not hit or hit.Normal.Y<.60 or math.abs(hit.Position.Y-reference_y)>2 then return nil end
+        return hit.Position
     end
-    local stalled=0
-    while navigation_active(current,humanoid) and os.clock()-started<20 do
-        if inside() then return true,"Inside field bounds" end
-        local before=root.Position
-        local flat=Vector3.new(center.X-before.X,0,center.Z-before.Z)
-        if flat.Magnitude<2 then break end
-        local point=before+flat.Unit*math.min(flat.Magnitude,18)
-        navigation_status="Walking toward field: "..math.floor(flat.Magnitude).." studs"
-        humanoid:MoveTo(point)
-        local deadline=os.clock()+2.8
-        repeat
+    local function clear_edge(from,to)
+        local middle=(from+to)/2
+        local mid_floor=floor_at(middle.X,middle.Z,middle.Y)
+        if not mid_floor then return false end
+        local offset=Vector3.new(0,2.9,0)
+        local delta=to-from
+        if delta.Magnitude<.1 then return true end
+        local hit=workspace:Blockcast(CFrame.new(from+offset),Vector3.new(3.4,3.6,3.4),delta,params)
+        if hit then return false end
+        -- Additional body-height rays guard against a cast starting in contact.
+        local horizontal=Vector3.new(delta.X,0,delta.Z)
+        if horizontal.Magnitude>.1 then
+            local side=Vector3.new(-horizontal.Z,0,horizontal.X).Unit*1.4
+            for _,shift in ipairs({Vector3.zero,side,-side}) do
+                if workspace:Raycast(from+Vector3.new(0,2.5,0)+shift,delta,params) then
+                    return false
+                end
+            end
+        end
+        return true
+    end
+    if inside(root.Position) then return true,"Already inside field" end
+    local started=os.clock()
+    local blocked_edges={}
+    local directions={{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}}
+    local origin=start_hit.Position
+    local function key(x,z,y)
+        return x..":"..z..":"..math.floor(y+.5)
+    end
+    local function heuristic(p)
+        local q=cf:PointToObjectSpace(p)
+        local dx=math.max(0,math.abs(q.X)-math.max(2,size.X*.42))
+        local dz=math.max(0,math.abs(q.Z)-math.max(2,size.Z*.42))
+        return math.sqrt(dx*dx+dz*dz)+math.max(0,math.abs(q.Y)-height_limit)
+    end
+    local function plan(start_floor)
+        local ix=math.floor((start_floor.X-origin.X)/spacing+.5)
+        local iz=math.floor((start_floor.Z-origin.Z)/spacing+.5)
+        local start_key=key(ix,iz,start_floor.Y)
+        local first={x=ix,z=iz,p=start_floor,g=0,f=heuristic(start_floor),id=start_key}
+        local open={first}
+        local best={[start_key]=first}
+        local closed={}
+        local expanded=0
+        local goal
+        local limit_x=math.abs(center.X-origin.X)+math.max(45,size.X/2+15)
+        local limit_z=math.abs(center.Z-origin.Z)+math.max(45,size.Z/2+15)
+        local deadline=os.clock()+10
+        while #open>0 and expanded<1200 and os.clock()<deadline do
+            if not navigation_active(current,humanoid) then return nil,"Cancelled" end
+            local index=1
+            for i=2,#open do if open[i].f<open[index].f then index=i end end
+            local node=open[index]
+            open[index]=open[#open]
+            open[#open]=nil
+            if best[node.id]==node and not closed[node.id] then
+                closed[node.id]=true
+                expanded+=1
+                if inside(node.p+Vector3.new(0,root_height,0)) then goal=node;break end
+                for _,direction in ipairs(directions) do
+                    local nx,nz=node.x+direction[1],node.z+direction[2]
+                    local x,z=origin.X+nx*spacing,origin.Z+nz*spacing
+                    if math.abs(x-origin.X)<=limit_x and math.abs(z-origin.Z)<=limit_z then
+                        local floor=floor_at(x,z,node.p.Y)
+                        if floor then
+                            local id=key(nx,nz,floor.Y)
+                            local cost=node.g+(floor-node.p).Magnitude
+                            local edge=node.id..">"..id
+                            if not closed[id] and (not best[id] or cost<best[id].g)
+                                and not blocked_edges[edge] and clear_edge(node.p,floor) then
+                                local next_node={x=nx,z=nz,p=floor,g=cost,f=cost+heuristic(floor),id=id,parent=node,edge=edge}
+                                best[id]=next_node
+                                table.insert(open,next_node)
+                            end
+                        end
+                    end
+                end
+                if expanded%24==0 then
+                    navigation_status="Finding detour ("..expanded.." nodes)"
+                    task.wait()
+                end
+            end
+        end
+        if not goal then return nil,"No clear ground detour ("..expanded.." nodes)" end
+        local route={}
+        while goal.parent do
+            table.insert(route,1,goal)
+            goal=goal.parent
+        end
+        return route
+    end
+    for attempt=1,3 do
+        if not navigation_active(current,humanoid) or os.clock()-started>55 then break end
+        local floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
+        if not floor then return false,"Floor unavailable" end
+        local route,reason=plan(floor.Position)
+        if not route then return false,reason end
+        local failed=false
+        for index,node in ipairs(route) do
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            if inside() then return true,"Inside field bounds" end
-            if (Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(point.X,0,point.Z)).Magnitude<3 then break end
-            task.wait(.12)
-        until os.clock()>=deadline
-        local after=root.Position
-        local progress=flat.Magnitude-Vector3.new(center.X-after.X,0,center.Z-after.Z).Magnitude
-        if progress<.8 then stalled+=1 else stalled=0 end
-        if stalled>=2 then return false,"Direct approach obstructed" end
+            if os.clock()-started>55 then return false,"Detour timed out" end
+            local actual_floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
+            if not actual_floor or not clear_edge(actual_floor.Position,node.p) then
+                blocked_edges[node.edge]=true
+                failed=true
+                break
+            end
+            navigation_status="Following detour "..index.."/"..#route
+            local target=node.p+Vector3.new(0,root_height,0)
+            if not walk_segment(humanoid,root,target,current,4) then
+                blocked_edges[node.edge]=true
+                failed=true
+                break
+            end
+            if inside(root.Position) then return true,"Field reached by clear detour" end
+        end
+        if not failed and inside(root.Position) then return true,"Field reached by clear detour" end
+        if not navigation_active(current,humanoid) then return false,"Cancelled" end
+        humanoid:MoveTo(root.Position)
+        navigation_status="Detour blocked; replanning"
     end
-    return inside(),"Direct approach timed out"
+    return false,"No collision-free detour found"
 end
 
 local function navigate()
@@ -388,8 +510,8 @@ local function navigate()
                     return
                 end
                 attempts+=1
-                if attempts>12 then break end
-                navigation_status="Planning route "..attempts.."/"..math.min(#points,12)
+                if attempts>8 then break end
+                navigation_status="Planning route "..attempts.."/"..math.min(#points,8)
                 local path=PathfindingService:CreatePath({
                     AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4
                 })
@@ -414,7 +536,7 @@ local function navigate()
                 task.wait(.12)
             end
             if navigation_active(current,humanoid) then
-                navigation_detail=info.."\nPath: "..last_reason.." | Trying normal walking"
+                navigation_detail=info.."\nPath: "..last_reason.." | Searching collision-free detour"
                 local reached,reason=approach_field(humanoid,root,cf,size,current)
                 if not navigation_active(current,humanoid) then return end
                 humanoid:MoveTo(root.Position)
@@ -463,7 +585,7 @@ local function start_farming()
         -- Navigate once, then operate the equipped collector tool.
         farm_status="Walking to field"
         navigate()
-        local deadline=os.clock()+35
+        local deadline=os.clock()+110
         while farm_id==farm_generation and session.active and os.clock()<deadline do
             if navigation_status=="Destination reached" then break end
             if navigation_status:find("missing") or navigation_status:find("unavailable")
