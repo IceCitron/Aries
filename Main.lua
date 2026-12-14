@@ -1,6 +1,5 @@
--- Luau | Main.lua | Roblox Studio LocalScript | BSSR remake test
--- Put this source in StarterPlayerScripts; requires Workspace.Zones.Flowers.
-if not game:GetService("RunService"):IsStudio() then return end
+-- Luau | Main.lua | Roblox client | BSSR remake navigation prototype
+-- Requires Workspace.Zones.Flowers; map compatibility outside the remake is unverified.
 local Players=game:GetService("Players")
 local PathfindingService=game:GetService("PathfindingService")
 local TweenService=game:GetService("TweenService")
