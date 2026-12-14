@@ -112,7 +112,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.8",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.9",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1217,9 +1217,8 @@ local farm_running=false
 local farm_tool=nil
 local dig_status="Idle"
 local dig_method="Not started"
-local dig_mode="Auto"
-local dig_modes={"Auto","Collector position","Collector click","ToolCollect","Tool activation","Manual baseline"}
-local dig_inventory="Not scanned"
+local dig_inventory="Touch input not tested"
+local touch_hold=nil
 local dig_attempts=0
 local dig_generation=0
 local token_status="Idle"
@@ -1250,7 +1249,20 @@ local function backpack_stats()
     if capacity and capacity<=0 then capacity=nil end
     return pollen,capacity,read_stat("Honey")
 end
+local function release_touch()
+    local hold=touch_hold
+    if not hold then return end
+    touch_hold=nil
+    if hold.connection then hold.connection:Disconnect() end
+    local ok,err=pcall(function()
+        hold.service:SendTouchEvent(hold.id,Enum.UserInputState.End.Value,hold.x,hold.y)
+    end)
+    if not ok then
+        dig_inventory="Touch release failed: "..tostring(err):sub(1,120)
+    end
+end
 local function release_collector()
+    release_touch()
     if farm_tool then
         local tool=farm_tool
         farm_tool=nil
@@ -1270,149 +1282,136 @@ end
 local function farm_active(id)
     return session.active and farm_running and settings.farming and id==farm_generation
 end
-local function get_gathering_tool(character,humanoid)
-    local tool=character:FindFirstChildOfClass("Tool")
-    if tool then return tool end
-    local bag=player:FindFirstChildOfClass("Backpack")
-    local candidate=bag and bag:FindFirstChildOfClass("Tool")
-    if candidate then
-        humanoid:EquipTool(candidate)
-        return character:FindFirstChildOfClass("Tool")
-    end
-    return nil
-end
--- BSS may expose the collector through a game-specific collection event
--- rather than a standard Roblox Tool instance.
-local function collector_interfaces(character)
-    local tool=character:FindFirstChildWhichIsA("Tool",true)
-    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-    local collect=events and events:FindFirstChild("ToolCollect")
-    local click=tool and tool:FindFirstChild("ClickEvent",true)
-    if not (click and click:IsA("RemoteEvent")) then
-        click=nil
-        for _,object in ipairs(character:GetDescendants()) do
-            if object:IsA("RemoteEvent") and object.Name=="ClickEvent" then
-                if click then click=nil;break end
-                click=object
+-- A stationary touch is held through the normal game input path.
+-- No guessed collection remotes or repeated collector activation.
+local function open_touch_point()
+    local camera=workspace.CurrentCamera
+    if not camera then return nil,nil,"Camera unavailable" end
+    local viewport=camera.ViewportSize
+    if viewport.X<100 or viewport.Y<100 then return nil,nil,"Viewport unavailable" end
+    local candidates={{.56,.57},{.48,.56},{.64,.53},{.43,.48},{.56,.42}}
+    for _,fraction in ipairs(candidates) do
+        local x=math.floor(viewport.X*fraction[1])
+        local y=math.floor(viewport.Y*fraction[2])
+        local ok,objects=pcall(function() return pg:GetGuiObjectsAtPosition(x,y) end)
+        if ok then
+            local blocked=false
+            for _,object in ipairs(objects) do
+                if object:IsA("GuiButton") or object:IsA("TextBox") or object.Active
+                    or object.BackgroundTransparency<.95 then
+                    blocked=true
+                    break
+                end
             end
+            if not blocked then return x,y end
         end
     end
-    return tool,click,collect
-end
-
-local function scan_dig_interfaces()
-    local character=player.Character
-    if not character then return "Character unavailable" end
-    local tool,click,collect=collector_interfaces(character)
-    local names={}
-    for _,child in ipairs(character:GetChildren()) do
-        if child:IsA("Model") or child:IsA("Tool") then
-            table.insert(names,child.Name.." ["..child.ClassName.."]")
-        end
-    end
-    local summary="Tool: "..(tool and tool.Name or "none")..
-        "\nClickEvent: "..(click and click:GetFullName() or "none")..
-        "\nToolCollect: "..(collect and collect.ClassName or "missing")..
-        "\nCharacter models: "..(#names>0 and table.concat(names,", ") or "none")
-    return summary
+    return nil,nil,"No clear game-world touch point"
 end
 
 local function dig_once(character,humanoid)
     if not character or character~=player.Character or humanoid.Health<=0 then
-        return false,"Character unavailable",nil
+        release_touch()
+        return false,"Character unavailable",false
     end
-    local tool,click,collect=collector_interfaces(character)
-    local root=character:FindFirstChild("HumanoidRootPart")
-    local mode=dig_mode
-    -- A successful FireServer call is only a submission, not confirmation.
-    -- Prefer a collector-specific interface when one actually exists.
-    if mode=="Auto" or mode=="Manual baseline" then
-        if click and root then mode="Collector position"
-        elseif collect and collect:IsA("RemoteEvent") then mode="ToolCollect"
-        elseif tool then mode="Tool activation"
-        else return false,"No supported collector interface found",nil end
+    if main.Visible then
+        release_touch()
+        return false,"Minimize Aries to resume touch hold",false
     end
-    if mode=="Collector position" or mode=="Collector click" then
-        if not click or not root then return false,"Collector ClickEvent unavailable",nil end
-        local ok,err=pcall(function()
-            if mode=="Collector position" then click:FireServer(root.Position)
-            else click:FireServer() end
-        end)
-        if ok then return true,mode.." (request sent)",nil end
-        return false,tostring(err):sub(1,100),nil
-    elseif mode=="ToolCollect" then
-        if not collect or not collect:IsA("RemoteEvent") then
-            return false,"ToolCollect unavailable or not a RemoteEvent",nil
+    if touch_hold and touch_hold.character~=character then release_touch() end
+    if touch_hold then
+        local hold=touch_hold
+        local detail=hold.observed and
+            (hold.processed and "Touch received by UI" or "Game-world touch observed")
+            or "Touch sent; no matching input observed"
+        dig_inventory=detail.." | "..hold.x..", "..hold.y
+        return true,detail,false
+    end
+    local x,y,why=open_touch_point()
+    if not x then dig_inventory=why;return false,why,false end
+    local got,service=pcall(function() return game:GetService("VirtualInputManager") end)
+    if not got or not service then
+        dig_inventory="VirtualInputManager unavailable"
+        return false,dig_inventory,false
+    end
+    local hold={service=service,id=1,x=x,y=y,character=character,observed=false}
+    hold.connection=UIS.InputBegan:Connect(function(input,processed)
+        if input.UserInputType==Enum.UserInputType.Touch and
+            (Vector2.new(input.Position.X,input.Position.Y)-Vector2.new(x,y)).Magnitude<=45 then
+            hold.observed=true
+            hold.processed=processed
         end
-        local ok,err=pcall(function() collect:FireServer() end)
-        if ok then return true,"ToolCollect (request sent)",nil end
-        return false,tostring(err):sub(1,100),nil
-    elseif mode=="Tool activation" then
-        if not tool then return false,"No Roblox Tool equipped",nil end
-        local ok,err=pcall(function() tool:Activate() end)
-        if ok then return true,tool.Name.." (activation attempted)",tool end
-        return false,tostring(err):sub(1,100),nil
+    end)
+    touch_hold=hold
+    local ok,err=pcall(function()
+        service:SendTouchEvent(hold.id,Enum.UserInputState.Begin.Value,x,y)
+    end)
+    if not ok then
+        hold.connection:Disconnect()
+        touch_hold=nil
+        dig_inventory="Touch API error: "..tostring(err):sub(1,140)
+        return false,dig_inventory,false
     end
-    return false,"Unknown digging method",nil
+    dig_inventory="Touch down sent | "..x..", "..y.." | Waiting for input observation"
+    return true,"Holding touch",true
 end
+
 local function stop_dig_test()
     dig_generation+=1
+    if settings.dig_test then release_touch() end
     settings.dig_test=false
     if dig_status~="Idle" then dig_status="Stopped" end
 end
+
 local function start_dig_test()
     if not session.active then return end
     stop_farming()
     stop_hive_claim()
     cancel_navigation()
+    release_touch()
     dig_generation+=1
     local id=dig_generation
     dig_attempts=0
-    dig_method="Detecting collector"
-    dig_status="Starting stationary dig test"
-    dig_inventory=scan_dig_interfaces()
+    dig_method="Touch hold"
+    dig_status="Starting stationary touch test"
+    dig_inventory="Waiting for touch API"
     local initial_pollen=backpack_stats()
-    local started=os.clock()
-    local method_at_start=dig_mode
+    local reopen=main.Visible
+    main.Visible=false
     task.spawn(function()
-        while session.active and settings.dig_test and id==dig_generation do
-            local character=player.Character
-            local humanoid=character and character:FindFirstChildOfClass("Humanoid")
-            if not humanoid or humanoid.Health<=0 then
-                dig_status="Waiting for character"
-                task.wait(.75)
-            elseif method_at_start=="Manual baseline" then
-                local pollen=backpack_stats()
-                dig_status="Manual baseline: hold on the game world (no scripted digging)"
-                if pollen~=nil and initial_pollen~=nil then
-                    dig_status=dig_status.." | Pollen change: "..string.format("%+.0f",pollen-initial_pollen)
-                else dig_status=dig_status.." | Pollen stat unavailable" end
-                task.wait(.3)
-            else
-                local ok,method,tool=dig_once(character,humanoid)
-                dig_method=method
-                if ok then
-                    dig_attempts+=1
-                    dig_status=method.." | Attempts: "..dig_attempts
+        task.wait(.4)
+        local started=os.clock()
+        local ok,err=pcall(function()
+            while session.active and settings.dig_test and id==dig_generation and os.clock()-started<12 do
+                local character=player.Character
+                local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+                if not humanoid or humanoid.Health<=0 then
+                    release_touch()
+                    dig_status="Waiting for character"
+                else
+                    local held,method,new_hold=dig_once(character,humanoid)
+                    dig_method=method
+                    if new_hold then dig_attempts+=1 end
+                    dig_status=method.." | Holds: "..dig_attempts
                     local pollen=backpack_stats()
                     if pollen~=nil and initial_pollen~=nil then
                         dig_status=dig_status.." | Pollen change: "..string.format("%+.0f",pollen-initial_pollen)
+                    else
+                        dig_status=dig_status.." | Pollen stat unavailable"
                     end
-                else
-                    dig_status=method
+                    if not held and not main.Visible then break end
                 end
-                task.wait(.15)
-                if tool then pcall(function() tool:Deactivate() end) end
-                task.wait(.40)
+                task.wait(.25)
             end
-            if id==dig_generation and settings.dig_test and os.clock()-started>=12 then
-                settings.dig_test=false
-                dig_status="Finished | "..dig_status
-                break
-            end
-        end
+        end)
+        if id~=dig_generation then return end
+        release_touch()
+        settings.dig_test=false
+        dig_status=ok and ("Finished | "..dig_status) or ("Touch test error: "..tostring(err):sub(1,120))
+        if session.active and reopen then main.Visible=true end
     end)
 end
+
 local function wait_farm_navigation(id,nav_id,timeout)
     if not nav_id then return false,"Navigation unavailable" end
     local deadline=os.clock()+timeout
@@ -1533,7 +1532,6 @@ local function gather_field(id,field_name,character,humanoid,root,target)
     local target_deadline=0
     local next_token_scan=0
     local next_swing=0
-    local deactivate_at=0
     local last_gain=os.clock()
     local last_pollen,_,last_honey=backpack_stats()
     local next_status=0
@@ -1552,18 +1550,12 @@ local function gather_field(id,field_name,character,humanoid,root,target)
         end
         last_pollen,last_honey=pollen,honey
 
-        if farm_tool and now>=deactivate_at then release_collector() end
+        if main.Visible then release_touch() end
         if now>=next_swing then
-            local ok,method,tool=dig_once(character,humanoid)
+            local ok,method,new_hold=dig_once(character,humanoid)
             dig_method=method
-            if ok then
-                farm_tool=tool
-                farm_attempts+=1
-                deactivate_at=now+.12
-                next_swing=now+.55
-            else
-                next_swing=now+1
-            end
+            if new_hold then farm_attempts+=1 end
+            next_swing=now+(ok and .25 or 1)
         end
 
         if target_token and (not target_token.Parent or not settings.tokens) then
@@ -1627,7 +1619,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
         if now>=next_status then
             next_status=now+.5
             local prefix=target_token and "Walking to token" or (target_point and "Digging + roaming" or "Digging in place")
-            farm_status=prefix.." | "..field_name.." | "..farm_attempts.." attempts | "..dig_method
+            farm_status=prefix.." | "..field_name.." | "..farm_attempts.." holds | "..dig_method
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
             if now-last_gain>18 and pollen~=nil then farm_status=farm_status.." | No stat gain detected" end
         end
@@ -1649,6 +1641,7 @@ local function start_farming()
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
     dig_method="Detecting collector"
     farm_status="Starting "..field_name
+    main.Visible=false
     task.spawn(function()
         local ok,err=pcall(function()
             local recovery=0
@@ -2120,22 +2113,9 @@ local config=new_page("Config")
 toggle(config,"Digging test","dig_test",function(enabled)
     if enabled then start_dig_test() else stop_dig_test() end
 end)
-local mode_button=make("TextButton",config,{
-    Size=UDim2.new(1,-6,0,48),BackgroundColor3=colors.card,
-    TextColor3=colors.text,TextSize=13,Font=Enum.Font.GothamMedium,
-    Text="Dig method: "..dig_mode,TextWrapped=true
-})
-rounded(mode_button,8)
-mode_button.Activated:Connect(function()
-    if settings.dig_test then stop_dig_test() end
-    local index=table.find(dig_modes,dig_mode) or 1
-    dig_mode=dig_modes[index%#dig_modes+1]
-    mode_button.Text="Dig method: "..dig_mode
-    dig_status="Ready; enable Digging test"
-end)
 local _,dig_live=card(config,"Dig test: Idle",108)
 dig_live.TextWrapped=true
-local _,dig_scan_live=card(config,"Collector scan: Not scanned",156)
+local _,dig_scan_live=card(config,"Touch input not tested",108)
 dig_scan_live.TextWrapped=true
 dig_scan_live.TextSize=11
 local _,honey_label=card(dashboard,"Honey: reading stats")
@@ -2388,7 +2368,10 @@ local launcher=make("TextButton",gui,{
     TextColor3=colors.background
 })
 rounded(launcher)
-launcher.Activated:Connect(function() main.Visible=not main.Visible end)
+launcher.Activated:Connect(function()
+    main.Visible=not main.Visible
+    if main.Visible then release_touch() end
+end)
 close.Activated:Connect(function() main.Visible=false end)
 local dragging,origin,starting
 header.InputBegan:Connect(function(input)
@@ -2414,6 +2397,7 @@ local release=UIS.InputEnded:Connect(function(input)
     if input==dragging then dragging=nil end
 end)
 gui.Destroying:Connect(function()
+    release_touch()
     stop_dig_test()
     cancel_navigation()
     stop_farming()
@@ -2445,7 +2429,7 @@ task.spawn(function()
         if settings.dig_test then
             farm_status_label.Text="Dig test: "..dig_status
         end
-        cycle_label.Text="Farm cycles: "..farm_cycles.." | Swings: "..farm_attempts
+        cycle_label.Text="Farm cycles: "..farm_cycles.." | Touch holds: "..farm_attempts
         token_live.Text="Tokens: "..token_status.." | Visits: "..farm_token_visits
         for _,sync in pairs(toggle_views) do sync() end
         task.wait(.25)
