@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.7",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.8",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -414,6 +414,7 @@ local function stop_aries()
     stop_farming()
     cancel_navigation()
     stop_hive_claim()
+    cancel_selection()
 
     local character=player.Character
     local active_tool=character and character:FindFirstChildOfClass("Tool")
@@ -452,14 +453,17 @@ local function stop_hive_claim()
     hive_generation+=1
     hive_status="Stopped"
 end
-local selected_hive_index=1
-local hive_candidates={}
+-- Hive selection is manual on mobile: the original BSS contains six
+-- hive stations, but naming-based part scans can count several per station.
+local selected_hive=nil
+local selecting_hive=false
+local selection_connection=nil
 local function hive_claimed(part)
     local node=part
-    for _=1,4 do
+    for _=1,5 do
         if not node or node==workspace then break end
-        for _,attr in ipairs({"Claimed","Occupied","IsClaimed"}) do
-            if node:GetAttribute(attr)==true then return true end
+        for _,attribute in ipairs({"Claimed","Occupied","IsClaimed"}) do
+            if node:GetAttribute(attribute)==true then return true end
         end
         for _,key in ipairs({"Owner","ClaimedBy","OwnerName"}) do
             local owner=node:FindFirstChild(key)
@@ -473,53 +477,55 @@ local function hive_claimed(part)
     end
     return false
 end
-local function refresh_hive_candidates()
-    local found,seen={},{}
-    for _,item in ipairs(workspace:GetDescendants()) do
-        if item:IsA("BasePart") then
-            local name=item.Name:lower()
-            local parent=item.Parent
-            local p_name=parent and parent.Name:lower() or ""
-            local grand=parent and parent.Parent
-            local g_name=grand and grand.Name:lower() or ""
-            local ancestry=p_name.." "..g_name
-            local inside_hives=ancestry:find("hive") or ancestry:find("honeycomb")
-            local is_pad=name:find("claim") or name:find("pad")
-                or name:find("platform") or name:find("base")
-            -- Prefer claim platforms rather than the nearest entire honeycomb.
-            if (inside_hives and is_pad) or name:find("hiveclaim")
-                or name:find("claimhive") then
-                local key=math.floor(item.Position.X/8)..":"..math.floor(item.Position.Z/8)
-                if not seen[key] and not hive_claimed(item) then
-                    seen[key]=true
-                    table.insert(found,item)
-                end
-            end
-        end
+local function select_hive_from_screen(screen_position)
+    local camera=workspace.CurrentCamera
+    if not camera then return nil,"Camera unavailable" end
+    local ray=camera:ViewportPointToRay(screen_position.X,screen_position.Y)
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    local character=player.Character
+    params.FilterDescendantsInstances=character and {character} or {}
+    local hit=workspace:Raycast(ray.Origin,ray.Direction*750,params)
+    if not hit then return nil,"Nothing selected" end
+    local target=hit.Instance
+    local context=""
+    local node=target
+    for _=1,5 do
+        if not node or node==workspace then break end
+        context=context.." "..node.Name:lower()
+        node=node.Parent
     end
-    table.sort(found,function(left,right)
-        if math.abs(left.Position.X-right.Position.X)>4 then
-            return left.Position.X<right.Position.X
-        end
-        return left.Position.Z<right.Position.Z
-    end)
-    hive_candidates=found
-    if selected_hive_index>#found then selected_hive_index=1 end
-    return #found
+    if not (context:find("hive") or context:find("claim") or
+        context:find("honeycomb")) then
+        return nil,"Tap the hive claim platform, not the ground"
+    end
+    if hive_claimed(target) then
+        return nil,"This hive is already marked occupied"
+    end
+    return target
 end
 local function selected_hive_target()
-    refresh_hive_candidates()
-    local target=hive_candidates[selected_hive_index]
-    if not target then return nil,nil,"No claim pads detected" end
-    local prompt
-    for _,child in ipairs(target:GetDescendants()) do
-        if child:IsA("ProximityPrompt") and child.Enabled
-            and child.ActionText:lower():find("claim") then
-            prompt=child
-            break
-        end
+    if not selected_hive or not selected_hive.Parent then
+        return nil,nil,"Select a hive by tapping its claim pad"
     end
-    return target,prompt
+    if hive_claimed(selected_hive) then
+        return nil,nil,"Selected hive is marked occupied"
+    end
+    local prompt
+    local node=selected_hive
+    for _=1,3 do
+        if not node then break end
+        for _,item in ipairs(node:GetDescendants()) do
+            if item:IsA("ProximityPrompt") and item.Enabled and
+                item.ActionText:lower():find("claim") then
+                prompt=item
+                break
+            end
+        end
+        if prompt then break end
+        node=node.Parent
+    end
+    return selected_hive,prompt
 end
 
 local function find_visible_claim_button()
@@ -756,41 +762,40 @@ local hive_selector=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,42),
     BackgroundColor3=colors.card,
     TextColor3=colors.text,
-    Text="SELECT HIVE",
+    Text="PICK HIVE (TAP PLATFORM)",
     Font=Enum.Font.GothamMedium,
     TextSize=12,
     TextWrapped=true
 })
 rounded(hive_selector,8)
-local function update_hive_selector()
-    local count=refresh_hive_candidates()
-    if count==0 then
-        hive_selector.Text="NO CLAIM PADS DETECTED"
-        hive_status="No claim pads detected; map structure unknown"
-    else
-        local target=hive_candidates[selected_hive_index]
-        hive_selector.Text="HIVE "..selected_hive_index.." / "..count..
-            "  ›  ("..math.floor(target.Position.X)..", "..math.floor(target.Position.Z)..")"
-        hive_status="Selected hive "..selected_hive_index.." (occupancy not fully verified)"
+local function cancel_selection()
+    selecting_hive=false
+    if selection_connection then
+        selection_connection:Disconnect()
+        selection_connection=nil
     end
 end
 hive_selector.Activated:Connect(function()
-    local count=refresh_hive_candidates()
-    if count>0 then selected_hive_index=selected_hive_index%count+1 end
-    update_hive_selector()
+    cancel_selection()
+    selecting_hive=true
+    main.Visible=false
+    hive_status="Tap an unclaimed hive claim platform in the game"
+    selection_connection=UIS.TouchTapInWorld:Connect(function(touch_positions,processed)
+        if not selecting_hive or processed or not session.active then return end
+        local position=touch_positions and touch_positions[1]
+        if not position then return end
+        cancel_selection()
+        local target,error_message=select_hive_from_screen(position)
+        main.Visible=true
+        if target then
+            selected_hive=target
+            hive_selector.Text="SELECTED: "..target.Name.."  (TAP TO CHANGE)"
+            hive_status="Hive pad selected; occupancy not fully verified"
+        else
+            hive_status=error_message or "Hive selection failed"
+        end
+    end)
 end)
-local refresh_hives_button=make("TextButton",hives,{
-    Size=UDim2.new(1,-6,0,34),
-    BackgroundColor3=colors.disabled,
-    TextColor3=colors.text,
-    Text="REFRESH HIVE LIST",
-    Font=Enum.Font.GothamMedium,
-    TextSize=12
-})
-rounded(refresh_hives_button,8)
-refresh_hives_button.Activated:Connect(update_hive_selector)
-update_hive_selector()
-
 local claim_button=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,42),
     BackgroundColor3=colors.accent,
@@ -819,7 +824,7 @@ stop_claim_button.Activated:Connect(function()
     local root=character and character:FindFirstChild("HumanoidRootPart")
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end)
-card(hives,"Only claim when game shows Claim Hive")
+card(hives,"Mobile: tap a free hive pad to select it")
 toggle(farming,"Auto Convert (UI only)","convert")
 toggle(tokens,"Collect Tokens (UI only)","tokens")
 toggle(quests,"Auto Quests (UI only)","quests")
@@ -874,6 +879,7 @@ gui.Destroying:Connect(function()
     cancel_navigation()
     stop_farming()
     stop_hive_claim()
+    cancel_selection()
     movement:Disconnect()
     release:Disconnect()
 end)
