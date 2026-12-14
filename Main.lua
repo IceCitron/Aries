@@ -38,7 +38,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",quests=false}
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -108,7 +108,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"v5.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v5.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1461,6 +1461,228 @@ local function make_farm_pattern(cf,size,params,root_height,ground_y)
     end
     return points
 end
+-- Farm region and sprinkler lifecycle. Coordinates are local to the
+-- actual FlowerZone, so rotated fields and unequal sides work naturally.
+local farm_region={}
+do
+    local names={"NW","NE","SW","SE"}
+    local offsets={{-1,-1},{1,-1},{-1,1},{1,1}}
+    local sprinkler_counts={
+        ["Basic Sprinkler"]=1,["Silver Soakers"]=2,["Golden Gushers"]=3,
+        ["Diamond Drenchers"]=4,["The Supreme Saturator"]=1
+    }
+    local function horizontal(a,b)
+        return Vector2.new(a.X-b.X,a.Z-b.Z).Magnitude
+    end
+    local function active(id,character,humanoid,root)
+        return farm_active(id) and player.Character==character and root.Parent~=nil and humanoid.Health>0
+    end
+    local function walk(id,character,humanoid,root,point,full_cf,full_size,params)
+        if not active(id,character,humanoid,root) or not inside_farm(full_cf,full_size,point,1) then return false end
+        local function near()
+            return horizontal(root.Position,point)<=2 and math.abs(root.Position.Y-point.Y)<=3
+        end
+        if near() then return true end
+        if not clear_farm_walk(root,point,params) then return false end
+        local deadline=os.clock()+math.clamp(horizontal(root.Position,point)/math.max(humanoid.WalkSpeed,1)+3,4,12)
+        humanoid:MoveTo(point)
+        while active(id,character,humanoid,root) and os.clock()<deadline do
+            if not inside_farm(full_cf,full_size,root.Position,0) then break end
+            if near() then humanoid:MoveTo(root.Position);return true end
+            task.wait(.1)
+        end
+        if active(id,character,humanoid,root) then humanoid:MoveTo(root.Position) end
+        return false
+    end
+    local function bounds(cf,size,q)
+        if q==0 then return cf,size end
+        local offset=offsets[q]
+        return cf*CFrame.new(offset[1]*size.X*.25,0,offset[2]*size.Z*.25),
+            Vector3.new(size.X*.5,size.Y,size.Z*.5)
+    end
+    local function center_point(cf,size,root,params,root_height,ground_y)
+        local best,best_distance
+        for _,offset in ipairs({{0,0},{-.23,0},{.23,0},{0,-.23},{0,.23},{-.23,-.23},{.23,.23},{-.23,.23},{.23,-.23}}) do
+            local sample=cf:PointToWorldSpace(Vector3.new(offset[1]*size.X,0,offset[2]*size.Z))
+            local p=farm_floor(cf,size,sample,params,root_height,ground_y)
+            if p and clear_farm_walk(root,p,params) then
+                local d=horizontal(root.Position,p)
+                if not best_distance or d<best_distance then best,best_distance=p,d end
+            end
+        end
+        return best,best_distance
+    end
+    local function equipped()
+        if settings.sprinkler_type~="Auto" then return settings.sprinkler_type end
+        local name=player:GetAttribute("EquippedSprinkler")
+        if sprinkler_counts[name] then return name end
+        for _,folder in ipairs({player,player:FindFirstChild("CoreStats") or player,player:FindFirstChild("Stats") or player}) do
+            for _,key in ipairs({"EquippedSprinkler","Sprinkler"}) do
+                local value=folder:FindFirstChild(key)
+                if value and value:IsA("StringValue") and sprinkler_counts[value.Value] then return value.Value end
+            end
+        end
+        return nil
+    end
+    local function owner_state(object)
+        for _,key in ipairs({"Owner","Player","OwnerUserId","UserId"}) do
+            local v=object:GetAttribute(key)
+            local child=object:FindFirstChild(key)
+            if v==nil and child and child:IsA("ValueBase") then v=child.Value end
+            if v~=nil and v~="" and v~=0 then
+                if v==player or v==player.Name or v==player.UserId or v==tostring(player.UserId) then return true end
+                return false
+            end
+        end
+        return nil
+    end
+    local function gadgets()
+        local results={}
+        local folder=workspace:FindFirstChild("Gadgets")
+        if not folder then return results end
+        for _,obj in ipairs(folder:GetChildren()) do
+            if sprinkler_counts[obj.Name] then
+                local base=obj:FindFirstChild("Base",true)
+                local point
+                if base and base:IsA("BasePart") then point=base.Position
+                elseif obj:IsA("Model") then point=obj:GetPivot().Position
+                elseif obj:IsA("BasePart") then point=obj.Position end
+                if point then results[obj]={pos=point,kind=obj.Name,owner=owner_state(obj)} end
+            end
+        end
+        return results
+    end
+    local function positions(cf,size,count,params,root_height,ground_y)
+        local patterns={
+            [1]={{0,0}},
+            [2]={{-.30,-.30},{.30,.30}},
+            [3]={{-.30,-.30},{.30,-.30},{0,.30}},
+            [4]={{-.30,-.30},{.30,-.30},{.30,.30},{-.30,.30}}
+        }
+        local result={}
+        for _,pair in ipairs(patterns[count]) do
+            local p=farm_floor(cf,size,cf:PointToWorldSpace(Vector3.new(pair[1]*size.X,0,pair[2]*size.Z)),params,root_height,ground_y)
+            if p then table.insert(result,p) end
+        end
+        return result
+    end
+    function farm_region.prepare(state,id,character,humanoid,root,full_cf,full_size,params,root_height,ground_y)
+        local q=state.quadrant
+        if q==nil then
+            if not settings.anchor then q=0
+            elseif settings.quadrant~=0 then q=settings.quadrant
+            else
+                local best_distance
+                for index=1,4 do
+                    local cf,size=bounds(full_cf,full_size,index)
+                    local point,distance=center_point(cf,size,root,params,root_height,ground_y)
+                    if point and (not best_distance or distance<best_distance) then q,best_distance=index,distance end
+                end
+                if q==nil then return nil,nil,"No reachable farming quadrant" end
+            end
+            state.quadrant=q
+        end
+        local cf,size=bounds(full_cf,full_size,q)
+        state.label=q==0 and "Whole field" or names[q]
+        if not inside_farm(cf,size,root.Position,2.5) then
+            local point=center_point(cf,size,root,params,root_height,ground_y)
+            farm_status="Walking to "..state.label.." anchor"
+            if not point or not walk(id,character,humanoid,root,point,full_cf,full_size,params)
+                or not inside_farm(cf,size,root.Position,0) then
+                return nil,nil,"Could not reach "..state.label.." anchor"
+            end
+        end
+        if not settings.sprinklers then state.sprinkler_status="Sprinklers off";return cf,size end
+        if not active(id,character,humanoid,root) then return nil,nil,"Stopped" end
+        local kind=equipped() or state.detected_type
+        local count=sprinkler_counts[kind] or 1
+        local current=gadgets()
+        state.placed=state.placed or {}
+        local placed={}
+        for obj,data in pairs(current) do
+            if (data.owner==true or (state.placed[obj] and data.owner~=false))
+                and (not kind or kind==data.kind)
+                and inside_farm(cf,size,data.pos,0) then
+                placed[obj]=true
+                if not kind then kind=data.kind end
+            end
+        end
+        state.placed=placed
+        count=sprinkler_counts[kind] or 1
+        local observed=0
+        for _ in pairs(placed) do observed+=1 end
+        if observed>=count then state.sprinkler_status="Sprinklers "..observed.."/"..count;return cf,size end
+        -- Do not repeatedly send requests when the server does not confirm
+        -- placement. Retry only after a later field entry and a cooldown.
+        if os.clock()<(state.retry_after or 0) then return cf,size end
+        local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+        local remote=events and events:FindFirstChild("PlayerActivesCommand")
+        if not remote or not remote:IsA("RemoteEvent") then
+            state.sprinkler_status="Sprinkler action unavailable"
+            state.retry_after=os.clock()+60
+            return cf,size
+        end
+        release_collector()
+        local attempted=0
+        while observed<count and attempted<4 and active(id,character,humanoid,root) do
+            local points=positions(cf,size,count,params,root_height,ground_y)
+            local best,best_score
+            current=gadgets()
+            for _,point in ipairs(points) do
+                local nearest=math.huge
+                for obj,data in pairs(current) do
+                    if state.placed[obj] or inside_farm(cf,size,data.pos,0) then
+                        nearest=math.min(nearest,horizontal(point,data.pos))
+                    end
+                end
+                local score=math.min(nearest,30)-horizontal(root.Position,point)*.2
+                if nearest>=7 and clear_farm_walk(root,point,params)
+                    and (not best_score or score>best_score) then best,best_score=point,score end
+            end
+            if not best then state.sprinkler_status="No clear sprinkler spot";break end
+            farm_status="Placing sprinklers | "..state.label.." | "..observed.."/"..count
+            if not walk(id,character,humanoid,root,best,full_cf,full_size,params) then
+                state.sprinkler_status="Sprinkler spot unreachable";break
+            end
+            task.wait(.25)
+            if not active(id,character,humanoid,root) or not settings.sprinklers or
+                not inside_farm(cf,size,root.Position,1) or humanoid.FloorMaterial==Enum.Material.Air then break end
+            local before=gadgets()
+            local at=root.Position
+            attempted+=1
+            local sent=pcall(function() remote:FireServer({Name="Sprinkler Builder"}) end)
+            if not sent then state.sprinkler_status="Sprinkler request failed";break end
+            local deadline=os.clock()+3.5
+            local found,found_kind
+            repeat
+                for obj,data in pairs(gadgets()) do
+                    if not before[obj] and data.owner~=false and (not kind or kind==data.kind)
+                        and horizontal(at,data.pos)<=8 and inside_farm(cf,size,data.pos,0) then
+                        found,found_kind=obj,data.kind;break
+                    end
+                end
+                if found or not active(id,character,humanoid,root) then break end
+                task.wait(.15)
+            until os.clock()>=deadline
+            if not active(id,character,humanoid,root) then return nil,nil,"Stopped" end
+            if not found then
+                state.sprinkler_status="Placement unconfirmed ("..observed.."/"..count..")"
+                break
+            end
+            state.placed[found]=true
+            observed+=1
+            kind=found_kind or kind
+            state.detected_type=kind
+            count=sprinkler_counts[kind] or 1
+            state.sprinkler_status="Sprinklers "..observed.."/"..count
+            if observed<count then task.wait(2.5) end
+        end
+        if observed<count then state.retry_after=os.clock()+60 end
+        if not state.sprinkler_status then state.sprinkler_status="Placement pending" end
+        return cf,size
+    end
+end
+
 -- Priority levels are configurable per token family. Unknown textures
 -- retain the old proximity-based collection behavior.
 -- Asset identifiers from public BSS decal metadata and community token lists;
@@ -1601,13 +1823,18 @@ local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground
     end
     return best,best_position,best and (best_name.." | Weight "..best_level) or "Scanning field",best_level
 end
-local function gather_field(id,field_name,character,humanoid,root,target)
-    local cf,size=zone_bounds(target)
+local function gather_field(id,field_name,character,humanoid,root,target,region_state)
+    local full_cf,full_size=zone_bounds(target)
+    local cf,size=full_cf,full_size
     local params=ground_params(character,root)
     local floor=workspace:Raycast(root.Position,Vector3.new(0,-10,0),params)
     local root_height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
     if not inside_farm(cf,size,root.Position,0) then return "reenter","Outside field" end
     local ground_y=floor and floor.Position.Y or root.Position.Y-root_height
+    local why
+    cf,size,why=farm_region.prepare(region_state,id,character,humanoid,root,full_cf,full_size,params,root_height,ground_y)
+    if not cf then return "reenter",why or "Anchor unavailable" end
+    if not farm_active(id) then return "failed","Stopped" end
     local pattern=make_farm_pattern(cf,size,params,root_height,ground_y)
     -- A missing roaming grid must not prevent collector activation.
     -- Try nearby floor samples and keep digging in place if none are safe.
@@ -1649,7 +1876,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
         local now=os.clock()
         if settings.field~=field_name then return "failed","Field changed" end
-        if not inside_farm(cf,size,root.Position,0) then return "reenter","Left field boundary" end
+        if not inside_farm(cf,size,root.Position,0) then return "reenter","Left "..(region_state.label or "field").." boundary" end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity then return "full","Backpack full" end
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
@@ -1742,7 +1969,7 @@ local function gather_field(id,field_name,character,humanoid,root,target)
         if now>=next_status then
             next_status=now+.5
             local prefix=target_token and "Walking to token" or (target_point and "Digging + roaming" or "Digging in place")
-            farm_status=prefix.." | "..field_name.." | "..farm_attempts.." holds | "..dig_method
+            farm_status=prefix.." | "..field_name.." / "..(region_state.label or "Field").." | "..(region_state.sprinkler_status or "").." | "..farm_attempts.." holds | "..dig_method
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
             if now-last_gain>18 and pollen~=nil then farm_status=farm_status.." | No stat gain detected" end
         end
@@ -1761,6 +1988,7 @@ local function start_farming()
     farm_running=true
     local id=farm_generation
     local field_name=settings.field
+    local region_state={}
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
     dig_method="Detecting collector"
     farm_status="Starting "..field_name
@@ -1794,7 +2022,7 @@ local function start_farming()
                     end
                     farm_status="Arrived | Starting collector"
                     if player.Character~=character or not root.Parent then farm_status="Character changed during travel";break end
-                    local result,detail=gather_field(id,field_name,character,humanoid,root,target)
+                    local result,detail=gather_field(id,field_name,character,humanoid,root,target,region_state)
                     if not farm_active(id) then return end
                     release_collector()
                     humanoid:MoveTo(root.Position)
@@ -1802,10 +2030,14 @@ local function start_farming()
                     elseif result=="reenter" then
                         recovery+=1
                         if recovery>2 then farm_status=detail;break end
-                        farm_status="Recovering field position"
-                        local reached,why=wait_farm_navigation(id,navigate(),310)
-                        if not farm_active(id) then return end
-                        if not reached then farm_status=why;break end
+                        farm_status="Recovering farming anchor"
+                        -- Inside the full field, the next gather pass walks
+                        -- back to the same quadrant without rerouting to the field.
+                        if not inside_farm(cf,size,root.Position,0) then
+                            local reached,why=wait_farm_navigation(id,navigate(),310)
+                            if not farm_active(id) then return end
+                            if not reached then farm_status=why;break end
+                        end
                     else farm_status=detail;break end
                 end
                 task.wait(.15)
@@ -2691,6 +2923,39 @@ end)
 toggle(farming,"Auto Farm (dig + roam)","farming",function(enabled)
     if enabled then start_farming() else stop_farming() end
 end)
+do
+    local function changed()
+        if farm_running then stop_farming() end
+    end
+    toggle(farming,"Anchor to one quadrant","anchor",changed)
+    local quadrant=make("TextButton",farming,{
+        Size=UDim2.new(1,-6,0,40),BackgroundColor3=colors.card,
+        TextColor3=colors.text,Font=Enum.Font.GothamMedium,TextSize=12,
+        Text="Quadrant: Auto  v",AutoButtonColor=false
+    })
+    rounded(quadrant,8)
+    local names={"Auto","NW","NE","SW","SE"}
+    quadrant.Activated:Connect(function()
+        settings.quadrant=(settings.quadrant+1)%5
+        quadrant.Text="Quadrant: "..names[settings.quadrant+1].."  v"
+        changed()
+    end)
+    toggle(farming,"Auto Sprinklers","sprinklers",changed)
+    local types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
+    local type_index=1
+    local selector=make("TextButton",farming,{
+        Size=UDim2.new(1,-6,0,40),BackgroundColor3=colors.card,
+        TextColor3=colors.text,Font=Enum.Font.GothamMedium,TextSize=12,
+        Text="Sprinkler: Auto  v",AutoButtonColor=false,TextWrapped=true
+    })
+    rounded(selector,8)
+    selector.Activated:Connect(function()
+        type_index=type_index%#types+1
+        settings.sprinkler_type=types[type_index]
+        selector.Text="Sprinkler: "..settings.sprinkler_type.."  v"
+        changed()
+    end)
+end
 toggle(farming,"Jump shortcuts","jump_routes")
 toggle(farming,"Red Cannon (native automatic prompt)","cannon_routes")
 local hive_selector=make("TextButton",hives,{
