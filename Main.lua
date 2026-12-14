@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -547,30 +547,50 @@ local function find_visible_claim_button()
 end
 
 local function attempt_hive_input()
-    -- Use ordinary simulated user input, not unverified game remotes.
+    -- Mobile-only: never use keyboard/mouse input.
     local button=find_visible_claim_button()
-    local vim_ok,vim=pcall(function()
+    if not button then
+        return false,"No visible mobile Claim Hive button"
+    end
+
+    local center=button.AbsolutePosition+button.AbsoluteSize/2
+    -- Temporarily hide Aries so its UI cannot intercept the simulated tap.
+    local previously_visible=main.Visible
+    main.Visible=false
+    task.wait(.15)
+
+    local success=false
+    local reason="Mobile touch injection unavailable"
+    local service_ok,virtual_input=pcall(function()
         return game:GetService("VirtualInputManager")
     end)
-    if not vim_ok or not vim then
-        return false,"Claim UI visible; press E or tap Claim Hive"
-    end
-    if button then
-        local center=button.AbsolutePosition+button.AbsoluteSize/2
-        local success=pcall(function()
-            vim:SendMouseButtonEvent(center.X,center.Y,0,true,game,0)
+    if service_ok and virtual_input then
+        local touch_ok,err=pcall(function()
+            -- touchId=1, state 0=begin, 2=end (implementation-specific)
+            virtual_input:SendTouchEvent(1,0,center.X,center.Y)
             task.wait(.12)
-            vim:SendMouseButtonEvent(center.X,center.Y,0,false,game,0)
+            virtual_input:SendTouchEvent(1,2,center.X,center.Y)
         end)
-        if success then return true,"Clicked Claim Hive button (unverified)" end
+        success=touch_ok
+        if not touch_ok then reason=tostring(err):sub(1,100) end
     end
-    local success=pcall(function()
-        vim:SendKeyEvent(true,Enum.KeyCode.E,false,game)
-        task.wait(.12)
-        vim:SendKeyEvent(false,Enum.KeyCode.E,false,game)
-    end)
-    if success then return true,"Pressed E for hive claim (unverified)" end
-    return false,"Claim input unavailable; press E or tap Claim Hive"
+
+    if not success then
+        -- Some mobile executors expose touchscreen input through tap helpers.
+        local touch_helper=rawget(_G,"tap") or rawget(_G,"tap_screen")
+        if type(touch_helper)=="function" then
+            local helper_ok,err=pcall(touch_helper,center.X,center.Y)
+            success=helper_ok
+            if not helper_ok then reason=tostring(err):sub(1,100) end
+        end
+    end
+
+    task.wait(.15)
+    main.Visible=previously_visible
+    if success then
+        return true,"Mobile claim tap attempted (unverified)"
+    end
+    return false,"Tap the game's Claim Hive button manually: "..reason
 end
 
 local function claim_hive()
@@ -643,7 +663,7 @@ local function claim_hive()
             hive_status="At pad, but no Claim Hive action visible; hive may be occupied"
             return
         end
-        hive_status="Claim action visible; trying input"
+        hive_status="Mobile Claim Hive button detected; tapping"
         local attempted,result=attempt_hive_input()
         hive_status=result
         if not attempted then return end
@@ -651,9 +671,9 @@ local function claim_hive()
         if current~=hive_generation or not session.active then return end
         local still_visible=find_visible_claim_button()
         if still_visible then
-            hive_status="Claim still shown; tap the blue Claim Hive button manually"
+            hive_status="Claim still shown; tap Claim Hive manually"
         else
-            hive_status="Claim action sent; verify hive assigned in game"
+            hive_status="Mobile tap sent; verify hive ownership in game"
         end
     end)
 end
