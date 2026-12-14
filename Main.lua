@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v2.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v2.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -522,6 +522,57 @@ local function selected_hive_target()
     return target,prompt
 end
 
+local function find_visible_claim_button()
+    for _,element in ipairs(pg:GetDescendants()) do
+        if element:IsA("TextButton")
+            and element:IsDescendantOf(pg)
+            and not element:IsDescendantOf(gui)
+            and element.Visible and element.AbsoluteSize.X>0 and element.AbsoluteSize.Y>0 then
+            local current=element
+            local visible=true
+            while current and current~=pg do
+                if current:IsA("GuiObject") and not current.Visible then
+                    visible=false
+                    break
+                end
+                current=current.Parent
+            end
+            local caption=(element.Text or ""):lower()
+            if visible and caption:find("claim") and caption:find("hive") then
+                return element
+            end
+        end
+    end
+    return nil
+end
+
+local function attempt_hive_input()
+    -- Use ordinary simulated user input, not unverified game remotes.
+    local button=find_visible_claim_button()
+    local vim_ok,vim=pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+    if not vim_ok or not vim then
+        return false,"Claim UI visible; press E or tap Claim Hive"
+    end
+    if button then
+        local center=button.AbsolutePosition+button.AbsoluteSize/2
+        local success=pcall(function()
+            vim:SendMouseButtonEvent(center.X,center.Y,0,true,game,0)
+            task.wait(.12)
+            vim:SendMouseButtonEvent(center.X,center.Y,0,false,game,0)
+        end)
+        if success then return true,"Clicked Claim Hive button (unverified)" end
+    end
+    local success=pcall(function()
+        vim:SendKeyEvent(true,Enum.KeyCode.E,false,game)
+        task.wait(.12)
+        vim:SendKeyEvent(false,Enum.KeyCode.E,false,game)
+    end)
+    if success then return true,"Pressed E for hive claim (unverified)" end
+    return false,"Claim input unavailable; press E or tap Claim Hive"
+end
+
 local function claim_hive()
     if not session.active then return end
     stop_hive_claim()
@@ -584,19 +635,25 @@ local function claim_hive()
         hive_status="Standing on hive claim platform"
         task.wait(.35)
         if current~=hive_generation then return end
-        if prompt and prompt.Parent and prompt.Enabled
-            and (root.Position-destination_part.Position).Magnitude<=prompt.MaxActivationDistance+2 then
-            hive_status="Interacting with claim prompt"
-            local started=pcall(function() prompt:InputHoldBegin() end)
-            if started then
-                task.wait(math.max(0,prompt.HoldDuration)+.15)
-                pcall(function() prompt:InputHoldEnd() end)
-                hive_status="Claim attempted; check hive ownership"
-            else
-                hive_status="At hive: press claim prompt manually"
-            end
+        -- BSS presents a Claim Hive UI / E action near an unclaimed hive.
+        -- Only press the input when an actual claim button is visible or an
+        -- enabled claim prompt is found, to avoid interacting with occupied hives.
+        local claim_button=find_visible_claim_button()
+        if not claim_button and not (prompt and prompt.Parent and prompt.Enabled) then
+            hive_status="At pad, but no Claim Hive action visible; hive may be occupied"
+            return
+        end
+        hive_status="Claim action visible; trying input"
+        local attempted,result=attempt_hive_input()
+        hive_status=result
+        if not attempted then return end
+        task.wait(.7)
+        if current~=hive_generation or not session.active then return end
+        local still_visible=find_visible_claim_button()
+        if still_visible then
+            hive_status="Claim still shown; tap the blue Claim Hive button manually"
         else
-            hive_status="At hive: use game's Claim Hive button"
+            hive_status="Claim action sent; verify hive assigned in game"
         end
     end)
 end
@@ -742,7 +799,7 @@ stop_claim_button.Activated:Connect(function()
     local root=character and character:FindFirstChild("HumanoidRootPart")
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end)
-card(hives,"Select an unoccupied pad before walking")
+card(hives,"Only claim when game shows Claim Hive")
 toggle(farming,"Auto Convert (UI only)","convert")
 toggle(tokens,"Collect Tokens (UI only)","tokens")
 toggle(quests,"Auto Quests (UI only)","quests")
