@@ -38,7 +38,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,quests=false}
 local function make(class,parent,properties)
     local instance=Instance.new(class)
     for key,value in pairs(properties or {}) do instance[key]=value end
@@ -110,7 +110,7 @@ local nav=make("Frame",sidebar,{
     Size=UDim2.new(1,-16,1,-76),BackgroundTransparency=1
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,7)})
-local version=label(sidebar,"ARIES / v4.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"ARIES / v4.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1213,6 +1213,9 @@ local farm_cycles=0
 local farm_token_visits=0
 local farm_running=false
 local farm_tool=nil
+local dig_status="Idle"
+local dig_attempts=0
+local dig_generation=0
 local token_status="Idle"
 local convert_at_owned_hive
 
@@ -1271,6 +1274,59 @@ local function get_gathering_tool(character,humanoid)
         return character:FindFirstChildOfClass("Tool")
     end
     return nil
+end
+-- BSS may expose the collector through a game-specific collection event
+-- rather than a standard Roblox Tool instance.
+local function dig_once(character,humanoid)
+    local tool=character:FindFirstChildWhichIsA("Tool",true)
+    if tool then
+        local ok,err=pcall(function() tool:Activate() end)
+        if ok then return true,tool.Name,tool end
+    end
+    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+    local collect=events and events:FindFirstChild("ToolCollect")
+    if collect and collect:IsA("RemoteEvent") then
+        local ok,err=pcall(function() collect:FireServer() end)
+        if ok then return true,"ToolCollect",nil end
+        return false,tostring(err):sub(1,100),nil
+    end
+    return false,"No supported collector interface found",nil
+end
+local function stop_dig_test()
+    dig_generation+=1
+    settings.dig_test=false
+    if dig_status~="Idle" then dig_status="Stopped" end
+end
+local function start_dig_test()
+    if not session.active then return end
+    stop_farming()
+    stop_hive_claim()
+    cancel_navigation()
+    dig_generation+=1
+    local id=dig_generation
+    dig_attempts=0
+    dig_status="Starting stationary dig test"
+    task.spawn(function()
+        while session.active and settings.dig_test and id==dig_generation do
+            local character=player.Character
+            local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+            if not humanoid or humanoid.Health<=0 then
+                dig_status="Waiting for character"
+                task.wait(.75)
+            else
+                local ok,method,tool=dig_once(character,humanoid)
+                if ok then
+                    dig_attempts+=1
+                    dig_status=method.." | Attempts: "..dig_attempts
+                else
+                    dig_status=method
+                end
+                task.wait(.15)
+                if tool then pcall(function() tool:Deactivate() end) end
+                task.wait(.55)
+            end
+        end
+    end)
 end
 local function wait_farm_navigation(id,nav_id,timeout)
     if not nav_id then return false,"Navigation unavailable" end
@@ -1413,14 +1469,12 @@ local function gather_field(id,field_name,character,humanoid,root,target)
 
         if farm_tool and now>=deactivate_at then release_collector() end
         if now>=next_swing then
-            local tool=get_gathering_tool(character,humanoid)
-            if not tool then
-                farm_status="Waiting for an equipped pollen collector"
+            local ok,method,tool=dig_once(character,humanoid)
+            if not ok then
+                farm_status="Digging: "..method
                 task.wait(.75)
                 continue
             end
-            local ok,err=pcall(function() tool:Activate() end)
-            if not ok then return "failed","Collector error: "..tostring(err):sub(1,80) end
             farm_tool=tool
             farm_attempts+=1
             deactivate_at=now+.12
@@ -1499,6 +1553,7 @@ end
 
 local function start_farming()
     if not session.active then return end
+    stop_dig_test()
     stop_farming()
     stop_hive_claim()
     cancel_navigation()
@@ -1576,6 +1631,7 @@ local function stop_aries()
     for key,value in pairs(settings) do
         if type(value)=="boolean" then settings[key]=false end
     end
+    stop_dig_test()
     stop_farming()
     cancel_navigation()
     stop_hive_claim()
@@ -1870,6 +1926,7 @@ end
 
 local function claim_hive()
     if not session.active then return end
+    stop_dig_test()
     stop_hive_claim()
     if get_owned_hive() then hive_status="You already own a hive"; return end
     settings.farming=false
@@ -1973,6 +2030,10 @@ local tokens=new_page("Tokens")
 local quests=new_page("Quests")
 local options=new_page("Settings")
 local hives=new_page("Hive")
+local config=new_page("Config")
+toggle(config,"Digging test","dig_test",function(enabled)
+    if enabled then start_dig_test() else stop_dig_test() end
+end)
 local _,honey_label=card(dashboard,"Honey: reading stats")
 local _,pollen_label=card(dashboard,"Pollen: reading stats")
 local _,cycle_label=card(dashboard,"Farm cycles: 0")
@@ -2091,6 +2152,7 @@ detail_card.LayoutOrder=-77
 nav_detail_live.TextWrapped=true
 nav_detail_live.TextSize=12
 walk_button.Activated:Connect(function()
+    stop_dig_test()
     if farm_running or settings.farming then stop_farming() end
     navigate()
 end)
@@ -2248,6 +2310,7 @@ local release=UIS.InputEnded:Connect(function(input)
     if input==dragging then dragging=nil end
 end)
 gui.Destroying:Connect(function()
+    stop_dig_test()
     cancel_navigation()
     stop_farming()
     stop_hive_claim()
@@ -2273,6 +2336,9 @@ task.spawn(function()
         local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
         honey_label.Text="Honey: "..number_text(honey)
         pollen_label.Text="Pollen: "..number_text(pollen).." / "..number_text(capacity)
+        if settings.dig_test then
+            farm_status_label.Text="Dig test: "..dig_status
+        end
         cycle_label.Text="Farm cycles: "..farm_cycles.." | Swings: "..farm_attempts
         token_live.Text="Tokens: "..token_status.." | Visits: "..farm_token_visits
         for _,sync in pairs(toggle_views) do sync() end
