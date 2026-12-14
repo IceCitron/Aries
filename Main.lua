@@ -38,7 +38,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",planters=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],jump_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep runtime actions off on startup; a saved preference is not a command.
 local config_store={schema=1,status="Defaults",dirty=false,scheduled=false,closed=false}
@@ -47,7 +47,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"jump_routes","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","planters","quests"}
+    local allowed={"jump_routes","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","planters","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -222,7 +222,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.4",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.5",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1677,7 +1677,121 @@ local function release_touch()
         dig_inventory="Touch release failed: "..tostring(err):sub(1,120)
     end
 end
+-- Yaw-only facing while gathering. Never change camera, position, or speed.
+local facing={status="Idle",next_scan=0}
+do
+    local F=facing
+    function F.release()
+        if F.gyro then F.gyro:Destroy();F.gyro=nil end
+        if F.humanoid and F.humanoid.Parent and F.original_rotate~=nil then
+            F.humanoid.AutoRotate=F.original_rotate
+        end
+        F.humanoid=nil
+        F.original_rotate=nil
+        F.target=nil
+        F.kind=nil
+        F.next_scan=0
+        F.status="Idle"
+    end
+    local function own_balloon(model)
+        for _,key in ipairs({"PlayerName","Owner","OwnerUserId","Player","UserId"}) do
+            local v=model:GetAttribute(key)
+            local child=model:FindFirstChild(key)
+            if v==nil and child and child:IsA("ValueBase") then v=child.Value end
+            if v~=nil and v~="" and v~=0 then
+                return v==player or v==player.Name or v==player.UserId or v==tostring(player.UserId)
+            end
+        end
+        return false
+    end
+    local function eligible(part,root,cf,size,kind)
+        if not part or not part.Parent or not part:IsA("BasePart") then return nil end
+        local delta=part.Position-root.Position
+        local distance=Vector2.new(delta.X,delta.Z).Magnitude
+        if distance<1.5 or distance>(kind=="Bubble" and 22 or 35) then return nil end
+        if math.abs(delta.Y)>(kind=="Bubble" and 8 or 65) then return nil end
+        local q=cf:PointToObjectSpace(Vector3.new(part.Position.X,root.Position.Y,part.Position.Z))
+        if math.abs(q.X)>size.X*.5 or math.abs(q.Z)>size.Z*.5 then return nil end
+        return distance
+    end
+    local function scan(root,cf,size)
+        local best,kind,best_score
+        local function consider(part,category)
+            local distance=eligible(part,root,cf,size,category)
+            if not distance then return end
+            -- Near bubbles get a small preference; retain a valid current
+            -- target unless a meaningfully better one appears.
+            local score=distance+(category=="Balloon" and 3 or 0)-(part==F.target and 4 or 0)
+            if not best_score or score<best_score then best,kind,best_score=part,category,score end
+        end
+        if settings.face_bubbles then
+            local particles=workspace:FindFirstChild("Particles")
+            if particles then
+                for _,obj in ipairs(particles:GetChildren()) do
+                    if obj.Name=="Bubble" then
+                        if obj:IsA("BasePart") then consider(obj,"Bubble")
+                        elseif obj:IsA("Model") then consider(obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true),"Bubble") end
+                    end
+                end
+            end
+        end
+        if settings.face_balloons then
+            local balloons=workspace:FindFirstChild("Balloons")
+            local field_balloons=balloons and balloons:FindFirstChild("FieldBalloons")
+            if field_balloons then
+                for _,model in ipairs(field_balloons:GetChildren()) do
+                    if own_balloon(model) then
+                        local body=model:FindFirstChild("BalloonBody") or model:FindFirstChild("BalloonRoot")
+                        consider(body,"Balloon")
+                    end
+                end
+            end
+        end
+        return best,kind
+    end
+    function F.update(humanoid,root,cf,size)
+        if not settings.farming or main.Visible or humanoid.Health<=0 or root.Anchored
+            or humanoid.FloorMaterial==Enum.Material.Air or humanoid.Sit
+            or not (settings.face_bubbles or settings.face_balloons) then F.release();return end
+        if F.humanoid and F.humanoid~=humanoid then F.release() end
+        local now=os.clock()
+        local enabled=F.kind=="Bubble" and settings.face_bubbles or F.kind=="Balloon" and settings.face_balloons
+        if now>=F.next_scan or (F.target and (not enabled or not eligible(F.target,root,cf,size,F.kind))) then
+            F.target,F.kind=scan(root,cf,size)
+            F.next_scan=now+.35
+        end
+        if not F.target then
+            if F.gyro then F.release();F.next_scan=now+.35 end
+            return
+        end
+        local distance=eligible(F.target,root,cf,size,F.kind)
+        if not distance then F.release();return end
+        local point=F.target.Position
+        local goal=CFrame.lookAt(root.Position,Vector3.new(point.X,root.Position.Y,point.Z))
+        if not F.gyro or F.gyro.Parent~=root then
+            -- Do not override another system's existing orientation mover.
+            if root:FindFirstChildWhichIsA("BodyGyro") or root:FindFirstChildWhichIsA("AlignOrientation") then
+                F.release();F.next_scan=now+.35;return
+            end
+            F.humanoid=humanoid
+            F.original_rotate=humanoid.AutoRotate
+            local gyro=Instance.new("BodyGyro")
+            gyro.Name="AriesFacing"
+            gyro.MaxTorque=Vector3.new(0,30000,0)
+            gyro.P=5000
+            gyro.D=450
+            gyro.CFrame=goal
+            F.gyro=gyro
+            gyro.Parent=root
+            humanoid.AutoRotate=false
+        else
+            F.gyro.CFrame=goal
+        end
+        F.status="Facing "..F.kind
+    end
+end
 local function release_collector()
+    facing.release()
     release_touch()
     if farm_tool then
         local tool=farm_tool
@@ -2748,6 +2862,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         last_pollen,last_honey=pollen,honey
 
         if main.Visible then release_touch() end
+        facing.update(humanoid,root,cf,size)
         if now>=next_swing then
             local ok,method,new_hold=dig_once(character,humanoid)
             if not farm_active(id) then return "failed","Stopped" end
@@ -2832,6 +2947,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             next_status=now+.5
             local prefix=target_token and "Walking to token" or (target_point and "Digging + roaming" or "Digging in place")
             farm_status=prefix.." | "..field_name.." / "..(region_state.label or "Field").." | "..(region_state.sprinkler_status or "").." | "..farm_attempts.." holds | "..dig_method
+            if facing.status~="Idle" then farm_status=farm_status.." | "..facing.status end
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
             if now-last_gain>18 and pollen~=nil then farm_status=farm_status.." | No stat gain detected" end
         end
@@ -4094,6 +4210,8 @@ do
         changed()
     end)
 end
+toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
+toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
 toggle(farming,"Jump shortcuts","jump_routes")
 toggle(farming,"Red Cannon","cannon_routes")
 local hive_selector=make("TextButton",hives,{
@@ -4422,7 +4540,7 @@ rounded(launcher,12)
 make("UIStroke",launcher,{Color=colors.border,Thickness=1})
 launcher.Activated:Connect(function()
     main.Visible=not main.Visible
-    if main.Visible then release_touch() end
+    if main.Visible then facing.release();release_touch() end
 end)
 close.Activated:Connect(function() main.Visible=false end)
 local dragging,origin,starting
