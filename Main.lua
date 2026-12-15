@@ -27,7 +27,7 @@ shared_env.AriesSession=session
 print("[ARIES] Session initialized")
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-3",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-4",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -341,7 +341,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Nav test 3",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Nav test 4",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -461,7 +461,7 @@ local function selected_field_target(root,field_name)
     end
     local zones=workspace:FindFirstChild("Zones")
     if zones then
-        for _,name in ipairs({"FlowerZones","FieldZones","Fields"}) do
+        for _,name in ipairs({"FlowerZones","FieldZones","Fields","Flowers"}) do
             local folder=zones:FindFirstChild(name)
             if folder then table.insert(containers,folder) end
         end
@@ -529,9 +529,13 @@ local function field_destinations(target,character,root,exact)
         if seen[key] then return end
         seen[key]=true
         local rise=math.max(8,size.Y*.5+5)
-        local hit=workspace:Raycast(p+Vector3.new(0,rise,0),Vector3.new(0,-rise-size.Y*.5-8,0),params)
-        if hit and hit.Normal.Y>=.45 and not decorative_surface(hit.Instance)
-            and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(6,size.Y*.5+3) then
+        local function usable(hit)
+            return hit and hit.Normal.Y>=.45 and not decorative_surface(hit.Instance)
+                and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(6,size.Y*.5+3)
+        end
+        local hit=workspace:Raycast(p+Vector3.new(0,3,0),Vector3.new(0,-(size.Y*.5+10),0),params)
+        if not usable(hit) then hit=workspace:Raycast(p+Vector3.new(0,rise,0),Vector3.new(0,-rise-size.Y*.5-8,0),params) end
+        if usable(hit) then
             points[#points+1]=hit.Position+Vector3.new(0,height,0)
         end
     end
@@ -543,10 +547,53 @@ local function field_destinations(target,character,root,exact)
         local x,z=math.max(0,size.X*.5-3),math.max(0,size.Z*.5-3)
         local px,pz=math.clamp(q.X,-x,x),math.clamp(q.Z,-z,z)
         add(px,pz);add(x,pz);add(-x,pz);add(px,z);add(px,-z);add(0,0)
+        add(x*.65,0);add(-x*.65,0);add(0,z*.65);add(0,-z*.65)
         table.sort(points,function(a,b) return (a-origin).Magnitude<(b-origin).Magnitude end)
         if #points==0 then points[1]=cf.Position end
     end
     return points,cf,size
+end
+
+-- Only used as a local recovery when the engine reports NoPath. Verify
+-- a short, nearly level walking corridor, not a route over ramps or gaps.
+function route_cache.local_clear(root,point,params)
+    local origin=root.Position
+    local delta=point-origin
+    local flat=Vector3.new(delta.X,0,delta.Z)
+    if flat.Magnitude<.5 or flat.Magnitude>48 or math.abs(delta.Y)>3 then return false end
+    local floor=workspace:Raycast(origin,Vector3.new(0,-8,0),params)
+    if not floor or floor.Normal.Y<.9 or decorative_surface(floor.Instance) then return false end
+    local height=math.clamp(origin.Y-floor.Position.Y,2,4.5)
+    local side=Vector3.new(-flat.Z,0,flat.X).Unit
+    local previous=floor.Position
+    local count=math.ceil(flat.Magnitude/1.5)
+    for i=1,count do
+        local p=origin:Lerp(point,i/count)
+        local expected=p.Y-height
+        local center
+        for _,offset in ipairs({0,-1.25,1.25}) do
+            local sample=Vector3.new(p.X,expected+1.5,p.Z)+side*offset
+            local hit=workspace:Raycast(sample,Vector3.new(0,-3,0),params)
+            if not hit or hit.Normal.Y<.9 or decorative_surface(hit.Instance)
+                or math.abs(hit.Position.Y-expected)>1.1 then return false end
+            if offset==0 then center=hit.Position end
+        end
+        if math.abs(center.Y-previous.Y)>.8 then return false end
+        if workspace:Blockcast(CFrame.new(previous+Vector3.new(0,height+.3,0)),
+            Vector3.new(2.4,2.5,2.4),center-previous,params) then return false end
+        previous=center
+    end
+    return true
+end
+
+-- Native ComputeAsync can reject positions near solid geometry. Preserve
+-- normal character-root origins; retry with separately measured floor points.
+function route_cache.endpoint(point,params)
+    local hit=workspace:Raycast(point+Vector3.new(0,.5,0),Vector3.new(0,-8,0),params)
+    if hit and hit.Normal.Y>=.45 and not decorative_surface(hit.Instance) then
+        return hit.Position+Vector3.new(0,.5,0)
+    end
+    return point
 end
 
 local function navigation_active(current,humanoid)
@@ -773,18 +820,22 @@ local function navigate(target_override,label_override)
                 if humanoid.FloorMaterial==Enum.Material.Air then reason="Waiting for landing";break end
                 local origin=root.Position
                 local points=field_destinations(target,character,root,target_override~=nil)
+                session.diagnostics.record("navigation","target_resolved",{field=field_name,target_name=target.Name,center=session.diagnostics.vec(cf.Position),size=session.diagnostics.vec(size),origin=session.diagnostics.vec(origin),candidates=#points,attempt=attempt,jump=settings.jump_routes})
                 local best_point,best_length,best_key
                 local count=0
                 local plan_start=os.clock()
+                local mode=attempt==1 and "root" or (attempt==2 and "ground_target" or (attempt==3 and "ground_both" or "root"))
                 for _,point in ipairs(points) do
                     if not active() or count>=3 or (best_path and os.clock()-plan_start>1.5) then break end
-                    local key=string.format("%.0f:%.0f:%.0f>%.0f:%.0f:%.0f",origin.X/5,origin.Y/5,origin.Z/5,point.X/2,point.Y/2,point.Z/2)
+                    local key=mode..":"..string.format("%.0f:%.0f:%.0f>%.0f:%.0f:%.0f",origin.X/5,origin.Y/5,origin.Z/5,point.X/2,point.Y/2,point.Z/2)
                     if tried[key] then continue end
                     if best_length and (point-origin).Magnitude>=best_length then break end
                     count+=1;route_cache.stats.plans+=1
                     navigation_status="Planning native route "..count.."/3"
                     owned_path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=6})
-                    local computed=session.diagnostics.compute(owned_path,origin,point,"native_baseline")
+                    local start_point=mode=="ground_both" and route_cache.endpoint(origin,params) or origin
+                    local end_point=mode~="root" and route_cache.endpoint(point,params) or point
+                    local computed=session.diagnostics.compute(owned_path,start_point,end_point,"native_"..mode)
                     if not active() then return end
                     if computed and owned_path.Status==Enum.PathStatus.Success then
                         local waypoints=owned_path:GetWaypoints()
@@ -797,7 +848,10 @@ local function navigate(target_override,label_override)
                             best_path=owned_path;owned_path=nil
                             best_point=point;best_length=length;best_key=key
                         end
-                    else tried[key]=true;reason="Native path unavailable" end
+                    else
+                        tried[key]=true
+                        reason="Native path unavailable ("..mode..": "..(computed and owned_path.Status.Name or "compute error")..")"
+                    end
                     if owned_path then owned_path:Destroy();owned_path=nil end
                 end
                 if best_path then
@@ -811,7 +865,23 @@ local function navigate(target_override,label_override)
                     reason=why or "Route ended outside destination"
                     tried[best_key]=true
                     route_cache.stats.replans+=1
-                elseif count==0 then break end
+                else
+                    -- Avoid launching more native searches when a nearby
+                    -- destination already has a verified unobstructed floor.
+                    for _,point in ipairs(points) do
+                        if not active() then return end
+                        if route_cache.local_clear(root,point,params) then
+                            navigation_status="Walking verified local approach"
+                            session.diagnostics.record("path","local_recovery",{origin=session.diagnostics.vec(root.Position),destination=session.diagnostics.vec(point),attempt=attempt})
+                            local reached,why=route_cache.drive(humanoid,root,{{point=point,jump=false}},current,
+                                function() return not active() end,arrived,math.min(os.clock()+12,route_cache.deadline),1.8,3,"local_recovery")
+                            if arrived() then done();return end
+                            reason=why or "Local approach ended outside destination"
+                            break
+                        end
+                    end
+                    if count==0 and attempt==4 then break end
+                end
             end
             navigation_status="No reachable path: "..field_name
             navigation_detail=reason
