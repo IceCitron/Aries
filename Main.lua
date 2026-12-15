@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="center-ramps-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-graph-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -936,7 +936,7 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget,zone)
+local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
@@ -1229,7 +1229,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
         end
         return true,"Field reached by clear detour"
     end
-    for attempt=1,4 do
+    for attempt=1,(localLeg and 1 or 4) do
         if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
         local floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
         if not floor then return false,"Floor unavailable" end
@@ -1240,8 +1240,9 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
         else
             passes=far and {{8,2200,4.5},{4,6500,12}} or {{5,1600,3.5},{3.5,4800,9}}
         end
-        local route,partial
-        local saved=zone and route_cache.trails[zone]
+        local route,partial=samples,nil
+        if samples then last_reason="Sampled ramp" end
+        local saved=not samples and zone and route_cache.trails[zone]
         if saved and attempt==1 and saved.group==root.CollisionGroup and saved.jump==settings.jump_routes then
             for i=#saved.route,1,-1 do
                 local node=saved.route[i]
@@ -1254,14 +1255,16 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
                 end
             end
         end
-        if zone then
+        if localLeg then
+            passes={{6,450,1.8},{3.5,550,1.4}}
+        elseif zone then
             passes=far and {{7,3600,6},{4,6500,10}} or {{5,1800,3},{3,3600,6}}
         end
         for _,pass in ipairs(passes) do
             if route then break end
             if zone then route_cache.stats.plans+=1 end
             if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
-            if zone and not entrances and center.Y-root.Position.Y>5 then index_ramps() end
+            if zone and not localLeg and not entrances and center.Y-root.Position.Y>5 then index_ramps() end
             local candidate,reason,complete=plan(floor.Position,pass[1],pass[2],pass[3])
             last_reason=reason
             if candidate and #candidate>0 then
@@ -1273,7 +1276,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
                 if not zone and heuristic(floor.Position)-heuristic(candidate[#candidate].p)>=28 then break end
             end
         end
-        route=route or partial
+        if not localLeg then route=route or partial end
         if zone then
             local rampSteps=0
             for _,step in ipairs(route or {}) do if step.ramp then rampSteps+=1 end end
@@ -2064,6 +2067,146 @@ do
 
     route_cache.trails=setmetatable({},{__mode="k"})
 
+    -- The graph proposes connections. Only the live terrain follower can
+    -- confirm a walk, and only sampled ramps connect separate elevations.
+    local links,linkOrder={},{}
+    local function travel_graph(humanoid,root,target,goal,current,params,active)
+        local start={p=root.Position,id="start"}
+        local nodes={start}
+        local function add(p,id)
+            local node={p=p,id=id}
+            table.insert(nodes,node)
+            return node
+        end
+        local finish=add(goal,"goal")
+        local names={}
+        for _,field in ipairs(field_names) do names[normalize_name(field)]=true end
+        for _,zone in ipairs(target.Parent:GetChildren()) do
+            if zone~=target and names[normalize_name(zone.Name)] and (zone:IsA("BasePart") or zone:IsA("Model")) then
+                local hit=surface_at(center(zone),params)
+                if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
+                    add(hit.Position+Vector3.new(0,3,0),zone.Name)
+                end
+            end
+        end
+        navigation_status="Connecting ramp landings"
+        local ramps=route_cache.discover_ramps(humanoid,root,current)
+        if not active() then return false end
+        for i,ramp in ipairs(ramps) do
+            if not ramp.part.Parent then continue end
+            local axis=ramp.high-ramp.low
+            local flat=Vector3.new(axis.X,0,axis.Z)
+            if flat.Magnitude<2 then continue end
+            local offset=flat.Unit*math.clamp(flat.Magnitude*.07+1,1,6)
+            local function landing(p,d)
+                local hit=surface_at(p+d,params)
+                if hit and hit.Normal.Y>=.5 and math.abs(hit.Position.Y-p.Y)<3 and not decorative_surface(hit.Instance) then
+                    return hit.Position
+                end
+                return p
+            end
+            local low=add(landing(ramp.low,offset*(-1))+Vector3.new(0,3,0),"low"..i)
+            local high=add(landing(ramp.high,offset)+Vector3.new(0,3,0),"high"..i)
+            low.other,high.other=high,low
+            low.ramp,high.ramp=ramp,ramp
+            high.reverse=true
+        end
+        local function key(p)
+            return string.format("%.0f/%.0f/%.0f",p.X,p.Y,p.Z)
+        end
+        for _,node in ipairs(nodes) do node.key=key(node.p) end
+        local function link_id(a,b) return (a.key or key(a.p))..">"..b.key end
+        session.diagnostics.record("navigation","graph_ready",{nodes=#nodes,ramps=#ramps})
+        local denied,visited={},{}
+        local function next_leg(source)
+            local dist,prev,done={[source]=0},{},{}
+            while true do
+                local a,cost=nil,math.huge
+                for node,d in pairs(dist) do
+                    if not done[node] and d<cost then a,cost=node,d end
+                end
+                if not a then return nil end
+                if a==finish then
+                    while prev[a]~=source do a=prev[a] end
+                    return a
+                end
+                done[a]=true
+                for _,b in ipairs(nodes) do
+                    if done[b] or visited[b] or b==start or (denied[a] and denied[a][b]) then continue end
+                    local delta=b.p-a.p
+                    local climb=a.other==b
+                    if not climb and (math.abs(delta.Y)>7 or delta.Magnitude>210) then continue end
+                    local saved=links[link_id(a,b)]
+                    local weight=delta.Magnitude+(climb and 1 or 8+math.abs(delta.Y)*2)
+                    local trail=saved and route_cache.trails[saved]
+                    if trail and trail.group==root.CollisionGroup and trail.jump==settings.jump_routes then weight*=.8 end
+                    if not dist[b] or cost+weight<dist[b] then
+                        dist[b],prev[b]=cost+weight,a
+                    end
+                end
+            end
+        end
+        local function walk(a,b,back)
+            local id=link_id(a,b)
+            if not links[id] then
+                if #linkOrder>=96 then links[table.remove(linkOrder,1)]=nil end
+                table.insert(linkOrder,id)
+                links[id]={}
+            end
+            local token=links[id]
+            local samples
+            if a.other==b then
+                samples={}
+                local points=a.ramp.points
+                for j=1,#points do
+                    local p=points[a.reverse and #points-j+1 or j]
+                    table.insert(samples,{p=p,ramp=id,edge=id.."/"..j})
+                end
+                table.insert(samples,{p=b.p-Vector3.new(0,3,0),ramp=id,edge=id.."/exit"})
+                samples.complete=true
+                samples.resolution=4
+            end
+            navigation_detail=a.id.." to "..b.id
+            local ok,reason=approach_field(humanoid,root,CFrame.new(b.p),Vector3.new(4,1,4),current,15,token,true,samples)
+            if not active() then return false end
+            ok=ok and at_position(root,b.p,2) and humanoid.FloorMaterial~=Enum.Material.Air
+            session.diagnostics.record("navigation","graph_leg",{from=a.id,to=b.id,goal=session.diagnostics.vec(b.p),
+                ramp=samples~=nil,backtrack=back,ok=ok,reason=reason})
+            if not ok then route_cache.trails[token]=nil end
+            return ok
+        end
+        local stack={start}
+        local deadline=os.clock()+45
+        for _=1,32 do
+            if not active() or os.clock()>=deadline then break end
+            local a=stack[#stack]
+            if a==finish then return true end
+            local b=next_leg(a)
+            if not b then
+                if #stack==1 then break end
+                visited[a]=true
+                table.remove(stack)
+                if not walk(a,stack[#stack],true) then break end
+            elseif walk(a,b,false) then
+                visited[a]=true
+                table.insert(stack,b)
+            else
+                if not active() then break end
+                denied[a]=denied[a] or {}
+                denied[a][b]=true
+                route_cache.stats.replans+=1
+                humanoid:MoveTo(root.Position)
+                if not at_position(root,a.p,2) then
+                    if not walk({p=root.Position,id="recovery"},a,true) then break end
+                end
+            end
+        end
+        if active() then
+            session.diagnostics.record("navigation","graph_fallback",{position=session.diagnostics.vec(root.Position),junctions=#stack})
+        end
+        return false
+    end
+
     function route_cache.walk_center(humanoid,root,target,name,current)
         local params=ground_params(humanoid.Parent,root)
         local raw=center(target)
@@ -2159,9 +2302,15 @@ do
             humanoid:MoveTo(root.Position)
             settle()
             if not active() then return end
-            navigation_status="Finding ground route to "..name
-            local ok
-            ok,reason=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),current,90,target)
+            if not nearby and math.abs(fixed.Y-root.Position.Y)>7 then
+                local reached=travel_graph(humanoid,root,target,fixed,current,params,active)
+                if reached then reason="Field graph" end
+            end
+            if active() and not arrived() then
+                navigation_status="Finding ground route to "..name
+                local ok
+                ok,reason=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),current,90,target)
+            end
             settle()
         end
         if not active() then return end
