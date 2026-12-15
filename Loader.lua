@@ -1,7 +1,7 @@
 -- Luau | Loader.lua | Roblox Luau executor | Aries diagnostic remote loader
 -- Requires an executor that supports loadstring and HTTP requests.
-local MAIN_URL = "https://raw.githubusercontent.com/IceCitron/Aries/main/Main.lua"
-local BUILD = "1.8"
+local MAIN_URL = "https://raw.githubusercontent.com/IceCitron/Aries/navigation-rewrite/Main.lua"
+local BUILD = "nav-test-1"
 
 local function report(message, is_error)
     local full = "[ARIES] " .. tostring(message)
