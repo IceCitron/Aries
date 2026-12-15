@@ -27,7 +27,7 @@ shared_env.AriesSession=session
 print("[ARIES] Session initialized")
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-3",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -341,7 +341,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Nav test 2",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Nav test 3",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1159,7 +1159,7 @@ local function wait_farm_navigation(id,nav_id,timeout)
     local deadline=os.clock()+timeout
     while farm_active(id) and generation==nav_id and os.clock()<deadline do
         if not route_cache.busy then
-            return navigation_status=="Destination reached",navigation_status
+            return navigation_status=="Destination reached",navigation_status.." | "..navigation_detail
         end
         task.wait(.1)
     end
@@ -2396,16 +2396,24 @@ end
 local function start_farming()
     if not session.active then return end
     if session.hive_claim_active then
-        settings.farming=false
-        farm_status="Waiting for hive claim; farm queued"
+        settings.farming=true
+        farm_status="Waiting for hive claim; Auto Farm queued"
         if session.farm_after_claim then return end
-        session.farm_after_claim=true
+        local ticket={}
+        session.farm_after_claim=ticket
         local id=farm_generation
+        session.diagnostics.record("farm","queued_after_claim",{id=id})
         task.spawn(function()
-            while session.active and session.hive_claim_active and id==farm_generation and session.farm_after_claim do task.wait(.2) end
-            local queued=session.farm_after_claim
+            local deadline=os.clock()+120
+            while session.active and session.hive_claim_active and id==farm_generation
+                and session.farm_after_claim==ticket and settings.farming and os.clock()<deadline do task.wait(.2) end
+            if not session.active or id~=farm_generation or session.farm_after_claim~=ticket or not settings.farming then return end
             session.farm_after_claim=false
-            if session.active and queued and id==farm_generation then start_farming() end
+            if session.hive_claim_active then
+                stop_hive_claim()
+                session.diagnostics.record("farm","hive_wait_expired",{})
+            end
+            start_farming()
         end)
         return
     end
@@ -2426,11 +2434,20 @@ local function start_farming()
     task.spawn(function()
         local ok,err=xpcall(function()
             local recovery=0
+            local navigation_retries=0
+            local unavailable_since=nil
             while farm_active(id) do
                 local character=player.Character
                 local humanoid=character and character:FindFirstChildOfClass("Humanoid")
                 local root=character and character:FindFirstChild("HumanoidRootPart")
-                if not humanoid or not root or humanoid.Health<=0 then farm_status="Character unavailable";break end
+                if not humanoid or not root or humanoid.Health<=0 or root.Anchored or humanoid.WalkSpeed<=0 then
+                    unavailable_since=unavailable_since or os.clock()
+                    farm_status="Waiting for character and movement readiness"
+                    if os.clock()-unavailable_since>=25 then farm_status="Character unavailable after 25s";break end
+                    task.wait(.25)
+                    continue
+                end
+                unavailable_since=nil
                 local pollen,capacity=backpack_stats()
                 if pollen and capacity and pollen>=capacity then
                     if not settings.convert then farm_status="Backpack full | Auto Convert disabled";break end
@@ -2448,8 +2465,16 @@ local function start_farming()
                         farm_status="Walking to "..field_name
                         local reached,why=wait_farm_navigation(id,navigate(),310)
                         if not farm_active(id) then return end
-                        if not reached then farm_status="Navigation failed: "..why;break end
+                        if not reached then
+                            navigation_retries+=1
+                            farm_status="Navigation retry "..navigation_retries.."/2 | "..why
+                            session.diagnostics.record("farm","navigation_retry",{attempt=navigation_retries,reason=why})
+                            if navigation_retries>2 then farm_status="Navigation failed: "..why;break end
+                            task.wait(1)
+                            continue
+                        end
                     end
+                    navigation_retries=0
                     farm_status="Arrived | Starting collector"
                     if player.Character~=character or not root.Parent then farm_status="Character changed during travel";break end
                     local result,detail=gather_field(id,field_name,character,humanoid,root,target,region_state)
@@ -2501,6 +2526,10 @@ local function start_farming()
         settings.farming=false
         token_status="Idle"
         cancel_navigation()
+        if session.active then
+            main.Visible=true
+            warn("[ARIES] Auto Farm stopped: "..farm_status)
+        end
     end)
 end
 
@@ -2948,6 +2977,7 @@ local function toggle(parent,title,key,callback)
     local previous=nil
     local function sync()
         local enabled=settings[key]==true
+        if key=="farming" then text.Text=title..(session.farm_after_claim and " (waiting for hive)" or "") end
         if enabled==previous then return end
         previous=enabled
         animate(button,{BackgroundColor3=enabled and colors.accent or colors.disabled})
@@ -3126,7 +3156,7 @@ do
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
             farm={status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
-                queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
+                queued_after_claim=not not session.farm_after_claim,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
                 facing=facing.status,orientation_controller=facing.gyro~=nil},
             hive={status=hive_status,claiming=session.hive_claim_active==true},
             planters={status=P.status,scan=P.scan_detail,uncertain=P.uncertain,rows=plants,inventory_pending=P.inventory_pending==true,
@@ -3720,7 +3750,7 @@ do
         field_options[index]={button=option,stamp=stamp,name=name,mark=mark}
         option.Activated:Connect(function()
             local changed=settings.field~=field_name
-            local resume_farm=changed and farm_running
+            local resume_farm=changed and (farm_running or not not session.farm_after_claim)
             local resume_walk=changed and route_cache.busy and not resume_farm
             if changed then
                 stop_dig_test()
@@ -3802,7 +3832,7 @@ end)
 
 toggle(farming,"Auto farm","farming",function(enabled)
     if enabled then
-        if session.farm_after_claim then stop_farming() else start_farming() end
+        start_farming()
     else stop_farming() end
 end)
 do
@@ -4219,7 +4249,7 @@ print("[ARIES] Native navigation interface ready")
 session.diagnostics.record("session","ready",{})
 -- Optional hive startup must not prevent the interface from launching.
 task.defer(function()
-    if not session.active then return end
+    if not session.active or settings.farming or farm_running then return end
     local ok,err=xpcall(function() claim_hive(true) end,session.diagnostics.trace("startup_hive"))
     if not ok then
         session.hive_claim_active=false
