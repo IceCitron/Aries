@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-graph-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-graph-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -936,7 +936,7 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples)
+local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
@@ -983,7 +983,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     end
     local gravity=workspace.Gravity
     local jump_velocity=humanoid.UseJumpPower and humanoid.JumpPower or math.sqrt(2*gravity*humanoid.JumpHeight)
-    local max_rise=math.min(3.5,jump_velocity*jump_velocity/(2*math.max(gravity,1))*.6)
+    local max_rise=math.min(zone and 6 or 3.5,jump_velocity*jump_velocity/(2*math.max(gravity,1))*(zone and .82 or .6))
     local function jump_floor(x,z,from)
         if not settings.jump_routes or max_rise<2.2 then return nil end
         local hit=workspace:Raycast(Vector3.new(x,from.Y+max_rise+.3,z),Vector3.new(0,-max_rise,0),params)
@@ -1002,11 +1002,51 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
         local flight=(jump_velocity+math.sqrt(discriminant))/math.max(gravity,1)
         if horizontal.Magnitude>humanoid.WalkSpeed*flight*.75 then return false end
         local apex=delta.Y+.5
+        if zone then
+            -- Sweep a ballistic arc instead of assuming an instantaneous rise.
+            local body=Vector3.new(2.4,3.6,2.4)
+            local offset=Vector3.new(0,2.65,0)
+            local prev=from+offset
+            for i=1,6 do
+                local t=flight*i/6
+                local pos=from+offset+horizontal*(i/6)+Vector3.new(0,jump_velocity*t-gravity*t*t*.5,0)
+                if workspace:Blockcast(CFrame.new(prev),body,pos-prev,params) then return false end
+                prev=pos
+            end
+            local hit=surface_at(to,params)
+            return hit~=nil and math.abs(hit.Position.Y-to.Y)<.6 and
+                route_cache.side_support(hit,Vector3.new(-horizontal.Z,0,horizontal.X).Unit,params,1.2,1)
+        end
         local body=Vector3.new(3.2,3.6,3.2)
         local offset=Vector3.new(0,2.9,0)
         if workspace:Blockcast(CFrame.new(from+offset),body,Vector3.new(0,apex,0),params) then return false end
         if workspace:Blockcast(CFrame.new(from+offset+Vector3.new(0,apex,0)),body,horizontal,params) then return false end
         return not workspace:Blockcast(CFrame.new(to+offset+Vector3.new(0,.5,0)),body,Vector3.new(0,-.45,0),params)
+    end
+    -- A drop is a one-way edge. Sweep to the lip and down to solid ground.
+    local function drop_floor(from,x,z)
+        if not zone or not settings.jump_routes or center.Y>=from.Y+root_height-2 then return nil end
+        local delta=Vector3.new(x-from.X,0,z-from.Z)
+        if delta.Magnitude<2 or delta.Magnitude>10 then return nil end
+        local hit=workspace:Raycast(Vector3.new(x,from.Y+1,z),Vector3.new(0,-19,0),params)
+        if not hit or hit.Normal.Y<.8 or decorative_surface(hit.Instance) then return nil end
+        local to=hit.Position
+        local fall=from.Y-to.Y
+        if fall<2.5 or fall>18 or to.Y+root_height<center.Y-3 then return nil end
+        local side=Vector3.new(-delta.Z,0,delta.X).Unit
+        if not route_cache.side_support(hit,side,params,1.3,1)
+            or not route_cache.side_support(hit,delta.Unit,params,1.3,1) then return nil end
+        local body=Vector3.new(2.5,3.8,2.5)
+        local origin=from+Vector3.new(0,2.65,0)
+        if workspace:Blockcast(CFrame.new(origin),body,delta,params)
+            or workspace:Blockcast(CFrame.new(origin+delta),body,Vector3.new(0,-fall,0),params) then return nil end
+        -- Reject gaps: the path must go from the upper shelf to the lower floor.
+        for i=1,math.ceil(delta.Magnitude) do
+            local p=from+delta*(i/math.ceil(delta.Magnitude))
+            local floor=workspace:Raycast(p+Vector3.new(0,1,0),Vector3.new(0,-fall-2,0),params)
+            if not floor or floor.Normal.Y<.5 or decorative_surface(floor.Instance) then return nil end
+        end
+        return to
     end
     local function clear_edge(from,to)
         local delta=to-from
@@ -1176,11 +1216,15 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                     local x,z=origin.X+nx*spacing,origin.Z+nz*spacing
                     if math.abs(x-origin.X)<=limit_x and math.abs(z-origin.Z)<=limit_z then
                         local floor=floor_at(x,z,node.p.Y)
-                        local jumping=false
+                        local jumping,drop=false,false
                         if not floor or not clear_edge(node.p,floor) then
                             floor=jump_floor(x,z,node.p)
                             jumping=floor~=nil and clear_jump(node.p,floor)
-                            if not jumping then floor=nil end
+                            if not jumping then
+                                floor=drop_floor(node.p,x,z)
+                                drop=floor~=nil
+                                jumping=drop
+                            end
                         end
                         if floor then
                             local id=key(nx,nz,floor.Y)
@@ -1188,7 +1232,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                             local edge=world_key(node.p)..">"..world_key(floor)
                             if not closed[id] and (not best[id] or cost<best[id].g)
                                 and not blocked_edges[edge] then
-                                local next_node={x=nx,z=nz,p=floor,g=cost,f=cost+(zone and 1.45 or 1)*heuristic(floor),id=id,parent=node,edge=edge,jump=jumping}
+                                local next_node={x=nx,z=nz,p=floor,g=cost,f=cost+(zone and 1.45 or 1)*heuristic(floor),id=id,parent=node,edge=edge,jump=jumping,drop=drop}
                                 best[id]=next_node
                                 heap_push(open,next_node)
                             end
@@ -1284,6 +1328,14 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                 nodes=route and #route or 0,origin=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(center)})
         end
         if not route then return false,last_reason end
+        if maxCost then
+            local cost,prev=0,floor.Position
+            for _,step in ipairs(route) do
+                cost+=(step.p-prev).Magnitude+(step.jump and 2 or 0)
+                prev=step.p
+            end
+            if cost>=maxCost then return false,"Native route is shorter" end
+        end
         spacing=route.resolution or spacing
         local failed=false
         local index=1
@@ -1292,7 +1344,9 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
             if os.clock()-started>budget then return false,"Detour timed out" end
             local actual_floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
-            local clear=actual_floor and ((node.jump and clear_jump(actual_floor.Position,node.p)) or
+            local landing=node.drop and actual_floor and drop_floor(actual_floor.Position,node.p.X,node.p.Z)
+            local clear=actual_floor and ((landing and (landing-node.p).Magnitude<.75) or
+                (node.jump and not node.drop and clear_jump(actual_floor.Position,node.p)) or
                 (not node.jump and clear_edge(actual_floor.Position,node.p)))
             if not clear then
                 blocked_edges[node.edge]=true
@@ -1305,8 +1359,9 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             local edge=node.edge
             if not node.jump and (index==1 or not route[index-1].jump) then
                 local last=index
-                for j=index+1,math.min(#route,index+4) do
-                    if route[j].jump or route[j].ramp~=node.ramp or (route[j].p-actual_floor.Position).Magnitude>18 then break end
+                local reach=node.ramp and 36 or 18
+                for j=index+1,math.min(#route,index+(node.ramp and 14 or 4)) do
+                    if route[j].jump or route[j].ramp~=node.ramp or (route[j].p-actual_floor.Position).Magnitude>reach then break end
                     last=j
                 end
                 for j=last,index+1,-1 do
@@ -1314,21 +1369,26 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                     -- A clear centerline can still cut across a ramp edge.
                     -- Reject only this shortcut and keep the original leg available.
                     if not blocked_edges[shortcut] and clear_edge(actual_floor.Position,route[j].p)
-                        and route_cache.walk_corridor(humanoid,root.Position,route[j].p+Vector3.new(0,root_height,0),params,root_height,20,false) then
+                        and route_cache.walk_corridor(humanoid,root.Position,route[j].p+Vector3.new(0,root_height,0),params,root_height,reach,false,node.ramp~=nil) then
                         next_index=j;node=route[j];edge=shortcut;break
                     end
                 end
             end
-            navigation_status=(node.ramp and "Climbing ramp " or node.jump and "Jump shortcut " or "Following detour ")..next_index.."/"..#route
+            navigation_status=(node.drop and "Dropping to ledge " or node.ramp and "Following ramp " or node.jump and "Jump shortcut " or "Following detour ")..next_index.."/"..#route
             local target=node.p+Vector3.new(0,root_height,0)
             if node.jump then
                 if humanoid.FloorMaterial==Enum.Material.Air then failed=true;break end
-                humanoid.Jump=true
+                humanoid.Jump=not node.drop
+                session.diagnostics.record("navigation","ledge",{drop=node.drop==true,goal=session.diagnostics.vec(target)})
             end
             local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
             local supported=node.jump or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false,zone~=nil)
             local radius=node.jump and 2.2 or 1.25
-            if zone and (next_index==#route or node.ramp) then radius=1 end
+            if node.ramp and next_index<#route and route[next_index+1].ramp==node.ramp then
+                radius=math.clamp(humanoid.WalkSpeed*.12,1.5,2.6)
+            elseif zone and (next_index==#route or (route[next_index+1] and route[next_index+1].jump)) then
+                radius=1
+            end
             if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,radius,not node.jump) then
                 if zone then
                     last_reason=supported and "Movement stalled" or "Unsupported terrain"
@@ -1337,6 +1397,18 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                 blocked_edges[edge]=true
                 failed=true
                 break
+            end
+            if node.jump and zone then
+                local untilGround=os.clock()+1.5
+                while navigation_active(current,humanoid) and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<untilGround do
+                    task.wait(.03)
+                end
+                if not navigation_active(current,humanoid) then return false,"Cancelled" end
+                if humanoid.FloorMaterial==Enum.Material.Air or not at_position(root,target,3) then
+                    blocked_edges[edge]=true
+                    failed=true
+                    break
+                end
             end
             if inside(root.Position) then return remember(route) end
             index=next_index+1
@@ -2083,7 +2155,23 @@ do
         for _,field in ipairs(field_names) do names[normalize_name(field)]=true end
         for _,zone in ipairs(target.Parent:GetChildren()) do
             if zone~=target and names[normalize_name(zone.Name)] and (zone:IsA("BasePart") or zone:IsA("Model")) then
-                local hit=surface_at(center(zone),params)
+                -- Project the field onto the trip line and clamp to its interior.
+                -- Only the selected field is required to end at its center.
+                local cf,size=zone_bounds(zone)
+                local crossing=center(zone)
+                local d=goal-start.p
+                local len2=d.X*d.X+d.Z*d.Z
+                if size and len2>1 then
+                    local rel=crossing-start.p
+                    local t=math.clamp((rel.X*d.X+rel.Z*d.Z)/len2,0,1)
+                    local q=cf:PointToObjectSpace(start.p+d*t)
+                    crossing=cf:PointToWorldSpace(Vector3.new(math.clamp(q.X,-size.X*.4,size.X*.4),0,
+                        math.clamp(q.Z,-size.Z*.4,size.Z*.4)))
+                end
+                local hit=surface_at(crossing,params)
+                if not hit or hit.Normal.Y<.5 or decorative_surface(hit.Instance) or math.abs(hit.Position.Y-crossing.Y)>5 then
+                    hit=surface_at(center(zone),params)
+                end
                 if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
                     add(hit.Position+Vector3.new(0,3,0),zone.Name)
                 end
@@ -2135,9 +2223,11 @@ do
                     if done[b] or visited[b] or b==start or (denied[a] and denied[a][b]) then continue end
                     local delta=b.p-a.p
                     local climb=a.other==b
-                    if not climb and (math.abs(delta.Y)>7 or delta.Magnitude>210) then continue end
+                    local descent=settings.jump_routes and delta.Y< -7 and delta.Y>=-18 and delta.Magnitude<=125
+                        and b.p.Y>=goal.Y-3
+                    if not climb and ((math.abs(delta.Y)>7 and not descent) or delta.Magnitude>210) then continue end
                     local saved=links[link_id(a,b)]
-                    local weight=delta.Magnitude+(climb and 1 or 8+math.abs(delta.Y)*2)
+                    local weight=delta.Magnitude+(climb and 1 or descent and 10 or 8+math.abs(delta.Y)*2)
                     local trail=saved and route_cache.trails[saved]
                     if trail and trail.group==root.CollisionGroup and trail.jump==settings.jump_routes then weight*=.8 end
                     if not dist[b] or cost+weight<dist[b] then
@@ -2245,7 +2335,9 @@ do
         end
         local function follow(edge)
             local points=edge.points
+            local through=0
             for i,wp in ipairs(points) do
+                if i<=through then continue end
                 if not active() then return false end
                 if arrived() then return true end
                 local jump=wp.Action==Enum.PathWaypointAction.Jump
@@ -2253,11 +2345,21 @@ do
                 local point=wp.Position
                 local floor=route_cache.waypoint_floor(point,params)
                 if floor then point=floor.Position+Vector3.new(0,3,0) end
+                if not jump and floor and floor.Normal.Y<.985 and landed() then
+                    for j=i+1,math.min(i+6,#points) do
+                        if points[j].Action~=Enum.PathWaypointAction.Walk then break end
+                        local hit=route_cache.waypoint_floor(points[j].Position,params)
+                        if not hit or hit.Instance~=floor.Instance then break end
+                        local nextPoint=hit.Position+Vector3.new(0,3,0)
+                        if not route_cache.clear_walk(humanoid,root,nextPoint,params,32) then break end
+                        point,through=nextPoint,j
+                    end
+                end
                 local delta=point-root.Position
                 navigation_status="Walking to "..name
                 navigation_detail=edge.to.name.." | "..i.."/"..#points.." | Center "..math.floor((fixed-root.Position).Magnitude).." studs"
                 if jump and landed() then humanoid.Jump=true end
-                local radius=(jump or i==#points) and 1.25 or 2
+                local radius=(jump or math.max(i,through)==#points) and 1.25 or 2
                 if not walk_segment(humanoid,root,point,current,math.clamp(delta.Magnitude/math.max(1,humanoid.WalkSpeed)+3,4,8),
                     function() return not active() end,3.5,radius,not jump) then
                     return false
@@ -2292,6 +2394,23 @@ do
             navigation_status="Planning to "..name
             local edge=probe({p=root.Position},goal)
             if not active() then return end
+            -- Compare a short terrain crossing against a long native detour.
+            local delta=fixed-root.Position
+            if edge and settings.jump_routes and delta.Magnitude<=160 and math.abs(delta.Y)>2
+                and delta.Y>=-18 and delta.Y<=6 then
+                local length,prev=0,root.Position
+                for _,wp in ipairs(edge.points) do
+                    length+=(wp.Position-prev).Magnitude
+                    prev=wp.Position
+                end
+                if length>delta.Magnitude*1.2+6 then
+                    local origin=root.Position
+                    local crossed=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),
+                        current,15,target,true,nil,length-3)
+                    if not active() then return end
+                    if crossed or (root.Position-origin).Magnitude>3 then edge=nil end
+                end
+            end
             if edge then follow(edge) end
             if not active() then return end
             if not arrived() and settings.cannon_routes and cannon_fields[name] then
