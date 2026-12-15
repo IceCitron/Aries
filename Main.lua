@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="ramp-support-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="fast-ramp-navigation-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -598,6 +598,8 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
     local ground_start=ground_params_live and workspace:Raycast(root.Position,Vector3.new(0,-8,0),ground_params_live)
     local ground_height=ground_start and math.clamp(root.Position.Y-ground_start.Position.Y,2,4.5) or 3
     local air_since=nil
+    local start_position=root.Position
+    local horizontal_delta=Vector2.new(point.X-start_position.X,point.Z-start_position.Z)
     humanoid:MoveTo(point)
     -- Position progress is authoritative. MoveToFinished can belong to an
     -- earlier command, so never treat it as arrival or cancellation.
@@ -605,9 +607,12 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         if blocked and blocked() then return false end
         if close(reach_radius) then return true end
         local now=os.clock()
-        if guard_ground and humanoid.FloorMaterial==Enum.Material.Air and root.AssemblyLinearVelocity.Y< -5 then
+        if guard_ground and humanoid.FloorMaterial==Enum.Material.Air and root.AssemblyLinearVelocity.Y< -10 then
+            local moved=Vector2.new(root.Position.X-start_position.X,root.Position.Z-start_position.Z)
+            local t=horizontal_delta.Magnitude>.1 and math.clamp(moved:Dot(horizontal_delta)/horizontal_delta:Dot(horizontal_delta),0,1) or 0
+            local expected_y=start_position.Y+(point.Y-start_position.Y)*t
             air_since=air_since or now
-            if now-air_since>=.15 and not workspace:Raycast(root.Position,Vector3.new(0,-(ground_height+1.5),0),ground_params_live) then
+            if now-air_since>=.24 and root.Position.Y<expected_y-2.5 and not workspace:Raycast(root.Position,Vector3.new(0,-(ground_height+1.8),0),ground_params_live) then
                 humanoid:MoveTo(root.Position)
                 session.diagnostics.record("movement","unexpected_drop",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point)})
                 return false
@@ -646,53 +651,78 @@ end
 -- Require a supported corridor, not only a clear ray down the middle.
 -- Each side sample follows the local surface plane, so a lower floor
 -- beneath a raised ramp cannot be mistaken for a walkable ramp edge.
-function route_cache.side_support(hit,side,params,margin)
+function route_cache.side_support(hit,side,params,margin,tolerance)
     if not hit or hit.Normal.Y<.45 or decorative_surface(hit.Instance) then return false end
     for _,sign in ipairs({-1,1}) do
         local d=side*margin*sign
         local dy=-(hit.Normal.X*d.X+hit.Normal.Z*d.Z)/hit.Normal.Y
         local expected=hit.Position+d+Vector3.new(0,dy,0)
-        local support=workspace:Raycast(expected+Vector3.new(0,1.4,0),Vector3.new(0,-2.8,0),params)
+        local support=workspace:Raycast(expected+Vector3.new(0,2,0),Vector3.new(0,-4,0),params)
         if not support or support.Normal.Y<.45 or decorative_surface(support.Instance)
-            or math.abs(support.Position.Y-expected.Y)>.95 then return false end
+            or math.abs(support.Position.Y-expected.Y)>tolerance then return false end
     end
     return true
 end
 
-function route_cache.walk_corridor(humanoid,start,point,params,height,max_length,check_collision)
+-- Strict shortcuts retain a full-width margin. Short native path legs can
+-- cross ordinary ramp seams using a narrower, still two-sided corridor.
+function route_cache.walk_corridor(humanoid,start,point,params,height,max_length,check_collision,native_leg)
     local delta=point-start
     local horizontal=Vector3.new(delta.X,0,delta.Z)
     local flat=horizontal.Magnitude
-    if flat>(max_length or 32) then return false,false end
-    if flat<.4 then return math.abs(delta.Y)<2,false end
-    local support=workspace:Raycast(start,Vector3.new(0,-(height+2),0),params)
-    if not support or decorative_surface(support.Instance) then return false,false end
+    if flat>(max_length or 32) then return false,false,"distance" end
+    if flat<.4 then return math.abs(delta.Y)<2.7,false,"vertical" end
+    local support=workspace:Raycast(start,Vector3.new(0,-(height+2.5),0),params)
+    if not support or decorative_surface(support.Instance) then return false,false,"start support" end
+    local target=workspace:Raycast(point+Vector3.new(0,.75,0),Vector3.new(0,-(height+4),0),params)
+    if not target or target.Normal.Y<.45 or decorative_surface(target.Instance) then return false,false,"target support" end
+    if math.abs(target.Position.Y-(point.Y-height))>2.7 then return false,false,"target height" end
     local side=Vector3.new(-horizontal.Z,0,horizontal.X).Unit
     local previous=support.Position
-    local slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,50)))
-    local steep=support.Normal.Y<.985 or math.abs(delta.Y)>1
-    local steps=math.max(1,math.ceil(flat/1.25))
+    local slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,55)))
+    local steep=support.Normal.Y<.985 or target.Normal.Y<.985 or math.abs(target.Position.Y-support.Position.Y)>1
+    local steps=math.max(1,math.ceil(flat/(native_leg and 1.6 or 2)))
     for i=1,steps do
-        local sample=start:Lerp(point,i/steps)
-        local expected=sample.Y-height
-        local hit=workspace:Raycast(Vector3.new(sample.X,expected+2.5,sample.Z),Vector3.new(0,-5,0),params)
-        if not hit or hit.Normal.Y<.5 or decorative_surface(hit.Instance)
-            or math.abs(hit.Position.Y-expected)>1.8 then return false,steep end
+        local sample=support.Position:Lerp(target.Position,i/steps)
+        local hit=workspace:Raycast(sample+Vector3.new(0,2.25,0),Vector3.new(0,-4.5,0),params)
+        if not hit or hit.Normal.Y<.45 or decorative_surface(hit.Instance) then return false,steep,"center support" end
+        if math.abs(hit.Position.Y-sample.Y)>(native_leg and 2 or 1.6) then return false,steep,"height mismatch" end
         steep=steep or hit.Normal.Y<.985
         local step=hit.Position-previous
-        if math.abs(step.Y)>Vector2.new(step.X,step.Z).Magnitude*slope+.35 then return false,steep end
-        if not route_cache.side_support(hit,side,params,1.25) then return false,true end
-        if check_collision and workspace:Blockcast(CFrame.new(previous+Vector3.new(0,height+.6,0)),
-            Vector3.new(2.4,2,2.4),step,params) then return false,steep end
+        if math.abs(step.Y)>Vector2.new(step.X,step.Z).Magnitude*slope+(native_leg and .8 or .45) then
+            return false,steep,"grade"
+        end
+        if not route_cache.side_support(hit,side,params,native_leg and .75 or 1.25,native_leg and 1.5 or 1.1) then
+            return false,steep,"side support"
+        end
+        if check_collision and workspace:Blockcast(CFrame.new(previous+Vector3.new(0,height+.8,0)),
+            Vector3.new(2.4,1.8,2.4),step,params) then return false,steep,"collision" end
         previous=hit.Position
     end
     return true,steep
 end
 
+-- A ramp can be traversed continuously when its intermediate native
+-- waypoints really are collinear with the supported segment.
+function route_cache.aligned_goals(goals,first,last,start)
+    local finish=goals[last]
+    local delta=finish-start
+    local flat=Vector2.new(delta.X,delta.Z)
+    if flat.Magnitude<.5 then return false end
+    for i=first,last-1 do
+        local rel=goals[i]-start
+        local t=Vector2.new(rel.X,rel.Z):Dot(flat)/flat:Dot(flat)
+        if t<-.05 or t>1.05 then return false end
+        local error=goals[i]-start:Lerp(finish,math.clamp(t,0,1))
+        if Vector2.new(error.X,error.Z).Magnitude>.9 or math.abs(error.Y)>1.6 then return false end
+    end
+    return true
+end
+
 function route_cache.clear_walk(humanoid,root,point,params,max_length)
     local start=root.Position
     local support=workspace:Raycast(start,Vector3.new(0,-8,0),params)
-    if not support or humanoid.FloorMaterial==Enum.Material.Air then return false,false end
+    if not support or (humanoid.FloorMaterial==Enum.Material.Air and root.AssemblyLinearVelocity.Y< -12) then return false,false end
     local height=math.clamp(start.Y-support.Position.Y,2,4.5)
     return route_cache.walk_corridor(humanoid,start,point,params,height,max_length,true)
 end
@@ -740,19 +770,21 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
         local next_index=index
         local ground=workspace:Raycast(root.Position,Vector3.new(0,-(height+2),0),params)
         local ramp_leg=(ground and ground.Normal.Y<.985) or math.abs(goals[index].Y-root.Position.Y)>1.25
-        if not jumping and not ramp_leg and (index==1 or waypoints[index-1].Action~=Enum.PathWaypointAction.Jump) then
+        if not jumping and (index==1 or waypoints[index-1].Action~=Enum.PathWaypointAction.Jump) then
             -- Look ahead only across ordinary waypoints with live support.
             local farthest=index
             for j=index+1,math.min(#waypoints,index+5) do
                 if (blocked_index and j>=blocked_index) or waypoints[j].Action~=Enum.PathWaypointAction.Walk
-                    or (goals[j]-root.Position).Magnitude>24 then break end
+                    or (goals[j]-root.Position).Magnitude>(ramp_leg and 20 or 24) then break end
                 farthest=j
             end
             -- Farthest clear target first: fewer repeated casts and fewer
             -- short movement commands. Never merge across jump waypoints.
             for j=farthest,index+1,-1 do
                 local clear,sloped=route_cache.clear_walk(humanoid,root,goals[j],params,24)
-                if clear and not sloped then next_index=j;break end
+                if clear and (not sloped or route_cache.aligned_goals(goals,index,j,root.Position)) then
+                    next_index=j;ramp_leg=ramp_leg or sloped;break
+                end
             end
         end
         local point=goals[next_index]
@@ -760,7 +792,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
         local through_radius=nil
         -- Hand the next straight walking leg to Humanoid before its native
         -- arrival braking. Tight corners, jumps and final goals stay precise.
-        if not jumping and not ramp_leg and next_index<#waypoints and waypoints[next_index+1].Action==Enum.PathWaypointAction.Walk
+        if not jumping and next_index<#waypoints and waypoints[next_index+1].Action==Enum.PathWaypointAction.Walk
             and (not blocked_index or blocked_index>next_index+1) then
             local incoming=Vector2.new(-offset.X,-offset.Z)
             local next_delta=goals[next_index+1]-point
@@ -768,20 +800,23 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
             if incoming.Magnitude>.1 and outgoing.Magnitude>2 and incoming.Unit:Dot(outgoing.Unit)>.94
                 and math.abs(next_delta.Y)<=outgoing.Magnitude*.6+.3 then
                 local clear,sloped=route_cache.clear_walk(humanoid,root,goals[next_index+1],params,26)
-                if clear and not sloped then through_radius=math.min(math.clamp(humanoid.WalkSpeed*.16,2.3,4.2),outgoing.Magnitude*.65+1) end
+                if clear and (not sloped or route_cache.aligned_goals(goals,index,next_index+1,root.Position)) then
+                    through_radius=math.min(math.clamp(humanoid.WalkSpeed*.16,2.3,4.2),outgoing.Magnitude*.65+1)
+                    if sloped or ramp_leg then through_radius=math.min(through_radius,2.6) end
+                end
             end
         end
         local horizontal=Vector2.new(offset.X,offset.Z).Magnitude
-        if not jumping and horizontal>.9 and (ramp_leg or next_index==index) then
-            local supported,sloped=route_cache.walk_corridor(humanoid,root.Position,point,params,height,32,false)
+        if not jumping and horizontal>.9 and next_index==index then
+            local supported,sloped,reason=route_cache.walk_corridor(humanoid,root.Position,point,params,height,32,false,true)
             ramp_leg=ramp_leg or sloped
             if not supported then
-                session.diagnostics.record("path","unsupported_leg",{generation=current,index=index,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point)})
+                session.diagnostics.record("path","unsupported_leg",{generation=current,index=index,reason=reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point)})
                 return finish(false)
             end
         end
-        if ramp_leg then through_radius=1.15 end
-        if jumping or horizontal>(ramp_leg and 1.15 or 1.8) or math.abs(offset.Y)>(ramp_leg and 1.8 or 3) then
+        if ramp_leg and not through_radius then through_radius=1.9 end
+        if jumping or horizontal>(ramp_leg and 1.9 or 1.8) or math.abs(offset.Y)>(ramp_leg and 2.7 or 3) then
             if jumping and humanoid.FloorMaterial~=Enum.Material.Air then humanoid.Jump=true end
             navigation_status=(jumping and "Jump | " or "Walking | ")..math.floor((root.Position-destination).Magnitude).." studs"
             navigation_detail="Waypoint "..next_index.."/"..#waypoints
@@ -789,7 +824,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
             local function blocked()
                 return (abort and abort()) or (arrival and arrival()) or (blocked_index~=nil and blocked_index>=index and blocked_index<=next_index)
             end
-            if not walk_segment(humanoid,root,point,current,timeout,blocked,ramp_leg and 1.8 or (through_radius and 2.5 or 3.5),through_radius,not jumping) then
+            if not walk_segment(humanoid,root,point,current,timeout,blocked,ramp_leg and 2.7 or (through_radius and 2.5 or 3.5),through_radius,not jumping) then
                 if arrival and arrival() and navigation_active(current,humanoid) then return finish(true) end
                 session.diagnostics.record("path","waypoint_failed",{generation=current,index=next_index,action=wp.Action.Name,goal=session.diagnostics.vec(point),position=session.diagnostics.vec(root.Position)})
                 return finish(false)
@@ -1535,7 +1570,7 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
     local ramps=discover_ramps(humanoid,root,current)
     local used=visited or {}
     local params=ground_params(humanoid.Parent,root)
-    local floor=surface_at(root.Position,params)
+    local floor=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
     local root_height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
     local climbed=0
     for _=1,5 do
@@ -1576,6 +1611,16 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
             local ramp=candidate.ramp
             if not ramp.part.Parent then continue end
             local entrance=candidate.entry+Vector3.new(0,root_height,0)
+            local on_ramp=workspace:Raycast(root.Position,Vector3.new(0,-(root_height+2),0),params)
+            local resume_index=1
+            if on_ramp and on_ramp.Instance==ramp.part then
+                local distance=math.huge
+                for j=1,#ramp.points do
+                    local p=ramp.points[candidate.reverse and (#ramp.points-j+1) or j]+Vector3.new(0,root_height,0)
+                    if (p-root.Position).Magnitude<distance then resume_index=j;distance=(p-root.Position).Magnitude end
+                end
+                if distance<=5 then entrance=ramp.points[candidate.reverse and (#ramp.points-resume_index+1) or resume_index]+Vector3.new(0,root_height,0) end
+            end
             navigation_status="Approaching ramp"
             navigation_detail=ramp.part:GetFullName()
             local reached
@@ -1588,7 +1633,7 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
             used[ramp.part]=true
             if reached and navigation_active(current,humanoid) and (root.Position-entrance).Magnitude<=6 then
                 local complete=true
-                local index=1
+                local index=resume_index
                 local function point_at(i)
                     return ramp.points[candidate.reverse and (#ramp.points-i+1) or i]
                 end
@@ -1600,10 +1645,10 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
                     if not hit or hit.Instance~=ramp.part then complete=false;break end
                     -- Keep the ramp centerline; only merge where the whole
                     -- walking corridor remains supported.
-                    for j=index+1,math.min(index+3,#ramp.points) do
+                    for j=index+1,math.min(index+6,#ramp.points) do
                         local endpoint=point_at(j)
                         local delta=endpoint+Vector3.new(0,root_height,0)-root.Position
-                        if delta.Magnitude>12 then break end
+                        if delta.Magnitude>20 then break end
                         local clear=true
                         for k=index,j do
                             local sample=point_at(k)
@@ -1611,7 +1656,7 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
                             if not surface or surface.Instance~=ramp.part
                                 or math.abs(surface.Position.Y-sample.Y)>1 then clear=false;break end
                         end
-                        if not clear or not route_cache.clear_walk(humanoid,root,endpoint+Vector3.new(0,root_height,0),params,12) then break end
+                        if not clear or not route_cache.clear_walk(humanoid,root,endpoint+Vector3.new(0,root_height,0),params,20) then break end
                         next_index=j
                     end
                     navigation_status=(candidate.reverse and "Descending ramp " or "Climbing ramp ")..next_index.."/"..#ramp.points
@@ -1619,15 +1664,15 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
                     humanoid.Jump=false
                     local function walk_sample(sample,timeout)
                         local goal=sample+Vector3.new(0,root_height,0)
-                        if at_position(root,goal,1.1) and math.abs(root.Position.Y-goal.Y)<=1.8 then return true end
-                        local supported=route_cache.walk_corridor(humanoid,root.Position,goal,params,root_height,14,false)
+                        if at_position(root,goal,1.9) and math.abs(root.Position.Y-goal.Y)<=2.7 then return true end
+                        local supported,_,reason=route_cache.walk_corridor(humanoid,root.Position,goal,params,root_height,22,false,true)
                         if not supported then
-                            session.diagnostics.record("path","ramp_edge_rejected",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(goal)})
+                            session.diagnostics.record("path","ramp_edge_rejected",{generation=current,reason=reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(goal)})
                             return false
                         end
-                        return walk_segment(humanoid,root,goal,current,timeout,nil,1.8,1.15,true)
+                        return walk_segment(humanoid,root,goal,current,timeout,nil,2.7,2.2,true)
                     end
-                    local reached_sample=walk_sample(point_at(next_index),5)
+                    local reached_sample=walk_sample(point_at(next_index),math.clamp((root.Position-point_at(next_index)).Magnitude/math.max(1,humanoid.WalkSpeed)+2.5,4,8))
                     if not reached_sample and next_index~=index and navigation_active(current,humanoid) and humanoid.FloorMaterial~=Enum.Material.Air then
                         next_index=index
                         reached_sample=walk_sample(p,4)
@@ -1742,7 +1787,8 @@ function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
     local best,best_cost,last_reason
     local attempted,pruned=0,0
     local started=os.clock()
-    local deadline=math.min(started+16,route_cache.deadline or math.huge)
+    local deadline=math.min(started+6,route_cache.deadline or math.huge)
+    local selection_reason="exhausted"
     local function measure(path,destination)
         local waypoints=path:GetWaypoints()
         if #waypoints==0 then return nil end
@@ -1785,7 +1831,12 @@ function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
             pruned=#ranked-i+1
             break
         end
-        if attempted>=limit or os.clock()>=deadline then exhausted=false;break end
+        -- Stop spending time on marginal improvements once a viable route
+        -- is known. Exact lower-bound pruning above still takes precedence.
+        if best_cost and (candidate.bound>=best_cost*.90 or attempted>=3 or os.clock()-started>=1.5) then
+            exhausted=false;selection_reason="fast viable route";break
+        end
+        if attempted>=limit or os.clock()>=deadline then exhausted=false;selection_reason="planning budget";break end
         local destination=candidate.destination
         local id=route_key(destination)
         if failed[id] then continue end
@@ -1818,7 +1869,7 @@ function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
         end
     end
     session.diagnostics.record("path","shortest_selection",{tested=attempted,candidates=#ranked,pruned=pruned,complete=exhausted,
-        length=best_cost,destination=best and session.diagnostics.vec(best.destination),direct=best and best.direct==true,
+        length=best_cost,selection_reason=selection_reason,destination=best and session.diagnostics.vec(best.destination),direct=best and best.direct==true,
         cached=best and best.cached==true,elapsed_ms=math.round((os.clock()-started)*1000)})
     if best then best.complete=exhausted;best.tested=attempted;best.candidates=#ranked end
     return best,last_reason or "No native route"
@@ -1931,11 +1982,11 @@ local function navigate(target_override,label_override)
             if not active() then return end
 
             local native_origin=root.Position
-            if native_pass(#points) then return end
+            if native_pass(math.min(#points,6)) then return end
             if not active() then return end
             -- A failed traversal can still get us around an obstacle. Try
             -- the destination again from that new position before detouring.
-            if (root.Position-native_origin).Magnitude>=8 then
+            if (root.Position-native_origin).Magnitude>=5 then
                 session.diagnostics.record("navigation","local_replan",{generation=current,position=session.diagnostics.vec(root.Position)})
                 if native_pass(8) then return end
                 if not active() then return end
