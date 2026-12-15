@@ -27,7 +27,7 @@ shared_env.AriesSession=session
 print("[ARIES] Session initialized")
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-5",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hybrid-navigation-6",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -341,7 +341,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Nav test 5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Nav test 6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -624,6 +624,7 @@ function route_cache.drive(humanoid,root,goals,current,abort,arrival,deadline,fi
     local jump_at=nil
     local air_at=nil
     local last_status=0
+    local terrain=source=="terrain_graph"
     local ok,reached,reason=xpcall(function()
         local function apply()
             if not valid() then return end
@@ -653,8 +654,8 @@ function route_cache.drive(humanoid,root,goals,current,abort,arrival,deadline,fi
             local incoming=Vector2.new(goal.point.X-previous.X,goal.point.Z-previous.Z)
             local velocity=root.AssemblyLinearVelocity
             local is_final=index==#goals
-            local radius=is_final and (final_radius or 1.5) or 1.15
-            local vertical_limit=is_final and (final_vertical or 4) or 4.5
+            local radius=is_final and (final_radius or 1.5) or (terrain and 1 or 1.15)
+            local vertical_limit=is_final and (final_vertical or 4) or (terrain and 2.8 or 4.5)
             local passed=false
             if not is_final and not goal.jump and incoming.Magnitude>.1 then
                 local axis=incoming.Unit
@@ -662,10 +663,10 @@ function route_cache.drive(humanoid,root,goals,current,abort,arrival,deadline,fi
                 local next_delta=goals[index+1].point-goal.point
                 local outgoing=Vector2.new(next_delta.X,next_delta.Z)
                 local straight=outgoing.Magnitude>.1 and outgoing.Unit:Dot(axis)>.85 and not goals[index+1].jump
-                local lead=straight and math.clamp(forward*.08,.65,2.1) or .65
+                local lead=straight and math.clamp(forward*.08,.65,terrain and 1.5 or 2.1) or (terrain and .25 or .65)
                 local along=delta:Dot(axis)
                 local lateral=(delta-axis*along).Magnitude
-                passed=along<=lead and lateral<=1.5 and distance<=4 and vertical<=vertical_limit
+                passed=along<=lead and lateral<=(terrain and 1 or 1.5) and distance<=(terrain and 2.5 or 4) and vertical<=vertical_limit
             end
             if goal.jump and not jumped then
                 if not settings.jump_routes then return false,"Jump disabled" end
@@ -708,7 +709,7 @@ function route_cache.drive(humanoid,root,goals,current,abort,arrival,deadline,fi
             end
             if now-last_status>.25 then
                 last_status=now
-                navigation_detail="Native controller | Waypoint "..index.."/"..#goals
+                navigation_detail=(terrain and "Terrain" or "Native").." controller | Waypoint "..index.."/"..#goals
             end
             RunService.Heartbeat:Wait()
         end
@@ -769,83 +770,157 @@ local function stage_native(humanoid,root,point,current,wide,abort)
     return reached
 end
 
--- A bounded connector search for a start outside the native mesh.
--- No movement is issued unless a supported corridor AND a native onward
--- route have both been found. This is not a general terrain pathfinder.
-function route_cache.find_connector(humanoid,root,destination,params,current,active)
+-- Independent, lazy 3D surface graph. Unlike the connector probe, this
+-- planner does not require ANY successful native path before walking.
+-- Each edge is sampled against actual collidable terrain and body clearance.
+function route_cache.terrain_plan(humanoid,root,cf,size,exact,params,active)
     local origin=root.Position
-    local floor=workspace:Raycast(origin,Vector3.new(0,-9,0),params)
-    if not floor or floor.Normal.Y<.45 or decorative_surface(floor.Instance) then
-        return nil,"No ground under start"
-    end
+    local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
+    if not floor or decorative_surface(floor.Instance) then return nil,"No start surface" end
     local height=math.clamp(origin.Y-floor.Position.Y,2,4.5)
-    local delta=destination-origin
-    local direction=Vector3.new(delta.X,0,delta.Z)
-    if direction.Magnitude<1 then return nil,"Destination has no horizontal approach" end
-    direction=direction.Unit
+    local step_size=4
     local slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,50)))
-    local candidates={}
-    local function supported(hit,side)
-        if not hit or hit.Normal.Y<.6 or decorative_surface(hit.Instance) then return false end
-        for _,sign in ipairs({-1,1}) do
-            local offset=side*1.25*sign
-            local y=-(hit.Normal.X*offset.X+hit.Normal.Z*offset.Z)/hit.Normal.Y
-            local p=hit.Position+offset+Vector3.new(0,y,0)
-            local side_hit=workspace:Raycast(p+Vector3.new(0,1.3,0),Vector3.new(0,-2.6,0),params)
-            if not side_hit or side_hit.Normal.Y<.6 or decorative_surface(side_hit.Instance)
-                or math.abs(side_hit.Position.Y-p.Y)>.9 then return false end
-        end
-        return true
+    local started=os.clock()
+    local deadline=math.min(started+8,route_cache.deadline or math.huge)
+    local dx=math.max(0,size.X*.5-3)
+    local dz=math.max(0,size.Z*.5-3)
+    local max_distance=math.min(420,math.max(100,(origin-cf.Position).Magnitude+90))
+    local dirs={{1,0},{0,1},{-1,0},{0,-1},{1,1},{-1,1},{-1,-1},{1,-1}}
+    local stats={expanded=0,edges=0,accepted=0,support=0,grade=0,collision=0,side=0}
+    local function heuristic(p)
+        local q=cf:PointToObjectSpace(p)
+        local x=exact and math.max(0,math.abs(q.X)-2) or math.max(0,math.abs(q.X)-dx)
+        local z=exact and math.max(0,math.abs(q.Z)-2) or math.max(0,math.abs(q.Z)-dz)
+        local y=math.max(0,math.abs(p.Y-(cf.Position.Y+height))-3)
+        return math.sqrt(x*x+y*y+z*z)
     end
-    for heading=0,11 do
-        if not active() then return nil,"Cancelled" end
-        local angle=heading*math.pi/6
-        local dir=Vector3.new(direction.X*math.cos(angle)-direction.Z*math.sin(angle),0,
-            direction.X*math.sin(angle)+direction.Z*math.cos(angle))
-        local side=Vector3.new(-dir.Z,0,dir.X)
-        local previous=floor.Position
-        local goals={}
-        local best,best_score
-        for i=1,16 do
-            local xz=origin+dir*(i*2)
-            local hit=workspace:Raycast(Vector3.new(xz.X,previous.Y+2.4,xz.Z),Vector3.new(0,-4.8,0),params)
-            if not supported(hit,side) then break end
-            local step=hit.Position-previous
-            if math.abs(step.Y)>math.min(1.8,2*slope+.25) then break end
-            if workspace:Blockcast(CFrame.new(previous+Vector3.new(0,height+.65,0)),
-                Vector3.new(2.4,1.8,2.4),step,params) then break end
-            previous=hit.Position
-            local point=hit.Position+Vector3.new(0,height,0)
-            goals[#goals+1]={point=point,jump=false}
-            if i>=4 and i%4==0 then
-                local score=(point-destination).Magnitude+math.abs(point.Y-destination.Y)*.8+i*.5
-                if not best_score or score<best_score then
-                    best_score=score
-                    best={point=point,goals=table.clone(goals),score=score,heading=heading}
-                end
+    local function goal(p)
+        local q=cf:PointToObjectSpace(p)
+        if exact then
+            return Vector2.new(q.X,q.Z).Magnitude<=3 and math.abs(p.Y-cf.Position.Y)<=math.max(6,size.Y*.5+4)
+        end
+        return math.abs(q.X)<=dx and math.abs(q.Z)<=dz
+            and math.abs(q.Y)<=math.max(6,size.Y*.5+3)
+            and math.abs(p.Y-height-cf.Position.Y)<=math.max(5,size.Y*.5+3)
+    end
+    local function key(ix,iz,y)
+        return ix..":"..iz..":"..math.floor(y/1.5+.5)
+    end
+    local function edge(from,tx,tz)
+        stats.edges+=1
+        local d=Vector3.new(tx-from.X,0,tz-from.Z)
+        local distance=d.Magnitude
+        if distance<.05 then return from end
+        local side=Vector3.new(-d.Z,0,d.X).Unit
+        local samples=math.ceil(distance/1.75)
+        local previous=from
+        for i=1,samples do
+            local p=from+d*(i/samples)
+            local hit=workspace:Raycast(Vector3.new(p.X,previous.Y+2.7,p.Z),Vector3.new(0,-5.4,0),params)
+            if not hit or hit.Normal.Y<.55 or decorative_surface(hit.Instance) then stats.support+=1;return nil end
+            local change=hit.Position-previous
+            local horizontal=Vector2.new(change.X,change.Z).Magnitude
+            if math.abs(change.Y)>math.min(2.1,horizontal*slope+.4) then stats.grade+=1;return nil end
+            for _,sign in ipairs({-1,1}) do
+                local offset=side*1.1*sign
+                local y=-(hit.Normal.X*offset.X+hit.Normal.Z*offset.Z)/hit.Normal.Y
+                local expected=hit.Position+offset+Vector3.new(0,y,0)
+                local lateral=workspace:Raycast(expected+Vector3.new(0,1.45,0),Vector3.new(0,-2.9,0),params)
+                if not lateral or lateral.Normal.Y<.5 or decorative_surface(lateral.Instance)
+                    or math.abs(lateral.Position.Y-expected.Y)>1.15 then stats.side+=1;return nil end
             end
+            if workspace:Blockcast(CFrame.new(previous+Vector3.new(0,height+.45,0)),
+                Vector3.new(2.4,2.4,2.4),change,params) then stats.collision+=1;return nil end
+            previous=hit.Position
         end
-        if best then candidates[#candidates+1]=best end
-        if heading%4==3 then task.wait() end
+        stats.accepted+=1
+        return previous
     end
-    table.sort(candidates,function(a,b) return a.score<b.score end)
-    session.diagnostics.record("path","connector_candidates",{count=#candidates,origin=session.diagnostics.vec(origin),
-        floor=session.diagnostics.vec(floor.Position),target=session.diagnostics.vec(destination)})
-    local deadline=math.min(os.clock()+3.5,route_cache.deadline or math.huge)
-    for i=1,math.min(#candidates,6) do
-        if not active() or os.clock()>=deadline or (root.Position-origin).Magnitude>3 then break end
-        local candidate=candidates[i]
-        route_cache.stats.plans+=1
-        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=6})
-        local ok=session.diagnostics.compute(path,candidate.point,destination,"connector_onward")
-        local viable=ok and path.Status==Enum.PathStatus.Success and #path:GetWaypoints()>0
-        path:Destroy()
-        if viable and active() and (root.Position-origin).Magnitude<=3 then
-            session.diagnostics.record("path","connector_selected",{point=session.diagnostics.vec(candidate.point),heading=candidate.heading,segments=#candidate.goals})
-            return candidate
+    -- Binary heap; immutable queue entries let us discard stale costs.
+    local heap={}
+    local function push(node)
+        local i=#heap+1
+        while i>1 do
+            local parent=math.floor(i/2)
+            if heap[parent].f<=node.f then break end
+            heap[i]=heap[parent];i=parent
+        end
+        heap[i]=node
+    end
+    local function pop()
+        local first=heap[1]
+        local last=table.remove(heap)
+        if #heap>0 then
+            local i=1
+            while i*2<=#heap do
+                local child=i*2
+                if child<#heap and heap[child+1].f<heap[child].f then child+=1 end
+                if heap[child].f>=last.f then break end
+                heap[i]=heap[child];i=child
+            end
+            heap[i]=last
+        end
+        return first
+    end
+    local start={ix=0,iz=0,p=floor.Position,g=0}
+    start.key=key(0,0,start.p.Y)
+    start.f=heuristic(start.p+Vector3.new(0,height,0))*1.12
+    local best={[start.key]=start}
+    push(start)
+    local found
+    session.diagnostics.record("path","terrain_start",{origin=session.diagnostics.vec(origin),floor=session.diagnostics.vec(floor.Position),target=session.diagnostics.vec(cf.Position),spacing=step_size})
+    while #heap>0 and stats.expanded<5500 and os.clock()<deadline do
+        if not active() or (root.Position-origin).Magnitude>3 then return nil,"Terrain search cancelled" end
+        local n=pop()
+        if best[n.key]~=n then continue end
+        stats.expanded+=1
+        if goal(n.p+Vector3.new(0,height,0)) then found=n;break end
+        for _,dir in ipairs(dirs) do
+            local ix,iz=n.ix+dir[1],n.iz+dir[2]
+            local tx,tz=origin.X+ix*step_size,origin.Z+iz*step_size
+            if Vector2.new(tx-origin.X,tz-origin.Z).Magnitude>max_distance then continue end
+            local p=edge(n.p,tx,tz)
+            if not p then continue end
+            local k=key(ix,iz,p.Y)
+            local g=n.g+(p-n.p).Magnitude
+            if best[k] and best[k].g<=g+.001 then continue end
+            local next_node={ix=ix,iz=iz,p=p,g=g,key=k,parent=n}
+            next_node.f=g+heuristic(p+Vector3.new(0,height,0))*1.12
+            best[k]=next_node
+            push(next_node)
+        end
+        if stats.expanded%24==0 then
+            navigation_detail="Terrain search | "..stats.expanded.." nodes"
+            task.wait()
         end
     end
-    return nil,#candidates==0 and "No supported nearby connector" or "No native route from nearby connectors"
+    local reason=found and "Route found" or (#heap==0 and "No connected walking surface" or "Terrain search budget exhausted")
+    local goals={}
+    if found then
+        local chain={}
+        local n=found
+        while n do chain[#chain+1]=n;n=n.parent end
+        -- Only merge consecutive grid edges with the same direction.
+        -- All intermediate support checks remain valid; corners stay intact.
+        local i=#chain-1
+        while i>=1 do
+            local previous=chain[i+1]
+            local a=chain[i]
+            local vx,vz=a.ix-previous.ix,a.iz-previous.iz
+            local j=i
+            while j>1 and i-j<3 and chain[j-1].ix-chain[j].ix==vx
+                and chain[j-1].iz-chain[j].iz==vz do j-=1 end
+            goals[#goals+1]={point=chain[j].p+Vector3.new(0,height,0),jump=false}
+            i=j-1
+        end
+    end
+    stats.elapsed_ms=math.round((os.clock()-started)*1000)
+    stats.reason=reason
+    stats.waypoints=#goals
+    stats.length=found and found.g or nil
+    session.diagnostics.record("path","terrain_end",stats)
+    if #goals==0 then return nil,reason end
+    return goals,reason,found.g
 end
 
 local function navigate(target_override,label_override)
@@ -858,8 +933,8 @@ local function navigate(target_override,label_override)
     route_cache.deadline=os.clock()+120
     route_cache.stats.plans=0;route_cache.stats.replans=0;route_cache.stats.stalls=0
     navigation_status="Finding "..field_name
-    navigation_detail="Native navigation baseline"
-    session.diagnostics.record("navigation","start",{generation=current,field=field_name,engine="native-baseline"})
+    navigation_detail="Hybrid navigation"
+    session.diagnostics.record("navigation","start",{generation=current,field=field_name,engine="native+terrain"})
     task.spawn(function()
         local owned_path,best_path
         local started=os.clock()
@@ -884,14 +959,13 @@ local function navigate(target_override,label_override)
                 local floor=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
                 return floor~=nil and not decorative_surface(floor.Instance) and math.abs(floor.Position.Y-cf.Position.Y)<=math.max(5,size.Y*.5+3)
             end
-            local function done()
+            local function done(method)
                 navigation_status="Destination reached"
-                navigation_detail=string.format("Native route | %.1fs",os.clock()-started)
+                navigation_detail=string.format("%s | %.1fs",method or "Native route",os.clock()-started)
             end
             local tried={}
             local reason="No native path"
-            local connector_used=false
-            for attempt=1,5 do
+            for attempt=1,3 do
                 if not active() then return end
                 local land=os.clock()+4
                 while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<land do task.wait(.1) end
@@ -904,7 +978,7 @@ local function navigate(target_override,label_override)
                 local best_point,best_length,best_key
                 local count=0
                 local plan_start=os.clock()
-                local mode=attempt==1 and "root" or (attempt==2 and "ground_target" or (attempt==3 and "ground_both" or "root"))
+                local mode=attempt==1 and "root" or "ground_both"
                 for _,point in ipairs(points) do
                     if not active() or count>=3 or (best_path and os.clock()-plan_start>1.5) then break end
                     local key=mode..":"..string.format("%.0f:%.0f:%.0f>%.0f:%.0f:%.0f",origin.X/5,origin.Y/5,origin.Z/5,point.X/2,point.Y/2,point.Z/2)
@@ -960,25 +1034,26 @@ local function navigate(target_override,label_override)
                             break
                         end
                     end
-                    if attempt==4 and not connector_used and #points>0 then
-                        connector_used=true
-                        navigation_status="Checking nearby native-mesh connection"
-                        local connector,why=route_cache.find_connector(humanoid,root,points[1],params,current,active)
-                        if not active() then return end
-                        if connector then
-                            navigation_status="Walking supported connector"
-                            local reached,detail=route_cache.drive(humanoid,root,connector.goals,current,
-                                function() return not active() end,arrived,math.min(os.clock()+10,route_cache.deadline),1.5,2.5,"connector")
-                            if arrived() then done();return end
-                            session.diagnostics.record("path","connector_end",{ok=reached,reason=detail,position=session.diagnostics.vec(root.Position)})
-                            if not reached then reason=detail or "Connector failed";break end
-                            tried={}
-                        else
-                            reason=why or "No nearby native-mesh connection"
-                            session.diagnostics.record("path","connector_failed",{reason=reason})
-                            break
-                        end
-                    elseif count==0 and attempt==5 then break end
+                end
+                if attempt>=2 then
+                    if not active() then return end
+                    navigation_status="Planning independent terrain route"
+                    local before=root.Position
+                    route_cache.stats.plans+=1
+                    local goals,why,length=route_cache.terrain_plan(humanoid,root,cf,size,target_override~=nil,params,active)
+                    if not active() then return end
+                    if not goals then reason=why;break end
+                    navigation_status="Following terrain route"
+                    local reached,detail=route_cache.drive(humanoid,root,goals,current,
+                        function() return not active() end,arrived,
+                        math.min(os.clock()+math.clamp(length/math.max(humanoid.WalkSpeed,1)*2+8,12,75),route_cache.deadline),1.2,2.8,"terrain_graph")
+                    if arrived() then done("Terrain route");return end
+                    if not active() then return end
+                    reason=detail or "Terrain route incomplete"
+                    session.diagnostics.record("path","terrain_follow_end",{ok=reached,reason=reason,position=session.diagnostics.vec(root.Position)})
+                    if (root.Position-before).Magnitude<5 then break end
+                    route_cache.stats.replans+=1
+                    tried={}
                 end
             end
             navigation_status="No reachable path: "..field_name
@@ -2635,6 +2710,9 @@ local function start_farming()
                         if not farm_active(id) then return end
                         if not reached then
                             navigation_retries+=1
+                            if why:find("No connected walking surface",1,true) or why:find("Terrain search budget exhausted",1,true) then
+                                farm_status="Navigation failed: "..why;break
+                            end
                             farm_status="Navigation retry "..navigation_retries.."/2 | "..why
                             session.diagnostics.record("farm","navigation_retry",{attempt=navigation_retries,reason=why})
                             if navigation_retries>2 then farm_status="Navigation failed: "..why;break end
@@ -4042,7 +4120,7 @@ end
 toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
 toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
 toggle(farming,"Native path jumps","jump_routes")
-card(farming,"Navigation test build: native walking only. Cannon and background routing are disabled.",66)
+card(farming,"Navigation test build: native + independent terrain routes. Cannon and background routing are disabled.",66)
 local hive_selector=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,50),
     BackgroundColor3=colors.card,
