@@ -1929,6 +1929,176 @@ function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
     return best,last_reason or "No native route"
 end
 
+-- Field travel has one immutable destination per live zone. No perimeter sampling.
+do
+    local centers=setmetatable({},{__mode="k"})
+    local function center(zone)
+        if not centers[zone] then
+            local cf=zone_bounds(zone)
+            centers[zone]=cf.Position
+        end
+        return centers[zone]
+    end
+
+    -- Search directed connections lazily. Test the destination first from
+    -- every reachable zone and never execute an incomplete chain.
+    local function connect(start,goal,via,probe,active)
+        local queue={}
+        local reached={[start]=true}
+        local function expand(node)
+            local last=probe(node,goal)
+            if last then
+                local chain={last}
+                while node.edge do
+                    table.insert(chain,1,node.edge)
+                    node=node.parent
+                end
+                return chain
+            end
+            for _,nextNode in ipairs(via()) do
+                if not reached[nextNode] then
+                    local cost=node.cost+(node.p-nextNode.p).Magnitude
+                    table.insert(queue,{from=node,to=nextNode,cost=cost,
+                        score=cost+(nextNode.p-goal.p).Magnitude*1.25})
+                end
+            end
+        end
+        local result=expand(start)
+        while not result and #queue>0 and active() do
+            table.sort(queue,function(a,b) return a.score>b.score end)
+            local link=table.remove(queue)
+            if not reached[link.to] then
+                local edge=probe(link.from,link.to)
+                if edge then
+                    reached[link.to]=true
+                    link.to.parent,link.to.edge,link.to.cost=link.from,edge,link.cost
+                    result=expand(link.to)
+                end
+            end
+        end
+        return result
+    end
+
+    function route_cache.walk_center(humanoid,root,target,name,current)
+        local params=ground_params(humanoid.Parent,root)
+        local fixed=center(target)
+        local goal={p=fixed,name=name}
+        local function active()
+            return navigation_active(current,humanoid) and root.Parent==humanoid.Parent and target.Parent~=nil
+        end
+        local function landed()
+            return humanoid.FloorMaterial~=Enum.Material.Air
+        end
+        local function arrived()
+            return landed() and at_position(root,fixed,2)
+        end
+        session.diagnostics.record("navigation","target_resolved",{generation=current,field=name,
+            center=session.diagnostics.vec(fixed),origin=session.diagnostics.vec(root.Position),candidates=1})
+        local zones
+        local function via()
+            if zones then return zones end
+            zones={}
+            local names={}
+            for _,field in ipairs(field_names) do names[normalize_name(field)]=field end
+            for _,zone in ipairs(target.Parent:GetChildren()) do
+                local field=names[normalize_name(zone.Name)]
+                if zone~=target and field and (zone:IsA("BasePart") or zone:IsA("Model")) then
+                    table.insert(zones,{name=field,p=center(zone)})
+                end
+            end
+            return zones
+        end
+        local blocked={}
+        local avoided={}
+        local function probe(a,b)
+            if not active() or blocked[b.name] then return nil end
+            local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,
+                AgentCanJump=settings.jump_routes,WaypointSpacing=5})
+            route_cache.stats.plans+=1
+            local ok=session.diagnostics.compute(path,a.p,b.p,"center")
+            local points=ok and path.Status==Enum.PathStatus.Success and path:GetWaypoints()
+            path:Destroy()
+            if not active() or not points or #points==0 then return nil end
+            local last=points[#points].Position
+            if not route_cache.endpoint_ok(last,b.p) then return nil end
+            for _,wp in ipairs(points) do
+                for _,bad in ipairs(avoided) do
+                    if (wp.Position-bad).Magnitude<3 and (wp.Position-a.p).Magnitude>3 then return nil end
+                end
+                local floor=route_cache.waypoint_floor(wp.Position,params)
+                if floor and decorative_surface(floor.Instance) then return nil end
+            end
+            return {points=points,to=b}
+        end
+        local function follow(edge)
+            local points=edge.points
+            for i,wp in ipairs(points) do
+                if not active() then return false end
+                if arrived() then return true end
+                local jump=wp.Action==Enum.PathWaypointAction.Jump
+                if jump and not settings.jump_routes then return false end
+                local point=wp.Position
+                local floor=route_cache.waypoint_floor(point,params)
+                if floor then point=floor.Position+Vector3.new(0,3,0) end
+                local delta=point-root.Position
+                navigation_status="Walking to "..name
+                navigation_detail=edge.to.name.." | "..i.."/"..#points.." | Center "..math.floor((fixed-root.Position).Magnitude).." studs"
+                if jump and landed() then humanoid.Jump=true end
+                local radius=(jump or i==#points) and 1.25 or 2
+                if not walk_segment(humanoid,root,point,current,math.clamp(delta.Magnitude/math.max(1,humanoid.WalkSpeed)+3,4,8),
+                    function() return not active() end,3.5,radius,not jump) then
+                    table.insert(avoided,wp.Position)
+                    return false
+                end
+            end
+            if not active() then return false end
+            -- A native endpoint may be snapped a few studs away. Finish
+            -- the short remaining distance to the actual zone coordinate.
+            if not at_position(root,edge.to.p,2) then
+                if not at_position(root,edge.to.p,6) or not walk_segment(humanoid,root,edge.to.p,current,4,
+                    function() return not active() end,4.5,1.5,true) then return false end
+            end
+            local untilGround=os.clock()+2
+            while active() and not landed() and os.clock()<untilGround do task.wait(.05) end
+            return active() and landed() and at_position(root,edge.to.p,2)
+        end
+        for attempt=1,3 do
+            if not active() or arrived() then break end
+            navigation_status="Planning to "..name
+            navigation_detail=string.format("Center (%.2f, %.2f, %.2f)",fixed.X,fixed.Y,fixed.Z)
+            local deadline=os.clock()+12
+            local function planning() return active() and os.clock()<deadline end
+            local chain=connect({p=root.Position,cost=0},goal,via,probe,planning)
+            if not active() then return end
+            if chain then
+                for _,edge in ipairs(chain) do
+                    if not follow(edge) then
+                        if edge.to~=goal then blocked[edge.to.name]=true end
+                        break
+                    end
+                    if arrived() then break end
+                end
+            elseif attempt==1 and settings.cannon_routes and cannon_fields[name] then
+                use_red_cannon(humanoid,root,CFrame.new(fixed),current)
+            else
+                break
+            end
+            if not active() or arrived() then break end
+            humanoid:MoveTo(root.Position)
+            route_cache.stats.replans+=1
+            task.wait(.15)
+        end
+        if not active() then return end
+        if arrived() then
+            humanoid:MoveTo(root.Position)
+            navigation_status="Destination reached"
+        else
+            navigation_status="No reachable path: "..name
+        end
+        navigation_detail=string.format("Center (%.2f, %.2f, %.2f) | %.1f studs away",fixed.X,fixed.Y,fixed.Z,(root.Position-fixed).Magnitude)
+    end
+end
+
 local function navigate(target_override,label_override)
     if not session.active then return end
     stop_hive_claim()
@@ -1956,6 +2126,10 @@ local function navigate(target_override,label_override)
             local target,target_error=target_override,nil
             if not target then target,target_error=selected_field_target(root,field_name) end
             if not target or not target.Parent then navigation_status=target_error or "Field target unavailable";return end
+            if not target_override and not label_override then
+                route_cache.walk_center(humanoid,root,target,field_name,current)
+                return
+            end
             local is_rose=not target_override and field_name=="Rose Field"
             local points,cf,size=field_destinations(target,character,root,is_rose)
             session.diagnostics.record("navigation","target_resolved",{generation=current,field=field_name,center=session.diagnostics.vec(cf.Position),size=session.diagnostics.vec(size),candidates=#points,origin=session.diagnostics.vec(root.Position)})
@@ -4021,6 +4195,7 @@ end
 -- Prepare the next leg during an existing productive phase, one worker
 -- at a time. No background controller is allowed to move the character.
 function route_cache.warm(id,character,root,direction)
+    if direction=="field" then return end
     if route_cache.busy or route_cache.warming or not farm_active(id) or not root.Parent then return end
     local humanoid=character:FindFirstChildOfClass("Humanoid")
     if not humanoid or humanoid.FloorMaterial==Enum.Material.Air then return end
@@ -5094,7 +5269,6 @@ do
         option.Activated:Connect(function()
             local changed=settings.field~=field_name
             local resume_farm=changed and farm_running
-            local resume_walk=changed and route_cache.busy and not resume_farm
             if changed then
                 stop_dig_test()
                 stop_farming()
@@ -5111,7 +5285,7 @@ do
             set_dropdown(false)
             farming.CanvasPosition=Vector2.zero
             if resume_farm then start_farming()
-            elseif resume_walk then navigate() end
+            elseif not farm_running then navigate() end
         end)
     end
     field_button.Activated:Connect(function() set_dropdown(not dropdown_open) end)
