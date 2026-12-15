@@ -557,6 +557,14 @@ local function at_position(root,point,radius)
     return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=4.5
 end
 
+-- Native waypoints are near the walkable surface; probe locally so a
+-- bridge or roof overhead cannot replace the waypoint with a higher floor.
+function route_cache.waypoint_floor(point,params)
+    local hit=workspace:Raycast(point+Vector3.new(0,1.25,0),Vector3.new(0,-5.5,0),params)
+    if hit and hit.Normal.Y>=.45 and math.abs(hit.Position.Y-point.Y)<=4 then return hit end
+    return nil
+end
+
 local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance)
     local function active()
         return navigation_active(current,humanoid) and root.Parent==humanoid.Parent
@@ -576,6 +584,7 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
     local progress_time=started
     local best_flat,best_vertical=distance()
     local last_command=started
+    local refreshed=false
     humanoid:MoveTo(point)
     -- Position progress is authoritative. MoveToFinished can belong to an
     -- earlier command, so never treat it as arrival or cancellation.
@@ -587,6 +596,7 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         if flat<best_flat-.4 or (flat<=best_flat+.75 and vertical<best_vertical-.45) then
             progress_time=now
             best_flat,best_vertical=flat,vertical
+            refreshed=false
         end
         local stall=math.clamp(1.4+12/math.max(humanoid.WalkSpeed,1),2,3.5)
         if humanoid.FloorMaterial==Enum.Material.Air then stall+=.6 end
@@ -595,7 +605,14 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
             session.diagnostics.record("movement","stall",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),horizontal=flat,vertical=vertical,elapsed_ms=math.round((now-started)*1000),walk_speed=humanoid.WalkSpeed,state=humanoid:GetState().Name})
             return false
         end
-        if now-last_command>3.5 then humanoid:MoveTo(point);last_command=now end
+        -- Refresh an interrupted MoveTo once per short interval, not every
+        -- frame. Generation checks still prevent stale movement commands.
+        if now-last_command>=.65 and now-progress_time>.55 and not refreshed then
+            humanoid:MoveTo(point);last_command=now;refreshed=true
+            session.diagnostics.record("movement","command_refresh",{generation=current,goal=session.diagnostics.vec(point)})
+        elseif now-last_command>=3.5 then
+            humanoid:MoveTo(point);last_command=now
+        end
         task.wait(.05)
     end
     local reached=active() and close(2.5)
@@ -639,7 +656,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
     local height=support and math.clamp(root.Position.Y-support.Position.Y,2,4.5) or 3
     local goals={}
     for i,wp in ipairs(waypoints) do
-        local floor=surface_at(wp.Position,params)
+        local floor=route_cache.waypoint_floor(wp.Position,params)
         if floor and decorative_surface(floor.Instance) then
             navigation_detail="Rejected decorative route: "..floor.Instance.Name
             session.diagnostics.record("path","decorative_rejection",{generation=current,index=i,point=session.diagnostics.vec(wp.Position)})
@@ -647,8 +664,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
         end
         -- Native waypoints commonly describe the ground, while MoveTo
         -- completion is checked against HumanoidRootPart height.
-        goals[i]=floor and math.abs(wp.Position.Y-floor.Position.Y)<=3
-            and floor.Position+Vector3.new(0,height,0) or wp.Position
+        goals[i]=floor and floor.Position+Vector3.new(0,height,0) or wp.Position
     end
     local blocked_index=nil
     local index=1
@@ -667,7 +683,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
     while index<=#waypoints do
         if not navigation_active(current,humanoid) or (abort and abort()) then return finish(false) end
         if arrival and arrival() then return finish(true) end
-        if blocked_index and blocked_index>=index then return finish(false) end
+        if blocked_index and blocked_index==index then return finish(false) end
         local wp=waypoints[index]
         local jumping=wp.Action==Enum.PathWaypointAction.Jump
         if jumping and not settings.jump_routes then return finish(false) end
@@ -675,7 +691,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
         if not jumping and (index==1 or waypoints[index-1].Action~=Enum.PathWaypointAction.Jump) then
             -- Look ahead only across ordinary waypoints with live support.
             for j=index+1,math.min(#waypoints,index+3) do
-                if waypoints[j].Action~=Enum.PathWaypointAction.Walk then break end
+                if (blocked_index and j>=blocked_index) or waypoints[j].Action~=Enum.PathWaypointAction.Walk then break end
                 if route_cache.clear_walk(humanoid,root,goals[j],params,14) then next_index=j end
             end
         end
@@ -687,7 +703,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
             navigation_detail="Waypoint "..next_index.."/"..#waypoints
             local timeout=math.clamp(offset.Magnitude/math.max(humanoid.WalkSpeed,1)+3,3.5,8)
             local function blocked()
-                return (abort and abort()) or (arrival and arrival()) or (blocked_index~=nil and blocked_index>=index)
+                return (abort and abort()) or (arrival and arrival()) or (blocked_index~=nil and blocked_index>=index and blocked_index<=next_index)
             end
             if not walk_segment(humanoid,root,point,current,timeout,blocked,3.5) then
                 if arrival and arrival() and navigation_active(current,humanoid) then return finish(true) end
@@ -1254,7 +1270,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
     local checkpoints=stage_checkpoints(target,humanoid.Parent,root)
     local visited={}
     local final=cf.Position
-    local deadline=os.clock()+70
+    local deadline=math.min(os.clock()+45,(route_cache.deadline or math.huge)-15)
     local function distance(p)
         local d=p-final
         return Vector2.new(d.X,d.Z).Magnitude+math.abs(d.Y)*2
@@ -1273,7 +1289,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
         for i=1,math.min(#points,math.abs(root.Position.Y-cf.Position.Y)>12 and 1 or 3) do
             if not navigation_active(current,humanoid) or os.clock()>deadline then break end
             navigation_status="Stage "..stage..": testing field route"
-            if stage_native(humanoid,root,points[i],current) and inside() then
+            if stage_native(humanoid,root,points[i],current,false,function() return os.clock()>=deadline end) and inside() then
                 return true,"Reached field through checkpoints"
             end
         end
@@ -1323,7 +1339,8 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             local cp=ranked[i].cp
             navigation_status="Stage "..stage..": "..cp.name
             navigation_detail="Testing checkpoint "..i.."/"..math.min(#ranked,5).." | "..math.floor((root.Position-cp.p).Magnitude).." studs"
-            if stage_native(humanoid,root,cp.p,current) and at_position(root,cp.p,5) then
+            local before=root.Position
+            if stage_native(humanoid,root,cp.p,current,false,function() return os.clock()>=deadline end) and at_position(root,cp.p,5) then
                 visited[cp.key]=true
                 advanced=true
                 break
@@ -1331,6 +1348,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             if not navigation_active(current,humanoid) then return false,"Cancelled" end
             humanoid:MoveTo(root.Position)
             visited[cp.key]=true
+            if distance(before)-distance(root.Position)>12 then advanced=true;break end
             if (root.Position-cp.p).Magnitude<=115 then table.insert(fallback,cp) end
         end
         if not advanced then
@@ -1611,6 +1629,7 @@ function route_cache.plan(humanoid,root,points,current,limit,failed)
     local origin=root.Position
     local best,best_cost,last_reason
     local attempted=0
+    local params=ground_params(humanoid.Parent,root)
     for _,destination in ipairs(points) do
         if not navigation_active(current,humanoid) or attempted>=limit then break end
         local function key(p)
@@ -1632,11 +1651,21 @@ function route_cache.plan(humanoid,root,points,current,limit,failed)
             local cost=0
             local previous=origin
             local waypoints=path:GetWaypoints()
+            local valid=#waypoints>0
             for _,wp in ipairs(waypoints) do
+                local floor=route_cache.waypoint_floor(wp.Position,params)
+                if (floor and decorative_surface(floor.Instance)) or (wp.Action==Enum.PathWaypointAction.Jump and not settings.jump_routes) then
+                    valid=false;break
+                end
                 cost+=(wp.Position-previous).Magnitude+(wp.Action==Enum.PathWaypointAction.Jump and 5 or 0)
                 previous=wp.Position
             end
-            if #waypoints>0 and (not best_cost or cost<best_cost) then
+            if not valid then
+                failed[route_key]=true
+                last_reason="Native path rejected: invalid surface or empty waypoints"
+                session.diagnostics.record("path","candidate_rejected",{destination=session.diagnostics.vec(destination),reason=last_reason})
+            end
+            if valid and (not best_cost or cost<best_cost) then
                 if best then best.path:Destroy() end
                 best={path=path,origin=origin,destination=destination,key=route_key}
                 best_cost=cost
@@ -1734,7 +1763,7 @@ local function navigate(target_override,label_override)
                 local chosen,reason=route_cache.plan(humanoid,root,points,current,limit,failed)
                 if not chosen then last_reason=reason;return false end
                 owned_path=chosen.path
-                local reached=follow_field_path(owned_path,humanoid,root,chosen.destination,current,nil,arrived)
+                local reached=follow_field_path(owned_path,humanoid,root,chosen.destination,current,function() return not active() end,arrived)
                 if reached and done("Native path") then
                     route_cache.store(owned_path,chosen.origin,chosen.destination,target,character,settings.jump_routes,root.CollisionGroup)
                     owned_path=nil
@@ -1766,8 +1795,16 @@ local function navigate(target_override,label_override)
                 route_cache.stats.replans+=1
                 if not active() then return end
             end
+            local native_origin=root.Position
             if native_pass(3) then return end
             if not active() then return end
+            -- A failed traversal can still get us around an obstacle. Try
+            -- the destination again from that new position before detouring.
+            if (root.Position-native_origin).Magnitude>=8 then
+                session.diagnostics.record("navigation","local_replan",{generation=current,position=session.diagnostics.vec(root.Position)})
+                if native_pass(2) then return end
+                if not active() then return end
+            end
             local delta=root.Position-cf.Position
             local elevated=math.abs(delta.Y)>10
             if not target_override and elevated then
@@ -2265,15 +2302,13 @@ do
             end
             return near()
         end
-        local deadline=os.clock()+math.clamp(horizontal(root.Position,point)/math.max(humanoid.WalkSpeed,1)+3,4,12)
-        humanoid:MoveTo(point)
-        while active(id,character,humanoid,root) and os.clock()<deadline do
-            if not inside_farm(full_cf,full_size,root.Position,0) then break end
-            if near() then humanoid:MoveTo(root.Position);return true end
-            task.wait(.1)
-        end
-        if active(id,character,humanoid,root) then humanoid:MoveTo(root.Position) end
-        return false
+        local nav_id=generation
+        local timeout=math.clamp(horizontal(root.Position,point)/math.max(humanoid.WalkSpeed,1)+3,4,12)
+        local reached=walk_segment(humanoid,root,point,nav_id,timeout,function()
+            return not active(id,character,humanoid,root) or not inside_farm(full_cf,full_size,root.Position,0)
+        end,3)
+        if active(id,character,humanoid,root) and nav_id==generation then humanoid:MoveTo(root.Position) end
+        return reached and near()
     end
     local function bounds(cf,size,q)
         if q==0 then return cf,size end
@@ -3232,6 +3267,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local next_status=0
     local consecutive_blocked=0
     local next_roam_retry=0
+    local blocked_points={}
+    local target_progress_at=os.clock()
+    local target_best=math.huge
+    local last_move_refresh=0
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
         local now=os.clock()
         if settings.field~=field_name then return "failed","Field changed" end
@@ -3326,11 +3365,16 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 end
                 target_point,target_token=nil,nil
                 consecutive_blocked=0
-            elseif now>=target_deadline then
+            elseif now>=target_deadline or (now-target_progress_at>2.5 and not main.Visible) then
                 session.diagnostics.record("farm","target_timeout",{kind=target_token and "token" or "roam",position=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(target_point),distance=delta.Magnitude})
-                if target_token then ignored[target_token]=now+8 end
+                if target_token then ignored[target_token]=now+8 else blocked_points[target_point]=now+15 end
                 target_point,target_token=nil,nil
                 consecutive_blocked+=1
+            else
+                if delta.Magnitude<target_best-.45 then target_best=delta.Magnitude;target_progress_at=now end
+                if now-last_move_refresh>=.8 and now-target_progress_at>.65 and not main.Visible then
+                    humanoid:MoveTo(target_point);last_move_refresh=now
+                end
             end
         end
         if consecutive_blocked>=6 then
@@ -3359,6 +3403,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 token_status=detail
                 session.diagnostics.record("farm","move_target",{kind="token",target=session.diagnostics.vec(point),priority=level})
                 target_deadline=now+5
+                target_best=(root.Position-point).Magnitude;target_progress_at=now;last_move_refresh=now
                 if facing.gyro then facing.release() end
                 humanoid:MoveTo(point)
             elseif not target_token then
@@ -3369,10 +3414,11 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             for _=1,#pattern do
                 local p=pattern[pattern_index]
                 pattern_index=pattern_index%#pattern+1
-                if (root.Position-p).Magnitude>=2 and clear_farm_walk(root,p,params) then
+                if (blocked_points[p] or 0)<=now and (root.Position-p).Magnitude>=2.8 and clear_farm_walk(root,p,params) then
                     target_point=p
                     session.diagnostics.record("farm","move_target",{kind="pattern",target=session.diagnostics.vec(p)})
                     target_deadline=now+math.clamp((root.Position-p).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,7)
+                    target_best=(root.Position-p).Magnitude;target_progress_at=now;last_move_refresh=now
                     if facing.gyro then facing.release() end
                     humanoid:MoveTo(p)
                     break
@@ -3384,6 +3430,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                     target_point=point
                     session.diagnostics.record("farm","move_target",{kind="local",target=session.diagnostics.vec(point)})
                     target_deadline=now+5
+                    target_best=(root.Position-point).Magnitude;target_progress_at=now;last_move_refresh=now
                     if facing.gyro then facing.release() end
                     humanoid:MoveTo(point)
                 else
