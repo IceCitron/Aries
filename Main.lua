@@ -1187,7 +1187,10 @@ local function approach_field(humanoid,root,cf,size,current,budget)
                 end
                 for j=last,index+1,-1 do
                     local shortcut=world_key(actual_floor.Position)..">"..world_key(route[j].p)
-                    if not blocked_edges[shortcut] and clear_edge(actual_floor.Position,route[j].p) then
+                    -- A clear centerline can still cut across a ramp edge.
+                    -- Reject only this shortcut and keep the original leg available.
+                    if not blocked_edges[shortcut] and clear_edge(actual_floor.Position,route[j].p)
+                        and route_cache.walk_corridor(humanoid,root.Position,route[j].p+Vector3.new(0,root_height,0),params,root_height,20,false) then
                         next_index=j;node=route[j];edge=shortcut;break
                     end
                 end
@@ -1199,7 +1202,7 @@ local function approach_field(humanoid,root,cf,size,current,budget)
                 humanoid.Jump=true
             end
             local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
-            local supported=node.jump or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false)
+            local supported=node.jump or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false)
             if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,node.jump and 2.2 or 1.25,not node.jump) then
                 blocked_edges[edge]=true
                 failed=true
