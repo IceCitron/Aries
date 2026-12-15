@@ -6,7 +6,13 @@ local RunService=game:GetService("RunService")
 local TweenService=game:GetService("TweenService")
 local UIS=game:GetService("UserInputService")
 local player=Players.LocalPlayer
-local pg=player:WaitForChild("PlayerGui")
+if not player then
+    local until_time=os.clock()+15
+    repeat task.wait(.1);player=Players.LocalPlayer until player or os.clock()>=until_time
+end
+assert(player,"LocalPlayer unavailable")
+local pg=player:WaitForChild("PlayerGui",15)
+assert(pg,"PlayerGui unavailable")
 -- Make script instances independently stoppable across reloads.
 local shared_env=(_G or {})
 pcall(function()
@@ -16,11 +22,12 @@ local old_session=shared_env.AriesSession
 if type(old_session)=="table" and type(old_session.stop)=="function" then
     pcall(old_session.stop)
 end
-local session={active=true}
+local session={active=true,startup_stage="initializing"}
 shared_env.AriesSession=session
+print("[ARIES] Session initialized")
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -273,6 +280,7 @@ local function label(parent,value,size)
         Font=Enum.Font.GothamMedium
     })
 end
+session.startup_stage="creating interface"
 local gui=make("ScreenGui",pg,{Name="AriesUI",ResetOnSpawn=false,DisplayOrder=100})
 local main=make("Frame",gui,{
     AnchorPoint=Vector2.new(.5,.5),
@@ -333,7 +341,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Nav test 1",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Nav test 2",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -421,8 +429,9 @@ function route_cache.stop_motion()
     local motion=route_cache.motion
     if not motion then return end
     route_cache.motion=nil
-    RunService:UnbindFromRenderStep("AriesNativeMovement")
-    if motion.humanoid.Parent then motion.humanoid:Move(Vector3.zero,false) end
+    if motion.connection then motion.connection:Disconnect() end
+    if motion.bound then pcall(function() RunService:UnbindFromRenderStep("AriesNativeMovement") end) end
+    if motion.humanoid.Parent then pcall(function() motion.humanoid:Move(Vector3.zero,false) end) end
 end
 local function cancel_navigation()
     if route_cache.busy then session.diagnostics.record("navigation","cancel",{generation=generation,status=navigation_status}) end
@@ -569,10 +578,22 @@ function route_cache.drive(humanoid,root,goals,current,abort,arrival,deadline,fi
     local air_at=nil
     local last_status=0
     local ok,reached,reason=xpcall(function()
-        RunService:BindToRenderStep("AriesNativeMovement",Enum.RenderPriority.Input.Value+1,function()
-            if valid() then humanoid:Move(motion.direction,false) end
+        local function apply()
+            if not valid() then return end
+            local moved,move_err=pcall(function() humanoid:Move(motion.direction,false) end)
+            if not moved then motion.error=tostring(move_err) end
+        end
+        local bound,bind_err=pcall(function()
+            RunService:BindToRenderStep("AriesNativeMovement",Enum.RenderPriority.Input.Value+1,apply)
         end)
+        motion.bound=bound
+        if not bound then
+            motion.connection=RunService.Heartbeat:Connect(apply)
+            session.diagnostics.record("movement","render_fallback",{reason=tostring(bind_err)})
+        end
+        session.diagnostics.record("movement","controller_ready",{mode=bound and "render" or "heartbeat"})
         while valid() and os.clock()<deadline do
+            if motion.error then return false,"Movement API: "..motion.error end
             if abort and abort(index) then return false,"Cancelled or blocked" end
             if arrival and arrival() then return true,"Destination reached" end
             local now=os.clock()
@@ -2941,6 +2962,7 @@ local function toggle(parent,title,key,callback)
         sync()
     end)
 end
+session.startup_stage="building tabs"
 local dashboard=new_page("Dashboard")
 local farming=new_page("Farming")
 local tokens=new_page("Tokens")
@@ -4188,8 +4210,23 @@ gui.Destroying:Connect(function()
     release:Disconnect()
 end)
 local started=os.clock()
+session.startup_stage="selecting dashboard"
 select_page("Dashboard")
-claim_hive(true)
+main.Visible=true
+session.startup_stage="ready"
+session.ready=true
+print("[ARIES] Native navigation interface ready")
+session.diagnostics.record("session","ready",{})
+-- Optional hive startup must not prevent the interface from launching.
+task.defer(function()
+    if not session.active then return end
+    local ok,err=xpcall(function() claim_hive(true) end,session.diagnostics.trace("startup_hive"))
+    if not ok then
+        session.hive_claim_active=false
+        hive_status="Startup hive claim failed: "..tostring(err):sub(1,120)
+        warn("[ARIES] "..hive_status)
+    end
+end)
 task.spawn(function()
     while gui.Parent and session.active do
         local seconds=math.floor(os.clock()-started)
