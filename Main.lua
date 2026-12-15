@@ -1165,7 +1165,7 @@ local function approach_field(humanoid,root,cf,size,current,budget)
             end
             local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
             local supported=node.jump or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false)
-            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,2,node.jump and nil or 1.25,not node.jump) then
+            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,node.jump and 2.2 or 1.25,not node.jump) then
                 blocked_edges[edge]=true
                 failed=true
                 break
