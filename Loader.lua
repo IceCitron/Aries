@@ -1,11 +1,11 @@
 -- Luau | Loader.lua | Roblox client | Native navigation test startup
-local BUILD = "zxcghoul-test-7"
-local EXPECTED = 'build="zxcghoul-navigation-7"'
+local BUILD = "nav-test-7"
+local EXPECTED = 'build="hybrid-navigation-7"'
 local BASE = "https://raw.githubusercontent.com/IceCitron/Aries/"
 local logs={}
 local panel
 local function report(stage,message,failed)
-    local line="[zxcghoul] "..stage..": "..tostring(message)
+    local line="[ARIES] "..stage..": "..tostring(message)
     logs[#logs+1]=line
     if failed then warn(line) else print(line) end
     if panel then pcall(function() panel.Text=table.concat(logs,"\n") end) end
@@ -53,7 +53,7 @@ local function run()
         end
     end
     end)
-    if not ui_ok then warn("[zxcghoul] Startup panel unavailable: "..tostring(ui_err)) end
+    if not ui_ok then warn("[ARIES] Startup panel unavailable: "..tostring(ui_err)) end
     report("Loader",BUILD)
     if not game:IsLoaded() then
         report("Waiting","Game loading")
@@ -77,7 +77,7 @@ local function run()
         return nil,reason
     end
     local source
-    for _,ref in ipairs({"zxcghoul-test","043b20cad0d1850a996d65668c28f56bd5f52428"}) do
+    for _,ref in ipairs({"navigation-rewrite","108bc6a681ef4c8cda7035bcde1a5698a67c748b"}) do
         report("Download",ref)
         local err
         source,err=fetch(BASE..ref.."/Main.lua?build="..BUILD.."&t="..tostring(DateTime.now().UnixTimestampMillis))
@@ -87,7 +87,7 @@ local function run()
     if not source then error("Unable to download the navigation test source",0) end
     report("Downloaded",#source.." bytes")
     if type(loadstring)~="function" then error("loadstring is unavailable",0) end
-    local fn,compile_error=loadstring(source,"zxcghoulMain")
+    local fn,compile_error=loadstring(source,"AriesNativeMain")
     if type(fn)~="function" then error("Compile failed: "..tostring(compile_error),0) end
     report("Compile","OK")
     local ok,err=xpcall(fn,function(e)
