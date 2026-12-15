@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="fast-ramp-navigation-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="native-navigation-baseline-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Nav test 1",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -415,10 +415,19 @@ local stop_hive_claim=function() end
 local generation=0
 local navigation_status="Idle"
 local navigation_detail="Select a field and tap Walk"
-local route_cache={entries={},busy=false,epoch=0,warming=false,stats={hits=0,prepared=0,plans=0,replans=0,stalls=0}}
+local route_cache={busy=false,epoch=0,warming=false,stats={hits=0,prepared=0,plans=0,replans=0,stalls=0}}
+function route_cache.clear() route_cache.epoch+=1 end
+function route_cache.stop_motion()
+    local motion=route_cache.motion
+    if not motion then return end
+    route_cache.motion=nil
+    RunService:UnbindFromRenderStep("AriesNativeMovement")
+    if motion.humanoid.Parent then motion.humanoid:Move(Vector3.zero,false) end
+end
 local function cancel_navigation()
     if route_cache.busy then session.diagnostics.record("navigation","cancel",{generation=generation,status=navigation_status}) end
     generation+=1
+    route_cache.stop_motion()
     if route_cache.busy then navigation_status="Cancelled" end
     route_cache.busy=false
     route_cache.deadline=nil
@@ -497,62 +506,38 @@ local function ground_params(character,root)
     return params
 end
 
-local function surface_at(point,params)
-    return workspace:Raycast(point+Vector3.new(0,4,0),Vector3.new(0,-12,0),params)
-end
-
-local function field_destinations(target,character,root,entrance_first)
+-- Native baseline: no grid search, custom ramp detection or checkpoints.
+local function field_destinations(target,character,root,exact)
     local cf,size=zone_bounds(target)
-    local grounded,backup,seen={},{},{}
     local params=ground_params(character,root)
     local origin=root.Position
-    local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
-    local root_height=floor and math.clamp(origin.Y-floor.Position.Y,2,4.5) or 3
-    local function sample(x,z)
+    local support=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
+    local height=support and math.clamp(origin.Y-support.Position.Y,2,4.5) or 3
+    local points,seen={},{}
+    local function add(x,z)
         local p=cf:PointToWorldSpace(Vector3.new(x,0,z))
         local key=math.floor(p.X*2+.5)..":"..math.floor(p.Z*2+.5)
         if seen[key] then return end
         seen[key]=true
-        local height=math.max(9,size.Y*.5+5)
-        local hit=workspace:Raycast(p+Vector3.new(0,height,0),Vector3.new(0,-height-size.Y*.5-9,0),params)
-        if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance)
+        local rise=math.max(8,size.Y*.5+5)
+        local hit=workspace:Raycast(p+Vector3.new(0,rise,0),Vector3.new(0,-rise-size.Y*.5-8,0),params)
+        if hit and hit.Normal.Y>=.45 and not decorative_surface(hit.Instance)
             and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(6,size.Y*.5+3) then
-            local point=hit.Position+Vector3.new(0,root_height,0)
-            local local_point=cf:PointToObjectSpace(point)
-            if math.abs(local_point.Y)<=math.max(6,size.Y*.5+3) then
-                grounded[#grounded+1]=point
-                return
-            end
+            points[#points+1]=hit.Position+Vector3.new(0,height,0)
         end
-        if not entrance_first then backup[#backup+1]=p end
     end
-    -- Put the first candidates along the actual approach edge rather than
-    -- calculating multiple paths to the same X/Z at artificial Y heights.
-    local relative=cf:PointToObjectSpace(origin)
-    -- Sample the actual field perimeter as well as interior approaches.
-    -- A route can end just inside a field rather than at its center.
-    local dx=math.max(0,math.min(size.X*.46,size.X*.5-1.5))
-    local dz=math.max(0,math.min(size.Z*.46,size.Z*.5-1.5))
-    local x,z=math.clamp(relative.X,-dx,dx),math.clamp(relative.Z,-dz,dz)
-    sample(x,z)
-    sample(dx,z);sample(-dx,z);sample(x,dz);sample(x,-dz)
-    sample(0,0)
-    for _,f in ipairs({-1,-.5,0,.5,1}) do
-        sample(dx,dz*f);sample(-dx,dz*f)
-        sample(dx*f,dz);sample(dx*f,-dz)
+    if exact then
+        add(0,0)
+        if #points==0 then points[1]=cf.Position+Vector3.new(0,math.min(size.Y*.5,3)+height,0) end
+    else
+        local q=cf:PointToObjectSpace(origin)
+        local x,z=math.max(0,size.X*.5-3),math.max(0,size.Z*.5-3)
+        local px,pz=math.clamp(q.X,-x,x),math.clamp(q.Z,-z,z)
+        add(px,pz);add(x,pz);add(-x,pz);add(px,z);add(px,-z);add(0,0)
+        table.sort(points,function(a,b) return (a-origin).Magnitude<(b-origin).Magnitude end)
+        if #points==0 then points[1]=cf.Position end
     end
-    sample(dx*.65,dz*.65);sample(-dx*.65,dz*.65)
-    sample(dx*.65,-dz*.65);sample(-dx*.65,-dz*.65)
-    local function rank(a,b)
-        local function cost(p)
-            local d=p-origin
-            return d.Magnitude
-        end
-        return cost(a)<cost(b)
-    end
-    table.sort(grounded,rank)
-    table.sort(backup,rank)
-    return #grounded>0 and grounded or backup,cf,size
+    return points,cf,size
 end
 
 local function navigation_active(current,humanoid)
@@ -561,1322 +546,159 @@ local function navigation_active(current,humanoid)
 end
 
 local function at_position(root,point,radius)
-    local delta=root.Position-point
-    return Vector2.new(delta.X,delta.Z).Magnitude<=radius and math.abs(delta.Y)<=4.5
+    local d=root.Position-point
+    return Vector2.new(d.X,d.Z).Magnitude<=radius and math.abs(d.Y)<=4.5
 end
 
--- Native waypoints are near the walkable surface; probe locally so a
--- bridge or roof overhead cannot replace the waypoint with a higher floor.
-function route_cache.waypoint_floor(point,params)
-    local hit=workspace:Raycast(point+Vector3.new(0,1.25,0),Vector3.new(0,-5.5,0),params)
-    if hit and hit.Normal.Y>=.45 and math.abs(hit.Position.Y-point.Y)<=4 then return hit end
-    return nil
-end
-
-local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance,through_radius,guard_ground)
-    local function active()
-        return navigation_active(current,humanoid) and root.Parent==humanoid.Parent
-            and not root.Anchored and humanoid.WalkSpeed>0
+-- One directional movement owner. Standard Humanoid physics and collisions.
+function route_cache.drive(humanoid,root,goals,current,abort,arrival,deadline,final_radius,final_vertical,source)
+    if #goals==0 or not navigation_active(current,humanoid) then return false,"Cancelled or empty route" end
+    route_cache.stop_motion()
+    local motion={humanoid=humanoid,direction=Vector3.zero,current=current}
+    route_cache.motion=motion
+    local function valid()
+        return route_cache.motion==motion and navigation_active(current,humanoid)
+            and root.Parent==humanoid.Parent and not root.Anchored and humanoid.WalkSpeed>0
     end
-    local function distance()
-        local d=root.Position-point
-        return Vector2.new(d.X,d.Z).Magnitude,math.abs(d.Y)
-    end
-    local function close(radius)
-        local flat,vertical=distance()
-        return flat<=radius and vertical<=(vertical_tolerance or 4.5)
-    end
-    if not active() or (blocked and blocked()) then return false end
-    local reach_radius=through_radius or 2.2
-    if close(through_radius or 1.9) then return true end
-    local started=os.clock()
-    local progress_time=started
-    local best_flat,best_vertical=distance()
-    local last_command=started
-    local refreshed=false
-    local ground_params_live=guard_ground and ground_params(humanoid.Parent,root) or nil
-    local ground_start=ground_params_live and workspace:Raycast(root.Position,Vector3.new(0,-8,0),ground_params_live)
-    local ground_height=ground_start and math.clamp(root.Position.Y-ground_start.Position.Y,2,4.5) or 3
-    local air_since=nil
-    local start_position=root.Position
-    local horizontal_delta=Vector2.new(point.X-start_position.X,point.Z-start_position.Z)
-    humanoid:MoveTo(point)
-    -- Position progress is authoritative. MoveToFinished can belong to an
-    -- earlier command, so never treat it as arrival or cancellation.
-    while active() and os.clock()-started<timeout do
-        if blocked and blocked() then return false end
-        if close(reach_radius) then return true end
-        local now=os.clock()
-        if guard_ground and humanoid.FloorMaterial==Enum.Material.Air and root.AssemblyLinearVelocity.Y< -10 then
-            local moved=Vector2.new(root.Position.X-start_position.X,root.Position.Z-start_position.Z)
-            local t=horizontal_delta.Magnitude>.1 and math.clamp(moved:Dot(horizontal_delta)/horizontal_delta:Dot(horizontal_delta),0,1) or 0
-            local expected_y=start_position.Y+(point.Y-start_position.Y)*t
-            air_since=air_since or now
-            if now-air_since>=.24 and root.Position.Y<expected_y-2.5 and not workspace:Raycast(root.Position,Vector3.new(0,-(ground_height+1.8),0),ground_params_live) then
-                humanoid:MoveTo(root.Position)
-                session.diagnostics.record("movement","unexpected_drop",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point)})
-                return false
+    local index=1
+    local previous=root.Position
+    local best=math.huge
+    local progressed=os.clock()
+    local jumped=false
+    local jump_at=nil
+    local air_at=nil
+    local last_status=0
+    local ok,reached,reason=xpcall(function()
+        RunService:BindToRenderStep("AriesNativeMovement",Enum.RenderPriority.Input.Value+1,function()
+            if valid() then humanoid:Move(motion.direction,false) end
+        end)
+        while valid() and os.clock()<deadline do
+            if abort and abort(index) then return false,"Cancelled or blocked" end
+            if arrival and arrival() then return true,"Destination reached" end
+            local now=os.clock()
+            local goal=goals[index]
+            local position=root.Position
+            local offset=goal.point-position
+            local delta=Vector2.new(offset.X,offset.Z)
+            local distance=delta.Magnitude
+            local vertical=math.abs(offset.Y)
+            local incoming=Vector2.new(goal.point.X-previous.X,goal.point.Z-previous.Z)
+            local velocity=root.AssemblyLinearVelocity
+            local is_final=index==#goals
+            local radius=is_final and (final_radius or 1.5) or 1.15
+            local vertical_limit=is_final and (final_vertical or 4) or 4.5
+            local passed=false
+            if not is_final and not goal.jump and incoming.Magnitude>.1 then
+                local axis=incoming.Unit
+                local forward=Vector2.new(velocity.X,velocity.Z):Dot(axis)
+                local next_delta=goals[index+1].point-goal.point
+                local outgoing=Vector2.new(next_delta.X,next_delta.Z)
+                local straight=outgoing.Magnitude>.1 and outgoing.Unit:Dot(axis)>.85 and not goals[index+1].jump
+                local lead=straight and math.clamp(forward*.08,.65,2.1) or .65
+                local along=delta:Dot(axis)
+                local lateral=(delta-axis*along).Magnitude
+                passed=along<=lead and lateral<=1.5 and distance<=4 and vertical<=vertical_limit
             end
-        else air_since=nil end
-        local flat,vertical=distance()
-        if flat<best_flat-.4 or (flat<=best_flat+.75 and vertical<best_vertical-.45) then
-            progress_time=now
-            best_flat,best_vertical=flat,vertical
-            refreshed=false
+            if goal.jump and not jumped then
+                if not settings.jump_routes then return false,"Jump disabled" end
+                if humanoid.FloorMaterial~=Enum.Material.Air then
+                    humanoid.Jump=true;jumped=true;jump_at=now
+                end
+            end
+            local jump_ready=not goal.jump or (jumped and now-(jump_at or now)>.12)
+            if jump_ready and ((distance<=radius and vertical<=vertical_limit) or passed) then
+                if is_final then
+                    if not arrival or arrival() then return true,"Waypoint reached" end
+                    return false,"Endpoint reached outside destination"
+                end
+                previous=goal.point
+                index+=1
+                best=math.huge;progressed=now;jumped=false;jump_at=nil
+                local next_offset=goals[index].point-root.Position
+                local flat=Vector3.new(next_offset.X,0,next_offset.Z)
+                motion.direction=flat.Magnitude>.05 and flat.Unit or Vector3.zero
+            else
+                local flat=Vector3.new(offset.X,0,offset.Z)
+                motion.direction=flat.Magnitude>.05 and flat.Unit or Vector3.zero
+                if distance+vertical*.25<best-.3 then
+                    best=distance+vertical*.25;progressed=now
+                end
+                if humanoid.FloorMaterial==Enum.Material.Air and velocity.Y< -12 then
+                    air_at=air_at or now
+                    if now-air_at>.65 and position.Y<goal.point.Y-7 then
+                        session.diagnostics.record("movement","unexpected_drop",{generation=current,index=index,position=session.diagnostics.vec(position),goal=session.diagnostics.vec(goal.point)})
+                        return false,"Unexpected drop"
+                    end
+                else air_at=nil end
+                local stall_limit=math.clamp(1.8+12/math.max(humanoid.WalkSpeed,1),2.4,5)
+                if humanoid.FloorMaterial==Enum.Material.Air then stall_limit+=1 end
+                if now-progressed>stall_limit then
+                    route_cache.stats.stalls+=1
+                    session.diagnostics.record("movement","stall",{generation=current,index=index,position=session.diagnostics.vec(position),goal=session.diagnostics.vec(goal.point),horizontal=distance,vertical=vertical,source=source})
+                    return false,"No waypoint progress"
+                end
+            end
+            if now-last_status>.25 then
+                last_status=now
+                navigation_detail="Native controller | Waypoint "..index.."/"..#goals
+            end
+            RunService.Heartbeat:Wait()
         end
-        local stall=math.clamp(1.4+12/math.max(humanoid.WalkSpeed,1),2,3.5)
-        if humanoid.FloorMaterial==Enum.Material.Air then stall+=.6 end
-        if now-progress_time>stall then
-            route_cache.stats.stalls+=1
-            session.diagnostics.record("movement","stall",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),horizontal=flat,vertical=vertical,elapsed_ms=math.round((now-started)*1000),walk_speed=humanoid.WalkSpeed,state=humanoid:GetState().Name})
-            return false
-        end
-        -- Refresh an interrupted MoveTo once per short interval, not every
-        -- frame. Generation checks still prevent stale movement commands.
-        if now-last_command>=1.15 and now-progress_time>1 and not refreshed then
-            humanoid:MoveTo(point);last_command=now;refreshed=true
-            session.diagnostics.record("movement","command_refresh",{generation=current,goal=session.diagnostics.vec(point)})
-        elseif now-last_command>=3.5 then
-            humanoid:MoveTo(point);last_command=now
-        end
-        if through_radius then RunService.Heartbeat:Wait() else task.wait(.05) end
-    end
-    local reached=active() and close(through_radius or 2.5)
-    if not reached then session.diagnostics.record("movement","segment_end_failed",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),elapsed_ms=math.round((os.clock()-started)*1000)}) end
-    return reached
+        return false,"Movement cancelled or timed out"
+    end,session.diagnostics.trace("native_controller"))
+    if route_cache.motion==motion then route_cache.stop_motion() end
+    if not ok then return false,tostring(reached) end
+    return reached,reason
 end
 
--- A straight walking shortcut must have continuous support, reasonable grade
--- and clearance. No corner cutting across walls, cliffs or decorative roofs.
--- Require a supported corridor, not only a clear ray down the middle.
--- Each side sample follows the local surface plane, so a lower floor
--- beneath a raised ramp cannot be mistaken for a walkable ramp edge.
-function route_cache.side_support(hit,side,params,margin,tolerance)
-    if not hit or hit.Normal.Y<.45 or decorative_surface(hit.Instance) then return false end
-    for _,sign in ipairs({-1,1}) do
-        local d=side*margin*sign
-        local dy=-(hit.Normal.X*d.X+hit.Normal.Z*d.Z)/hit.Normal.Y
-        local expected=hit.Position+d+Vector3.new(0,dy,0)
-        local support=workspace:Raycast(expected+Vector3.new(0,2,0),Vector3.new(0,-4,0),params)
-        if not support or support.Normal.Y<.45 or decorative_surface(support.Instance)
-            or math.abs(support.Position.Y-expected.Y)>tolerance then return false end
-    end
-    return true
-end
-
--- Strict shortcuts retain a full-width margin. Short native path legs can
--- cross ordinary ramp seams using a narrower, still two-sided corridor.
-function route_cache.walk_corridor(humanoid,start,point,params,height,max_length,check_collision,native_leg)
-    local delta=point-start
-    local horizontal=Vector3.new(delta.X,0,delta.Z)
-    local flat=horizontal.Magnitude
-    if flat>(max_length or 32) then return false,false,"distance" end
-    if flat<.4 then return math.abs(delta.Y)<2.7,false,"vertical" end
-    local support=workspace:Raycast(start,Vector3.new(0,-(height+2.5),0),params)
-    if not support or decorative_surface(support.Instance) then return false,false,"start support" end
-    local target=workspace:Raycast(point+Vector3.new(0,.75,0),Vector3.new(0,-(height+4),0),params)
-    if not target or target.Normal.Y<.45 or decorative_surface(target.Instance) then return false,false,"target support" end
-    if math.abs(target.Position.Y-(point.Y-height))>2.7 then return false,false,"target height" end
-    local side=Vector3.new(-horizontal.Z,0,horizontal.X).Unit
-    local previous=support.Position
-    local slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,55)))
-    local steep=support.Normal.Y<.985 or target.Normal.Y<.985 or math.abs(target.Position.Y-support.Position.Y)>1
-    local steps=math.max(1,math.ceil(flat/(native_leg and 1.6 or 2)))
-    for i=1,steps do
-        local sample=support.Position:Lerp(target.Position,i/steps)
-        local hit=workspace:Raycast(sample+Vector3.new(0,2.25,0),Vector3.new(0,-4.5,0),params)
-        if not hit or hit.Normal.Y<.45 or decorative_surface(hit.Instance) then return false,steep,"center support" end
-        if math.abs(hit.Position.Y-sample.Y)>(native_leg and 2 or 1.6) then return false,steep,"height mismatch" end
-        steep=steep or hit.Normal.Y<.985
-        local step=hit.Position-previous
-        if math.abs(step.Y)>Vector2.new(step.X,step.Z).Magnitude*slope+(native_leg and .8 or .45) then
-            return false,steep,"grade"
-        end
-        if not route_cache.side_support(hit,side,params,native_leg and .75 or 1.25,native_leg and 1.5 or 1.1) then
-            return false,steep,"side support"
-        end
-        if check_collision and workspace:Blockcast(CFrame.new(previous+Vector3.new(0,height+.8,0)),
-            Vector3.new(2.4,1.8,2.4),step,params) then return false,steep,"collision" end
-        previous=hit.Position
-    end
-    return true,steep
-end
-
--- A ramp can be traversed continuously when its intermediate native
--- waypoints really are collinear with the supported segment.
-function route_cache.aligned_goals(goals,first,last,start)
-    local finish=goals[last]
-    local delta=finish-start
-    local flat=Vector2.new(delta.X,delta.Z)
-    if flat.Magnitude<.5 then return false end
-    for i=first,last-1 do
-        local rel=goals[i]-start
-        local t=Vector2.new(rel.X,rel.Z):Dot(flat)/flat:Dot(flat)
-        if t<-.05 or t>1.05 then return false end
-        local error=goals[i]-start:Lerp(finish,math.clamp(t,0,1))
-        if Vector2.new(error.X,error.Z).Magnitude>.9 or math.abs(error.Y)>1.6 then return false end
-    end
-    return true
-end
-
-function route_cache.clear_walk(humanoid,root,point,params,max_length)
-    local start=root.Position
-    local support=workspace:Raycast(start,Vector3.new(0,-8,0),params)
-    if not support or (humanoid.FloorMaterial==Enum.Material.Air and root.AssemblyLinearVelocity.Y< -12) then return false,false end
-    local height=math.clamp(start.Y-support.Position.Y,2,4.5)
-    return route_cache.walk_corridor(humanoid,start,point,params,height,max_length,true)
+local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance)
+    return route_cache.drive(humanoid,root,{{point=point,jump=false}},current,blocked,nil,
+        os.clock()+timeout,1.7,vertical_tolerance or 4,"local")
 end
 
 local function follow_field_path(path,humanoid,root,destination,current,abort,arrival)
-    if not navigation_active(current,humanoid) then return false end
     local waypoints=path:GetWaypoints()
-    if #waypoints==0 then return false end
+    if #waypoints==0 then return false,"Empty path" end
     local params=ground_params(humanoid.Parent,root)
     local support=workspace:Raycast(root.Position,Vector3.new(0,-10,0),params)
     local height=support and math.clamp(root.Position.Y-support.Position.Y,2,4.5) or 3
     local goals={}
-    for i,wp in ipairs(waypoints) do
-        local floor=route_cache.waypoint_floor(wp.Position,params)
-        if floor and decorative_surface(floor.Instance) then
-            navigation_detail="Rejected decorative route: "..floor.Instance.Name
-            session.diagnostics.record("path","decorative_rejection",{generation=current,index=i,point=session.diagnostics.vec(wp.Position)})
-            return false
-        end
-        -- Native waypoints commonly describe the ground, while MoveTo
-        -- completion is checked against HumanoidRootPart height.
-        goals[i]=floor and floor.Position+Vector3.new(0,height,0) or wp.Position
+    for _,wp in ipairs(waypoints) do
+        local floor=workspace:Raycast(wp.Position+Vector3.new(0,1,0),Vector3.new(0,-5,0),params)
+        if floor and decorative_surface(floor.Instance) then return false,"Decorative surface" end
+        goals[#goals+1]={point=floor and floor.Position+Vector3.new(0,height,0) or wp.Position,jump=wp.Action==Enum.PathWaypointAction.Jump}
     end
-    local blocked_index=nil
-    local index=1
-    local connection=path.Blocked:Connect(function(blocked)
-        if blocked>=index and (not blocked_index or blocked_index<index or blocked<blocked_index) then
-            session.diagnostics.record("path","blocked",{generation=current,blocked_index=blocked,current_index=index,position=session.diagnostics.vec(root.Position)})
-            blocked_index=blocked
-        end
+    local blocked={}
+    local connection=path.Blocked:Connect(function(index)
+        blocked[index]=true
+        session.diagnostics.record("path","blocked",{generation=current,index=index})
     end)
-    local function finish(ok)
-        connection:Disconnect()
-        session.diagnostics.record("path","follow_end",{generation=current,ok=ok,index=index,total=#waypoints,position=session.diagnostics.vec(root.Position),destination=session.diagnostics.vec(destination)})
-        return ok
+    local function interrupted(index)
+        return (abort and abort()) or blocked[index]==true
     end
-    session.diagnostics.record("path","follow_start",{generation=current,total=#waypoints,destination=session.diagnostics.vec(destination)})
-    while index<=#waypoints do
-        if not navigation_active(current,humanoid) or (abort and abort()) then return finish(false) end
-        if arrival and arrival() then return finish(true) end
-        if blocked_index and blocked_index==index then return finish(false) end
-        local wp=waypoints[index]
-        local jumping=wp.Action==Enum.PathWaypointAction.Jump
-        if jumping and not settings.jump_routes then return finish(false) end
-        local next_index=index
-        local ground=workspace:Raycast(root.Position,Vector3.new(0,-(height+2),0),params)
-        local ramp_leg=(ground and ground.Normal.Y<.985) or math.abs(goals[index].Y-root.Position.Y)>1.25
-        if not jumping and (index==1 or waypoints[index-1].Action~=Enum.PathWaypointAction.Jump) then
-            -- Look ahead only across ordinary waypoints with live support.
-            local farthest=index
-            for j=index+1,math.min(#waypoints,index+5) do
-                if (blocked_index and j>=blocked_index) or waypoints[j].Action~=Enum.PathWaypointAction.Walk
-                    or (goals[j]-root.Position).Magnitude>(ramp_leg and 20 or 24) then break end
-                farthest=j
-            end
-            -- Farthest clear target first: fewer repeated casts and fewer
-            -- short movement commands. Never merge across jump waypoints.
-            for j=farthest,index+1,-1 do
-                local clear,sloped=route_cache.clear_walk(humanoid,root,goals[j],params,24)
-                if clear and (not sloped or route_cache.aligned_goals(goals,index,j,root.Position)) then
-                    next_index=j;ramp_leg=ramp_leg or sloped;break
-                end
-            end
-        end
-        local point=goals[next_index]
-        local offset=root.Position-point
-        local through_radius=nil
-        -- Hand the next straight walking leg to Humanoid before its native
-        -- arrival braking. Tight corners, jumps and final goals stay precise.
-        if not jumping and next_index<#waypoints and waypoints[next_index+1].Action==Enum.PathWaypointAction.Walk
-            and (not blocked_index or blocked_index>next_index+1) then
-            local incoming=Vector2.new(-offset.X,-offset.Z)
-            local next_delta=goals[next_index+1]-point
-            local outgoing=Vector2.new(next_delta.X,next_delta.Z)
-            if incoming.Magnitude>.1 and outgoing.Magnitude>2 and incoming.Unit:Dot(outgoing.Unit)>.94
-                and math.abs(next_delta.Y)<=outgoing.Magnitude*.6+.3 then
-                local clear,sloped=route_cache.clear_walk(humanoid,root,goals[next_index+1],params,26)
-                if clear and (not sloped or route_cache.aligned_goals(goals,index,next_index+1,root.Position)) then
-                    through_radius=math.min(math.clamp(humanoid.WalkSpeed*.16,2.3,4.2),outgoing.Magnitude*.65+1)
-                    if sloped or ramp_leg then through_radius=math.min(through_radius,2.6) end
-                end
-            end
-        end
-        local horizontal=Vector2.new(offset.X,offset.Z).Magnitude
-        if not jumping and horizontal>.9 and next_index==index then
-            local supported,sloped,reason=route_cache.walk_corridor(humanoid,root.Position,point,params,height,32,false,true)
-            ramp_leg=ramp_leg or sloped
-            if not supported then
-                session.diagnostics.record("path","unsupported_leg",{generation=current,index=index,reason=reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point)})
-                return finish(false)
-            end
-        end
-        if ramp_leg and not jumping and not through_radius then through_radius=1.9 end
-        if jumping or horizontal>(ramp_leg and 1.9 or 1.8) or math.abs(offset.Y)>(ramp_leg and 2.7 or 3) then
-            if jumping and humanoid.FloorMaterial~=Enum.Material.Air then humanoid.Jump=true end
-            navigation_status=(jumping and "Jump | " or "Walking | ")..math.floor((root.Position-destination).Magnitude).." studs"
-            navigation_detail="Waypoint "..next_index.."/"..#waypoints
-            local timeout=math.clamp(offset.Magnitude/math.max(humanoid.WalkSpeed,1)+3,3.5,8)
-            local function blocked()
-                return (abort and abort()) or (arrival and arrival()) or (blocked_index~=nil and blocked_index>=index and blocked_index<=next_index)
-            end
-            if not walk_segment(humanoid,root,point,current,timeout,blocked,ramp_leg and 2.7 or (through_radius and 2.5 or 3.5),through_radius,not jumping) then
-                if arrival and arrival() and navigation_active(current,humanoid) then return finish(true) end
-                session.diagnostics.record("path","waypoint_failed",{generation=current,index=next_index,action=wp.Action.Name,goal=session.diagnostics.vec(point),position=session.diagnostics.vec(root.Position)})
-                return finish(false)
-            end
-        end
-        index=next_index+1
-    end
-    return finish((arrival and arrival()) or at_position(root,destination,4))
+    local length=0
+    local previous=root.Position
+    for _,goal in ipairs(goals) do length+=(goal.point-previous).Magnitude;previous=goal.point end
+    local deadline=math.min(os.clock()+math.clamp(length/math.max(humanoid.WalkSpeed,1)*2+8,12,100),route_cache.deadline or math.huge)
+    session.diagnostics.record("path","follow_start",{generation=current,total=#goals,length=length,destination=session.diagnostics.vec(destination),controller="Humanoid.Move"})
+    local reached,reason=route_cache.drive(humanoid,root,goals,current,interrupted,arrival,deadline,2,4,"native_path")
+    connection:Disconnect()
+    session.diagnostics.record("path","follow_end",{generation=current,ok=reached,reason=reason,position=session.diagnostics.vec(root.Position)})
+    return reached,reason
 end
 
--- Cached native paths are computation results only. The warm worker never
--- issues movement, input, or game actions. Foreground navigation owns movement.
-do
-    local entries=route_cache.entries
-    local function dispose(entry,keep)
-        if entry.connection then entry.connection:Disconnect();entry.connection=nil end
-        if not keep then entry.path:Destroy() end
-    end
-    local function prune()
-        local now=os.clock()
-        for i=#entries,1,-1 do
-            local e=entries[i]
-            if e.blocked or now-e.created>35 or not e.target.Parent or e.character~=player.Character then
-                table.remove(entries,i);dispose(e,false)
-            end
-        end
-    end
-    function route_cache.clear()
-        route_cache.epoch+=1
-        for i=#entries,1,-1 do
-            dispose(entries[i],false)
-            entries[i]=nil
-        end
-        route_cache.stats.hits=0
-        route_cache.stats.prepared=0
-    end
-    function route_cache.store(path,origin,destination,target,character,jump,group)
-        if not session.active or not target.Parent or character~=player.Character then path:Destroy();return false end
-        prune()
-        for i=#entries,1,-1 do
-            local e=entries[i]
-            if e.target==target and e.jump==jump and e.group==group and (e.origin-origin).Magnitude<5 then
-                table.remove(entries,i);dispose(e,false)
-            end
-        end
-        local cf,size=zone_bounds(target)
-        local e={path=path,origin=origin,destination=destination,target=target,character=character,
-            jump=jump,group=group,created=os.clock(),target_cf=cf,target_size=size,blocked=false}
-        e.connection=path.Blocked:Connect(function() e.blocked=true end)
-        entries[#entries+1]=e
-        if #entries>10 then dispose(table.remove(entries,1),false) end
-        return true
-    end
-    local function compatible(e,target,character,root)
-        if e.target~=target or e.character~=character or e.jump~=settings.jump_routes
-            or e.group~=root.CollisionGroup or e.blocked then return false end
-        local cf,size=zone_bounds(target)
-        if (cf.Position-e.target_cf.Position).Magnitude>1 or (size-e.target_size).Magnitude>1
-            or cf.LookVector:Dot(e.target_cf.LookVector)<.995 or cf.UpVector:Dot(e.target_cf.UpVector)<.995 then return false end
-        local delta=e.origin-root.Position
-        return Vector2.new(delta.X,delta.Z).Magnitude<=2.5 and math.abs(delta.Y)<=1.5
-    end
-    function route_cache.has(target,character,root)
-        prune()
-        for _,e in ipairs(entries) do if compatible(e,target,character,root) then return true end end
-        return false
-    end
-    function route_cache.take(target,character,root,humanoid)
-        prune()
-        if humanoid.FloorMaterial==Enum.Material.Air then return nil end
-        local params=ground_params(character,root)
-        local best,best_distance
-        for i,e in ipairs(entries) do
-            if compatible(e,target,character,root) then
-                local delta=e.origin-root.Position
-                local distance=delta.Magnitude
-                -- Check the short connection from the live character to the
-                -- original route origin, including intermediate support.
-                local clear=true
-                local ground=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
-                if not ground or decorative_surface(ground.Instance) then clear=false end
-                if clear and distance>.5 then
-                    if workspace:Blockcast(CFrame.new(root.Position),Vector3.new(2.6,2.4,2.6),delta,params) then clear=false end
-                    for j=1,math.max(1,math.ceil(distance/1.5)) do
-                        local point=root.Position:Lerp(e.origin,j/math.max(1,math.ceil(distance/1.5)))
-                        local hit=workspace:Raycast(point+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
-                        if not hit or hit.Normal.Y<.55 or decorative_surface(hit.Instance)
-                            or math.abs(hit.Position.Y-ground.Position.Y)>2.5 then clear=false;break end
-                    end
-                end
-                if clear and (not best_distance or distance<best_distance) then best,best_distance=i,distance end
-            end
-        end
-        if not best then return nil end
-        local e=table.remove(entries,best)
-        dispose(e,true)
-        return e
-    end
-end
-
--- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
--- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget)
-    local center=cf.Position
-    local character=humanoid.Parent
-    local spacing=5
-    budget=budget or 75
-    local height_limit=math.max(7,size.Y/2+4)
-    local function inside(p)
-        local q=cf:PointToObjectSpace(p)
-        return math.abs(q.X)<=math.max(2,size.X*.42)
-            and math.abs(q.Z)<=math.max(2,size.Z*.42)
-            and math.abs(q.Y)<=height_limit
-    end
-    local params=RaycastParams.new()
-    params.FilterType=Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances={character}
-    params.RespectCanCollide=true
-    params.CollisionGroup=root.CollisionGroup
-    local start_hit=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
-    if not start_hit or start_hit.Normal.Y<.5 then return false,"No floor below character" end
-    local root_height=math.clamp(root.Position.Y-start_hit.Position.Y,2,4.5)
-    -- Memoize exact ray queries per search; never reuse them during movement.
-    local floor_cache=nil
-    local max_slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,55)))
-    local function floor_at(x,z,reference_y)
-        local levels
-        if floor_cache then
-            local column=floor_cache[x]
-            if not column then column={};floor_cache[x]=column end
-            levels=column[z]
-            if not levels then levels={};column[z]=levels end
-            local cached=levels[reference_y]
-            if cached~=nil then return cached or nil end
-        end
-        local reach=math.max(3.5,spacing*.9)
-        local hit=workspace:Raycast(Vector3.new(x,reference_y+reach,z),Vector3.new(0,-2*reach,0),params)
-        local result
-        if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>=.55
-            and math.abs(hit.Position.Y-reference_y)<=reach then result=hit.Position end
-        if levels then levels[reference_y]=result or false end
-        return result
-    end
-    local gravity=workspace.Gravity
-    local jump_velocity=humanoid.UseJumpPower and humanoid.JumpPower or math.sqrt(2*gravity*humanoid.JumpHeight)
-    local max_rise=math.min(3.5,jump_velocity*jump_velocity/(2*math.max(gravity,1))*.6)
-    local function jump_floor(x,z,from)
-        if not settings.jump_routes or max_rise<2.2 then return nil end
-        local hit=workspace:Raycast(Vector3.new(x,from.Y+max_rise+.3,z),Vector3.new(0,-max_rise,0),params)
-        if not hit or decorative_surface(hit.Instance) or hit.Normal.Y<.7 then return nil end
-        local rise=hit.Position.Y-from.Y
-        if rise<.8 or rise>max_rise then return nil end
-        return hit.Position
-    end
-    local function clear_jump(from,to)
-        if not settings.jump_routes then return false end
-        local delta=to-from
-        local horizontal=Vector3.new(delta.X,0,delta.Z)
-        if delta.Y<.8 or delta.Y>max_rise or horizontal.Magnitude>7.2 then return false end
-        local discriminant=jump_velocity*jump_velocity-2*gravity*delta.Y
-        if discriminant<=0 then return false end
-        local flight=(jump_velocity+math.sqrt(discriminant))/math.max(gravity,1)
-        if horizontal.Magnitude>humanoid.WalkSpeed*flight*.75 then return false end
-        local apex=delta.Y+.5
-        local body=Vector3.new(3.2,3.6,3.2)
-        local offset=Vector3.new(0,2.9,0)
-        if workspace:Blockcast(CFrame.new(from+offset),body,Vector3.new(0,apex,0),params) then return false end
-        if workspace:Blockcast(CFrame.new(from+offset+Vector3.new(0,apex,0)),body,horizontal,params) then return false end
-        return not workspace:Blockcast(CFrame.new(to+offset+Vector3.new(0,.5,0)),body,Vector3.new(0,-.45,0),params)
-    end
-    local function clear_edge(from,to)
-        local delta=to-from
-        local horizontal=Vector2.new(delta.X,delta.Z).Magnitude
-        if delta.Magnitude<.1 then return true end
-        local count=math.max(1,math.ceil(horizontal/2))
-        local previous=from
-        for i=1,count do
-            local expected=from:Lerp(to,i/count)
-            local ground=i==count and to or floor_at(expected.X,expected.Z,expected.Y)
-            if not ground or math.abs(ground.Y-expected.Y)>1.8 then return false end
-            local step=ground-previous
-            local distance=Vector2.new(step.X,step.Z).Magnitude
-            if math.abs(step.Y)>distance*max_slope+.45 then return false end
-            -- Follow the ramp in small sweeps; allow clearance at its toes.
-            if workspace:Blockcast(CFrame.new(previous+Vector3.new(0,3.5,0)),
-                Vector3.new(2.6,2.6,2.6),step,params) then return false end
-            previous=ground
-        end
-        return true
-    end
-    if inside(root.Position) then return true,"Already inside field" end
-    local started=os.clock()
-    local blocked_edges={}
-    local directions={{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}}
-    local origin=start_hit.Position
-    local frontier_visited={}
-    local function world_key(p)
-        return math.floor(p.X/2+.5)..":"..math.floor(p.Z/2+.5)..":"..math.floor(p.Y/2+.5)
-    end
-    local function heap_push(heap,node)
-        local i=#heap+1
-        while i>1 do
-            local parent=math.floor(i/2)
-            if heap[parent].f<=node.f then break end
-            heap[i]=heap[parent]
-            i=parent
-        end
-        heap[i]=node
-    end
-    local function heap_pop(heap)
-        local first=heap[1]
-        local last=table.remove(heap)
-        if #heap==0 then return first end
-        local i=1
-        while i*2<=#heap do
-            local child=i*2
-            if child+1<=#heap and heap[child+1].f<heap[child].f then child+=1 end
-            if heap[child].f>=last.f then break end
-            heap[i]=heap[child]
-            i=child
-        end
-        heap[i]=last
-        return first
-    end
-    local function key(x,z,y)
-        return x..":"..z..":"..math.floor(y+.5)
-    end
-    local function heuristic(p)
-        local q=cf:PointToObjectSpace(p)
-        local dx=math.max(0,math.abs(q.X)-math.max(2,size.X*.42))
-        local dz=math.max(0,math.abs(q.Z)-math.max(2,size.Z*.42))
-        return math.sqrt(dx*dx+dz*dz)+1.7*math.max(0,math.abs(q.Y)-height_limit)
-    end
-    local function plan(start_floor,resolution,node_limit,seconds)
-        spacing=resolution
-        floor_cache={}
-        origin=start_floor
-        local ix,iz=0,0
-        local start_key=key(ix,iz,start_floor.Y)
-        local first={x=ix,z=iz,p=start_floor,g=0,f=heuristic(start_floor),id=start_key}
-        local open={first}
-        local best={[start_key]=first}
-        local closed={}
-        local expanded=0
-        local goal,frontier
-        local frontier_score=math.huge
-        local start_score=heuristic(start_floor)
-        local limit_x=math.abs(center.X-origin.X)+math.max(145,size.X/2+40)
-        local limit_z=math.abs(center.Z-origin.Z)+math.max(145,size.Z/2+40)
-        local deadline=math.min(os.clock()+seconds,started+budget)
-        while #open>0 and expanded<node_limit and os.clock()<deadline do
-            if not navigation_active(current,humanoid) then floor_cache=nil;return nil,"Cancelled" end
-            local node=heap_pop(open)
-            if best[node.id]==node and not closed[node.id] then
-                closed[node.id]=true
-                expanded+=1
-                if inside(node.p+Vector3.new(0,root_height,0)) then goal=node;break end
-                local h=heuristic(node.p)
-                if node.parent and node.g>20 and h<start_score-12 and h<frontier_score and not frontier_visited[world_key(node.p)] then
-                    frontier=node
-                    frontier_score=h
-                end
-                for _,direction in ipairs(directions) do
-                    local nx,nz=node.x+direction[1],node.z+direction[2]
-                    local x,z=origin.X+nx*spacing,origin.Z+nz*spacing
-                    if math.abs(x-origin.X)<=limit_x and math.abs(z-origin.Z)<=limit_z then
-                        local floor=floor_at(x,z,node.p.Y)
-                        local jumping=false
-                        if not floor or not clear_edge(node.p,floor) then
-                            floor=jump_floor(x,z,node.p)
-                            jumping=floor~=nil and clear_jump(node.p,floor)
-                            if not jumping then floor=nil end
-                        end
-                        if floor then
-                            local id=key(nx,nz,floor.Y)
-                            local cost=node.g+(floor-node.p).Magnitude+(jumping and 2 or 0)
-                            local edge=world_key(node.p)..">"..world_key(floor)
-                            if not closed[id] and (not best[id] or cost<best[id].g)
-                                and not blocked_edges[edge] then
-                                local next_node={x=nx,z=nz,p=floor,g=cost,f=cost+heuristic(floor),id=id,parent=node,edge=edge,jump=jumping}
-                                best[id]=next_node
-                                heap_push(open,next_node)
-                            end
-                        end
-                    end
-                end
-                if expanded%24==0 then
-                    navigation_status="Mapping terrain ("..spacing.." stud grid)"
-                    navigation_detail=expanded.."/"..node_limit.." nodes | "..#open.." open"
-                    task.wait()
-                end
-            end
-        end
-        floor_cache=nil
-        local complete=goal~=nil
-        if not goal then goal=frontier end
-        if not goal then return nil,"No connected terrain route ("..expanded.." nodes, "..spacing.." stud grid)" end
-        local route={}
-        if not complete then frontier_visited[world_key(goal.p)]=true end
-        while goal.parent do
-            route[#route+1]=goal
-            goal=goal.parent
-        end
-        for i=1,math.floor(#route/2) do
-            local j=#route-i+1
-            route[i],route[j]=route[j],route[i]
-        end
-        route.resolution=resolution
-        return route,complete and "Complete terrain route" or "Partial route; exploring automatically",complete
-    end
-    local last_reason="No connected route"
-    for attempt=1,4 do
-        if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
-        local floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
-        if not floor then return false,"Floor unavailable" end
-        local far=(root.Position-center).Magnitude>140
-        local passes
-        if budget<=12 then
-            passes=far and {{8,1100,2.5},{4,1800,3.5}} or {{5,900,2},{3.5,1500,3}}
-        else
-            passes=far and {{8,2200,4.5},{4,6500,12}} or {{5,1600,3.5},{3.5,4800,9}}
-        end
-        local route,partial
-        for _,pass in ipairs(passes) do
-            if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
-            local candidate,reason,complete=plan(floor.Position,pass[1],pass[2],pass[3])
-            last_reason=reason
-            if candidate and #candidate>0 then
-                if complete then route=candidate;break end
-                if not partial or heuristic(candidate[#candidate].p)<heuristic(partial[#partial].p) then partial=candidate end
-                if heuristic(floor.Position)-heuristic(candidate[#candidate].p)>=28 then break end
-            end
-        end
-        route=route or partial
-        if not route then return false,last_reason end
-        spacing=route.resolution or spacing
-        local failed=false
-        local index=1
-        while index<=#route do
-            local node=route[index]
-            if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            if os.clock()-started>budget then return false,"Detour timed out" end
-            local actual_floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
-            local clear=actual_floor and ((node.jump and clear_jump(actual_floor.Position,node.p)) or
-                (not node.jump and clear_edge(actual_floor.Position,node.p)))
-            if not clear then
-                blocked_edges[node.edge]=true
-                failed=true
-                break
-            end
-            -- Combine walking waypoints only if live floor and clearance
-            -- checks pass. Preserve jump edges and their immediate landings.
-            local next_index=index
-            local edge=node.edge
-            if not node.jump and (index==1 or not route[index-1].jump) then
-                local last=index
-                for j=index+1,math.min(#route,index+4) do
-                    if route[j].jump or (route[j].p-actual_floor.Position).Magnitude>18 then break end
-                    last=j
-                end
-                for j=last,index+1,-1 do
-                    local shortcut=world_key(actual_floor.Position)..">"..world_key(route[j].p)
-                    if not blocked_edges[shortcut] and clear_edge(actual_floor.Position,route[j].p) then
-                        next_index=j;node=route[j];edge=shortcut;break
-                    end
-                end
-            end
-            navigation_status=(node.jump and "Jump shortcut " or "Following detour ")..next_index.."/"..#route
-            local target=node.p+Vector3.new(0,root_height,0)
-            if node.jump then
-                if humanoid.FloorMaterial==Enum.Material.Air then failed=true;break end
-                humanoid.Jump=true
-            end
-            local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
-            local supported=node.jump or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false)
-            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,node.jump and 2.2 or 1.25,not node.jump) then
-                blocked_edges[edge]=true
-                failed=true
-                break
-            end
-            if inside(root.Position) then return true,"Field reached by clear detour" end
-            index=next_index+1
-        end
-        if not failed and inside(root.Position) then return true,"Field reached by clear detour" end
-        if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        humanoid:MoveTo(root.Position)
-        navigation_status="Detour blocked; replanning"
-    end
-    return false,last_reason
-end
-
--- Red Cannon assistance uses the game's normal mobile interaction.
--- No remote is guessed and the server's unlock requirements remain in force.
-local cannon_fields={["Mountain Top Field"]=true,["Coconut Field"]=true,["Pepper Patch"]=true}
-local function find_red_cannon()
-    local toys=workspace:FindFirstChild("Toys")
-    local exact=toys and toys:FindFirstChild("Red Cannon")
-    if exact and (exact:IsA("Model") or exact:IsA("BasePart")) then return exact end
-    for _,object in ipairs(workspace:GetDescendants()) do
-        if normalize_name(object.Name)=="redcannon" and (object:IsA("Model") or object:IsA("BasePart")) then
-            return object
-        end
-    end
-end
-local function use_red_cannon(humanoid,root,field_cf,current)
-    local cannon=find_red_cannon()
-    if not cannon then return false,"Red Cannon not found" end
-    local prompt=cannon:FindFirstChildWhichIsA("ProximityPrompt",true)
-    if not prompt or not prompt.Enabled then
-        return false,"No native cannon prompt; using ground route"
-    end
-    local cf,size=zone_bounds(cannon)
-    if math.abs(root.Position.Y-field_cf.Position.Y)<12 then return false,"Already near field elevation" end
-    if (root.Position-cf.Position).Magnitude>140 then return false,"Too far from Red Cannon" end
-    local character=humanoid.Parent
-    local params=RaycastParams.new()
-    params.FilterType=Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances={character,cannon}
-    params.RespectCanCollide=true
-    local candidates={}
-    for _,v in ipairs({Vector3.new(1,0,0),Vector3.new(-1,0,0),Vector3.new(0,0,1),Vector3.new(0,0,-1)}) do
-        local extent=v.X~=0 and size.X/2 or size.Z/2
-        local p=cf:PointToWorldSpace(v*(extent+3))
-        local hit=workspace:Raycast(p+Vector3.new(0,10,0),Vector3.new(0,-25,0),params)
-        if hit and hit.Normal.Y>.5 then table.insert(candidates,hit.Position+Vector3.new(0,2.5,0)) end
-    end
-    table.sort(candidates,function(a,b) return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
-    local reached=(root.Position-cf.Position).Magnitude<=8
-    for _,p in ipairs(candidates) do
-        if reached or not navigation_active(current,humanoid) then break end
-        navigation_status="Walking to Red Cannon"
-        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4})
-        local ok=session.diagnostics.compute(path,root.Position,p,"cannon")
-        if ok and path.Status==Enum.PathStatus.Success and navigation_active(current,humanoid) then
-            reached=follow_field_path(path,humanoid,root,p,current)
-        elseif (root.Position-p).Magnitude<8 and navigation_active(current,humanoid) then
-            reached=walk_segment(humanoid,root,p,current,4)
-        end
-        path:Destroy()
-    end
-    if not navigation_active(current,humanoid) then return false,"Cancelled" end
-    if not reached then return false,"Cannot reach Red Cannon" end
-    humanoid:MoveTo(root.Position)
-    if not prompt.Parent or not prompt.Enabled then return false,"Cannon prompt unavailable" end
-    local launch_origin=root.Position
-    navigation_status="Activating native cannon prompt"
-    navigation_detail="Checking for automatic launch"
-    local held=pcall(function() prompt:InputHoldBegin() end)
-    if not held then return false,"Cannon interaction unavailable; using ground route" end
-    local hold_end=os.clock()+math.clamp(prompt.HoldDuration+.1,.1,5)
-    while navigation_active(current,humanoid) and os.clock()<hold_end do task.wait(.05) end
-    pcall(function() prompt:InputHoldEnd() end)
-    if not navigation_active(current,humanoid) then return false,"Cancelled" end
-    local deadline=os.clock()+5
-    local launched=false
-    while navigation_active(current,humanoid) and os.clock()<deadline do
-        local delta=root.Position-launch_origin
-        if delta.Y>12 and humanoid.FloorMaterial==Enum.Material.Air then launched=true;break end
-        task.wait(.1)
-    end
-    if not launched then return false,"Cannon not activated" end
-    navigation_status="Red Cannon flight"
-    navigation_detail="Waiting for landing before continuing field navigation"
-    local flight_deadline=os.clock()+22
-    local ground_since
-    while navigation_active(current,humanoid) and os.clock()<flight_deadline do
-        if humanoid.FloorMaterial~=Enum.Material.Air and math.abs(root.AssemblyLinearVelocity.Y)<8 then
-            ground_since=ground_since or os.clock()
-            if os.clock()-ground_since>.5 then return true,"Cannon landing detected" end
-        else
-            ground_since=nil
-        end
-        task.wait(.1)
-    end
-    return false,"Cannon landing not confirmed"
-end
-
--- Multi-stage navigation: resolve live zone geometry and gate approaches.
--- Never alter gate properties, unlocks, collisions, or character physics.
-local function stage_checkpoints(target,character,root)
-    local checkpoints,seen={},{}
-    local params=RaycastParams.new()
-    params.FilterType=Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances={character}
-    params.RespectCanCollide=true
-    params.CollisionGroup=root.CollisionGroup
-    local function add(name,p)
-        local key=math.floor(p.X/5+.5)..":"..math.floor(p.Y/4+.5)..":"..math.floor(p.Z/5+.5)
-        if seen[key] then return end
-        seen[key]=true
-        table.insert(checkpoints,{name=name,p=p,key=key})
-    end
-    local function sample(name,p,height)
-        local hit=workspace:Raycast(p+Vector3.new(0,height,0),Vector3.new(0,-(height+18),0),params)
-        if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>=.55 then
-            add(name,hit.Position+Vector3.new(0,2.5,0))
-        end
-    end
-    local zones=workspace:FindFirstChild("FlowerZones")
-    if zones then
-        for _,zone in ipairs(zones:GetChildren()) do
-            if zone~=target and (zone:IsA("BasePart") or zone:IsA("Model")) then
-                local cf,size=zone_bounds(zone)
-                sample(zone.Name,cf.Position,math.max(6,size.Y/2+3))
-                for _,v in ipairs({Vector3.new(.35,0,0),Vector3.new(-.35,0,0),Vector3.new(0,0,.35),Vector3.new(0,0,-.35)}) do
-                    sample(zone.Name.." entrance",cf:PointToWorldSpace(Vector3.new(v.X*size.X,0,v.Z*size.Z)),math.max(6,size.Y/2+3))
-                end
-            end
-        end
-    end
-    -- Recognize named gate containers, sampling BOTH approach sides rather
-    -- than using the center of the barrier as the movement destination.
-    for _,object in ipairs(workspace:GetDescendants()) do
-        if object:IsA("Model") or object:IsA("BasePart") then
-            local n=normalize_name(object.Name)
-            if n:match("^%d+beegate$") or n:match("^beegate%d+$") or n:match("^gate%d+$") or n=="honeybeegate" then
-                local cf,size=zone_bounds(object)
-                if math.max(size.X,size.Z)<100 then
-                    local base=cf.Position-Vector3.new(0,size.Y/2,0)
-                    for _,v in ipairs({Vector3.new(1,0,0),Vector3.new(-1,0,0),Vector3.new(0,0,1),Vector3.new(0,0,-1)}) do
-                        local extent=v.X~=0 and size.X/2 or size.Z/2
-                        local d=cf:VectorToWorldSpace(v*(extent+5))
-                        sample(object.Name.." approach",base+Vector3.new(d.X,0,d.Z),8)
-                    end
-                end
-            end
-        end
-    end
-    return checkpoints
-end
-
-local native_failures={generation=-1,entries={}}
 local function stage_native(humanoid,root,point,current,wide,abort)
     if not navigation_active(current,humanoid) or (abort and abort()) then return false end
-    if at_position(root,point,4) then return true end
-    if native_failures.generation~=current then
-        native_failures={generation=current,entries={}}
-    end
-    local origin=root.Position
-    local function key(p)
-        return math.floor(p.X/3+.5)..":"..math.floor(p.Y/2+.5)..":"..math.floor(p.Z/3+.5)
-    end
-    local cache_key=key(origin)..">"..key(point)..":"..tostring(settings.jump_routes)..":"..tostring(wide==true)
-    local failed_at=native_failures.entries[cache_key]
-    if failed_at and os.clock()-failed_at<12 then return false end
+    if at_position(root,point,2) then return true end
     route_cache.stats.plans+=1
-    local path=PathfindingService:CreatePath({
-        AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=wide and 6 or 4
-    })
-    local ok=session.diagnostics.compute(path,root.Position,point,"stage")
-    if not navigation_active(current,humanoid) or (abort and abort()) then path:Destroy();return false end
+    local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=6})
+    local computed=session.diagnostics.compute(path,root.Position,point,"local_native")
     local reached=false
-    if ok and path.Status==Enum.PathStatus.Success then
+    if computed and path.Status==Enum.PathStatus.Success and navigation_active(current,humanoid) and not (abort and abort()) then
         reached=follow_field_path(path,humanoid,root,point,current,abort)
-    elseif ok and path.Status==Enum.PathStatus.NoPath and native_failures.generation==current then
-        native_failures.entries[cache_key]=os.clock()
     end
     path:Destroy()
     return reached
-end
-
-local function navigate_stages(humanoid,root,target,points,cf,size,current)
-    local checkpoints=stage_checkpoints(target,humanoid.Parent,root)
-    local visited={}
-    local final=cf.Position
-    local deadline=math.min(os.clock()+45,(route_cache.deadline or math.huge)-15)
-    local function distance(p)
-        local d=p-final
-        return Vector2.new(d.X,d.Z).Magnitude+math.abs(d.Y)*2
-    end
-    local function inside()
-        local q=cf:PointToObjectSpace(root.Position)
-        return math.abs(q.X)<=math.max(2,size.X*.46)
-            and math.abs(q.Z)<=math.max(2,size.Z*.46)
-            and math.abs(q.Y)<=math.max(7,size.Y/2+4)
-    end
-    for stage=1,9 do
-        if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        if os.clock()>deadline then return false,"Stage time limit reached" end
-        if inside() then return true,"Reached field through checkpoints" end
-        -- Re-test the actual destination from every intermediate landing.
-        for i=1,math.min(#points,math.abs(root.Position.Y-cf.Position.Y)>12 and 1 or 3) do
-            if not navigation_active(current,humanoid) or os.clock()>deadline then break end
-            navigation_status="Stage "..stage..": testing field route"
-            if stage_native(humanoid,root,points[i],current,false,function() return os.clock()>=deadline end) and inside() then
-                return true,"Reached field through checkpoints"
-            end
-        end
-        if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        local current_pos=root.Position
-        local remaining=distance(current_pos)
-        local ranked={}
-        for _,cp in ipairs(checkpoints) do
-            local delta=cp.p-current_pos
-            local horizontal=Vector2.new(delta.X,delta.Z).Magnitude
-            local progress=remaining-distance(cp.p)
-            local vertical_gain=math.abs(current_pos.Y-final.Y)-math.abs(cp.p.Y-final.Y)
-            if not visited[cp.key] and horizontal>=10 and horizontal<=185
-                and math.abs(delta.Y)<=34 then
-                -- Do not require immediate progress toward the destination:
-                -- a ramp can start in the opposite direction.
-                local score=horizontal*.65+math.abs(delta.Y)*1.5-math.clamp(progress,-70,70)*.85-math.clamp(vertical_gain,-20,20)*1.4
-                table.insert(ranked,{cp=cp,score=score})
-            end
-        end
-        -- Add short, grounded approach points around the current position.
-        local params=RaycastParams.new()
-        params.FilterType=Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances={humanoid.Parent}
-        params.RespectCanCollide=true
-        params.CollisionGroup=root.CollisionGroup
-        for _,radius in ipairs({22,42}) do
-            for i=0,7 do
-                local angle=i*math.pi/4
-                local p=current_pos+Vector3.new(math.cos(angle)*radius,0,math.sin(angle)*radius)
-                local hit=workspace:Raycast(p+Vector3.new(0,5,0),Vector3.new(0,-13,0),params)
-                if hit and not decorative_surface(hit.Instance) and hit.Normal.Y>=.55 then
-                    local point=hit.Position+Vector3.new(0,2.5,0)
-                    local key=math.floor(point.X/5+.5)..":"..math.floor(point.Y/4+.5)..":"..math.floor(point.Z/5+.5)
-                    if not visited[key] then
-                        local progress=remaining-distance(point)
-                        table.insert(ranked,{cp={name="local approach",p=point,key=key},score=radius+12-math.clamp(progress,-70,70)*.8})
-                    end
-                end
-            end
-        end
-        table.sort(ranked,function(a,b) return a.score<b.score end)
-        local advanced=false
-        local fallback={}
-        for i=1,math.min(#ranked,5) do
-            if not navigation_active(current,humanoid) or os.clock()>deadline then break end
-            local cp=ranked[i].cp
-            navigation_status="Stage "..stage..": "..cp.name
-            navigation_detail="Testing checkpoint "..i.."/"..math.min(#ranked,5).." | "..math.floor((root.Position-cp.p).Magnitude).." studs"
-            local before=root.Position
-            if stage_native(humanoid,root,cp.p,current,false,function() return os.clock()>=deadline end) and at_position(root,cp.p,5) then
-                visited[cp.key]=true
-                advanced=true
-                break
-            end
-            if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            humanoid:MoveTo(root.Position)
-            visited[cp.key]=true
-            if distance(before)-distance(root.Position)>12 then advanced=true;break end
-            if (root.Position-cp.p).Magnitude<=115 then table.insert(fallback,cp) end
-        end
-        if not advanced then
-            for i=1,math.min(#fallback,2) do
-                if not navigation_active(current,humanoid) or os.clock()>deadline then break end
-                local cp=fallback[i]
-                navigation_status="Stage "..stage..": local detour to "..cp.name
-                local reached=approach_field(humanoid,root,CFrame.new(cp.p),Vector3.new(10,2,10),current,math.min(9,math.max(1,deadline-os.clock())))
-                visited[cp.key]=true
-                if reached and at_position(root,cp.p,6) then advanced=true;break end
-                if not navigation_active(current,humanoid) then return false,"Cancelled" end
-                humanoid:MoveTo(root.Position)
-            end
-        end
-        if not advanced then
-            return false,"No reachable intermediate checkpoint ("..#ranked.." nearby candidates, "..#checkpoints.." detected)"
-        end
-    end
-    return inside(),"Checkpoint stage limit reached"
-end
-
--- Discover walkable slopes of any color and named ramp geometry.
--- Use real raycast hits to trace an uphill centerline, not model pivots.
-local ramp_cache={generation=-1}
-local function discover_ramps(humanoid,root,current)
-    local origin=root.Position
-    if ramp_cache.origin and ramp_cache.character==humanoid.Parent and ramp_cache.group==root.CollisionGroup
-        and os.clock()-(ramp_cache.time or 0)<15 and (origin-ramp_cache.origin).Magnitude<180 then return ramp_cache.ramps end
-    local ramps={}
-    local params=ground_params(humanoid.Parent,root)
-    for index,part in ipairs(workspace:GetDescendants()) do
-        if index%180==0 then
-            if not navigation_active(current,humanoid) then return ramps end
-            task.wait()
-        end
-        if part:IsA("BasePart") and part.CanCollide
-            and math.max(part.Size.X,part.Size.Z)>=8 and (part.Position-origin).Magnitude<700 then
-            local name=normalize_name(part.Name)
-            local parent_name=part.Parent and normalize_name(part.Parent.Name) or ""
-            local inclined=math.abs(part.CFrame.UpVector.Y)<.985 or part:IsA("WedgePart") or part:IsA("CornerWedgePart")
-            if (name:find("ramp",1,true) or name:find("slope",1,true)
-                or parent_name:find("ramp",1,true) or parent_name:find("slope",1,true) or inclined) and
-                not decorative_surface(part) then
-                -- Try both local horizontal axes, accepting only a continuous slope.
-                for _,axis in ipairs({"X","Z"}) do
-                    local length=axis=="X" and part.Size.X or part.Size.Z
-                    if length>=8 then
-                        local samples={}
-                        local steps=math.clamp(math.ceil(length/3),4,28)
-                        local height=math.min(45,part.Size.Y/2+10)
-                        local function probe(fraction)
-                            local along=(fraction-.5)*length*.88
-                            local local_point=axis=="X" and Vector3.new(along,0,0) or Vector3.new(0,0,along)
-                            local p=part.CFrame:PointToWorldSpace(local_point)
-                            local hit=workspace:Raycast(p+Vector3.new(0,height,0),Vector3.new(0,-height*2,0),params)
-                            if hit and hit.Instance==part and hit.Normal.Y>=.5 then return hit.Position end
-                        end
-                        local first,last=probe(0),probe(1)
-                        if first and last and math.abs(last.Y-first.Y)>=2.5 then
-                            samples[1]=first
-                            for i=1,steps-1 do
-                                local p=probe(i/steps)
-                                if not p then samples={};break end
-                                samples[#samples+1]=p
-                            end
-                            if #samples>0 then samples[#samples+1]=last end
-                        end
-                        if #samples>=5 then
-                            local rise=samples[#samples].Y-samples[1].Y
-                            if math.abs(rise)>=2.5 then
-                                if rise<0 then
-                                    local reversed={}
-                                    for i=#samples,1,-1 do table.insert(reversed,samples[i]) end
-                                    samples=reversed
-                                end
-                                local valid=true
-                                for i=2,#samples do
-                                    local d=samples[i]-samples[i-1]
-                                    local flat=Vector2.new(d.X,d.Z).Magnitude
-                                    if d.Y<-.5 or d.Y>flat*1.2+.4 then valid=false;break end
-                                end
-                                if valid then
-                                    table.insert(ramps,{part=part,points=samples,low=samples[1],high=samples[#samples]})
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    if navigation_active(current,humanoid) then
-        ramp_cache={generation=current,origin=origin,ramps=ramps,character=humanoid.Parent,group=root.CollisionGroup,time=os.clock()}
-    end
-    return ramps
-end
-
-local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
-    local ramps=discover_ramps(humanoid,root,current)
-    local used=visited or {}
-    local params=ground_params(humanoid.Parent,root)
-    local floor=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
-    local root_height=floor and math.clamp(root.Position.Y-floor.Position.Y,2,4.5) or 3
-    local climbed=0
-    for _=1,5 do
-        if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        if not bidirectional and root.Position.Y>=cf.Position.Y-7 then return climbed>0,"Reached target elevation" end
-        local candidates={}
-        local live_floor=workspace:Raycast(root.Position,Vector3.new(0,-(root_height+2),0),params)
-        for _,ramp in ipairs(ramps) do
-            if ramp.part.Parent and ramp.part.CanCollide and not used[ramp.part] then
-                local function consider(entry,exit,reverse)
-                    local start=entry+Vector3.new(0,root_height,0)
-                    local finish=exit+Vector3.new(0,root_height,0)
-                    local d=start-root.Position
-                    local elevation_gain=math.abs(root.Position.Y-cf.Position.Y)-math.abs(finish.Y-cf.Position.Y)
-                    local distance_gain=(root.Position-cf.Position).Magnitude-(finish-cf.Position).Magnitude
-                    local useful
-                    if bidirectional then
-                        useful=elevation_gain>1.5 or (distance_gain>12 and math.abs(finish.Y-cf.Position.Y)<18)
-                    else
-                        useful=finish.Y>root.Position.Y+1.5 and exit.Y<=cf.Position.Y+8
-                    end
-                    local already_on=live_floor and live_floor.Instance==ramp.part
-                    if useful and (already_on or (math.abs(d.Y)<=15 and d.Magnitude<230)) then
-                        table.insert(candidates,{ramp=ramp,entry=entry,reverse=reverse,
-                            score=(already_on and -100 or d.Magnitude)+(finish-cf.Position).Magnitude*.30-elevation_gain*.65})
-                    end
-                end
-                consider(ramp.low,ramp.high,false)
-                if bidirectional then consider(ramp.high,ramp.low,true) end
-            end
-        end
-        table.sort(candidates,function(a,b) return a.score<b.score end)
-        local advanced=false
-        local fallback=nil
-        local limit=math.min(#candidates,4)
-        for i=1,limit+1 do
-            if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            local candidate=i<=limit and candidates[i] or fallback
-            if not candidate then break end
-            local ramp=candidate.ramp
-            if not ramp.part.Parent then continue end
-            local entrance=candidate.entry+Vector3.new(0,root_height,0)
-            local on_ramp=workspace:Raycast(root.Position,Vector3.new(0,-(root_height+2),0),params)
-            local resume_index=1
-            if on_ramp and on_ramp.Instance==ramp.part then
-                local distance=math.huge
-                for j=1,#ramp.points do
-                    local p=ramp.points[candidate.reverse and (#ramp.points-j+1) or j]+Vector3.new(0,root_height,0)
-                    if (p-root.Position).Magnitude<distance then resume_index=j;distance=(p-root.Position).Magnitude end
-                end
-                if distance<=5 then
-                    entrance=ramp.points[candidate.reverse and (#ramp.points-resume_index+1) or resume_index]+Vector3.new(0,root_height,0)
-                else resume_index=1 end
-            end
-            navigation_status="Approaching ramp"
-            navigation_detail=ramp.part:GetFullName()
-            local reached
-            if i<=limit then
-                reached=(root.Position-entrance).Magnitude<=4 or stage_native(humanoid,root,entrance,current)
-                if not reached and not fallback and (root.Position-entrance).Magnitude<=90 then fallback=candidate end
-            else
-                reached=approach_field(humanoid,root,CFrame.new(entrance),Vector3.new(6,1,6),current,9)
-            end
-            used[ramp.part]=true
-            if reached and navigation_active(current,humanoid) and (root.Position-entrance).Magnitude<=6 then
-                local complete=true
-                local index=resume_index
-                local function point_at(i)
-                    return ramp.points[candidate.reverse and (#ramp.points-i+1) or i]
-                end
-                while index<=#ramp.points do
-                    if not navigation_active(current,humanoid) then return false,"Cancelled" end
-                    local next_index=index
-                    local p=point_at(index)
-                    local hit=surface_at(p,params)
-                    if not hit or hit.Instance~=ramp.part then complete=false;break end
-                    -- Keep the ramp centerline; only merge where the whole
-                    -- walking corridor remains supported.
-                    for j=index+1,math.min(index+6,#ramp.points) do
-                        local endpoint=point_at(j)
-                        local delta=endpoint+Vector3.new(0,root_height,0)-root.Position
-                        if delta.Magnitude>20 then break end
-                        local clear=true
-                        for k=index,j do
-                            local sample=point_at(k)
-                            local surface=surface_at(sample,params)
-                            if not surface or surface.Instance~=ramp.part
-                                or math.abs(surface.Position.Y-sample.Y)>1 then clear=false;break end
-                        end
-                        if not clear or not route_cache.clear_walk(humanoid,root,endpoint+Vector3.new(0,root_height,0),params,20) then break end
-                        next_index=j
-                    end
-                    navigation_status=(candidate.reverse and "Descending ramp " or "Climbing ramp ")..next_index.."/"..#ramp.points
-                    navigation_detail=ramp.part:GetFullName()
-                    humanoid.Jump=false
-                    local function walk_sample(sample,timeout)
-                        local goal=sample+Vector3.new(0,root_height,0)
-                        if at_position(root,goal,1.9) and math.abs(root.Position.Y-goal.Y)<=2.7 then return true end
-                        local supported,_,reason=route_cache.walk_corridor(humanoid,root.Position,goal,params,root_height,22,false,true)
-                        if not supported then
-                            session.diagnostics.record("path","ramp_edge_rejected",{generation=current,reason=reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(goal)})
-                            return false
-                        end
-                        return walk_segment(humanoid,root,goal,current,timeout,nil,2.7,2.2,true)
-                    end
-                    local reached_sample=walk_sample(point_at(next_index),math.clamp((root.Position-point_at(next_index)).Magnitude/math.max(1,humanoid.WalkSpeed)+2.5,4,8))
-                    if not reached_sample and next_index~=index and navigation_active(current,humanoid) and humanoid.FloorMaterial~=Enum.Material.Air then
-                        next_index=index
-                        reached_sample=walk_sample(p,4)
-                    end
-                    if not reached_sample then complete=false;break end
-                    index=next_index+1
-                end
-                if complete then
-                    climbed+=1;advanced=true
-                    if bidirectional then return true,"Ramp traversed: "..ramp.part:GetFullName() end
-                    break
-                end
-            end
-            if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            humanoid:MoveTo(root.Position)
-        end
-        if not advanced then break end
-    end
-    return climbed>0,"Ramp scan: "..#ramps.." candidates; "..climbed.." climbed"
-end
-
--- Rose is in the 15-bee zone, but the final approach can require a
--- different slope from the main blue uphill route. Replan at every landing.
-local function rose_approach(humanoid,root,target,cf,size,current)
-    local function inside()
-        local p=cf:PointToObjectSpace(root.Position)
-        local params=ground_params(humanoid.Parent,root)
-        local hit=workspace:Raycast(root.Position,Vector3.new(0,-8,0),params)
-        return math.abs(p.X)<=size.X*.49 and math.abs(p.Z)<=size.Z*.49
-            and math.abs(p.Y)<=6 and hit~=nil and not decorative_surface(hit.Instance)
-            and math.abs(hit.Position.Y-cf.Position.Y)<=5
-            and humanoid.FloorMaterial~=Enum.Material.Air
-    end
-    local gate_visited={}
-    local ramp_visited={}
-    local checkpoints=nil
-    local last_reason="No reachable Rose entrance"
-    for stage=1,5 do
-        if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        if inside() then return true,"Rose Field reached" end
-        local points=field_destinations(target,humanoid.Parent,root,true)
-        local entrance_limit=math.min(#points,math.abs(root.Position.Y-cf.Position.Y)>12 and 2 or 5)
-        for index=1,entrance_limit do
-            local point=points[index]
-            if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            navigation_status="Rose entrance "..index.."/"..entrance_limit
-            navigation_detail="Trying a grounded field entrance"
-            if stage_native(humanoid,root,point,current) and inside() then
-                return true,"Rose Field reached through entrance "..index
-            end
-        end
-        if not navigation_active(current,humanoid) then return false,"Cancelled" end
-        -- If below the 15-bee area, try the actual gate approaches first.
-        local advanced=false
-        if root.Position.Y<cf.Position.Y-12 then
-            local gates={}
-            checkpoints=checkpoints or stage_checkpoints(target,humanoid.Parent,root)
-            for _,cp in ipairs(checkpoints) do
-                local n=normalize_name(cp.name)
-                if (n:find("15beegate",1,true) or n:find("honeybeegate",1,true)
-                    or n:find("beegate15",1,true) or n:find("gate15",1,true))
-                    and not gate_visited[cp.key] and (cp.p-root.Position).Magnitude>6 then
-                    table.insert(gates,cp)
-                end
-            end
-            table.sort(gates,function(a,b)
-                return (a.p-root.Position).Magnitude<(b.p-root.Position).Magnitude
-            end)
-            for i=1,math.min(#gates,4) do
-                if not navigation_active(current,humanoid) then return false,"Cancelled" end
-                local cp=gates[i]
-                gate_visited[cp.key]=true
-                navigation_status="Rose route: 15-bee gate"
-                navigation_detail=cp.name
-                if stage_native(humanoid,root,cp.p,current) then advanced=true;break end
-            end
-        end
-        if not advanced then
-            local before=root.Position
-            navigation_status="Rose route: scanning slopes"
-            local climbed,reason=climb_ramps(humanoid,root,cf,current,true,ramp_visited)
-            if not navigation_active(current,humanoid) then return false,"Cancelled" end
-            last_reason=reason
-            advanced=climbed and (root.Position-before).Magnitude>3
-        end
-        if not advanced then break end
-    end
-    return inside(),last_reason
-end
-
--- Compute a small batch from the current position and choose actual path
--- cost, not just distance to the field. Failed traversals are replanned from
--- the live position instead of replaying the old path from its first point.
--- Minimize the measured polyline length to a valid sampled entrance.
--- The straight-line distance is a lower bound, not a route estimate.
-function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
-    local origin=root.Position
-    local params=ground_params(humanoid.Parent,root)
-    local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
-    local height=floor and math.clamp(origin.Y-floor.Position.Y,2,4.5) or 3
-    local ranked={}
-    local function key(p)
-        return math.floor(p.X/3+.5)..":"..math.floor(p.Y/3+.5)..":"..math.floor(p.Z/3+.5)
-    end
-    local function route_key(destination)
-        return key(origin)..">"..key(destination)
-    end
-    for _,destination in ipairs(points) do
-        ranked[#ranked+1]={destination=destination,bound=(destination-origin).Magnitude}
-    end
-    table.sort(ranked,function(a,b) return a.bound<b.bound end)
-    local best,best_cost,last_reason
-    local attempted,pruned=0,0
-    local started=os.clock()
-    local deadline=math.min(started+6,route_cache.deadline or math.huge)
-    local selection_reason="exhausted"
-    local function measure(path,destination)
-        local waypoints=path:GetWaypoints()
-        if #waypoints==0 then return nil end
-        local previous=origin
-        local cost=0
-        for _,wp in ipairs(waypoints) do
-            local hit=route_cache.waypoint_floor(wp.Position,params)
-            if (hit and decorative_surface(hit.Instance))
-                or (wp.Action==Enum.PathWaypointAction.Jump and not settings.jump_routes) then return nil end
-            local point=hit and hit.Position+Vector3.new(0,height,0) or wp.Position
-            cost+=(point-previous).Magnitude
-            previous=point
-        end
-        -- Include the final connection so all costs are comparable to
-        -- the same straight-line lower bound, including cached paths.
-        return cost+(destination-previous).Magnitude
-    end
-    local function consider(candidate,cost)
-        if not cost or (best_cost and cost>=best_cost) then
-            if candidate.path then candidate.path:Destroy() end
-            return
-        end
-        if best and best.path then best.path:Destroy() end
-        best,best_cost=candidate,cost
-        best.cost=cost
-    end
-    if cached then
-        consider({path=cached.path,origin=cached.origin,destination=cached.destination,key=route_key(cached.destination),cached=true},
-            measure(cached.path,cached.destination))
-    end
-    local exhausted=true
-    for i,candidate in ipairs(ranked) do
-        if not navigation_active(current,humanoid) then
-            if best and best.path then best.path:Destroy() end
-            return nil,"Cancelled"
-        end
-        -- Sorted lower bounds let us stop when every remaining sampled
-        -- entrance is mathematically unable to beat our best measured route.
-        if best_cost and candidate.bound>=best_cost-.01 then
-            pruned=#ranked-i+1
-            break
-        end
-        -- Stop spending time on marginal improvements once a viable route
-        -- is known. Exact lower-bound pruning above still takes precedence.
-        if best_cost and (candidate.bound>=best_cost*.90 or attempted>=3 or os.clock()-started>=1.5) then
-            exhausted=false;selection_reason="fast viable route";break
-        end
-        if attempted>=limit or os.clock()>=deadline then exhausted=false;selection_reason="planning budget";break end
-        local destination=candidate.destination
-        local id=route_key(destination)
-        if failed[id] then continue end
-        if candidate.bound<=32 then
-            local clear,sloped=route_cache.clear_walk(humanoid,root,destination,params,32)
-            if clear and not sloped then
-                consider({direct=true,origin=origin,destination=destination,key=id},candidate.bound)
-                continue
-            end
-        end
-        attempted+=1
-        route_cache.stats.plans+=1
-        navigation_status="Comparing shortest routes "..i.."/"..#ranked
-        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4})
-        local ok,err=session.diagnostics.compute(path,origin,destination,"shortest")
-        if not navigation_active(current,humanoid) then
-            path:Destroy()
-            if best and best.path then best.path:Destroy() end
-            return nil,"Cancelled"
-        end
-        local cost=ok and path.Status==Enum.PathStatus.Success and measure(path,destination) or nil
-        if cost then
-            session.diagnostics.record("path","candidate_length",{destination=session.diagnostics.vec(destination),length=cost,lower_bound=candidate.bound})
-            consider({path=path,origin=origin,destination=destination,key=id},cost)
-        else
-            last_reason=ok and path.Status.Name or tostring(err):sub(1,90)
-            if ok and path.Status==Enum.PathStatus.Success then last_reason="Invalid route surface" end
-            failed[id]=true
-            path:Destroy()
-        end
-    end
-    session.diagnostics.record("path","shortest_selection",{tested=attempted,candidates=#ranked,pruned=pruned,complete=exhausted,
-        length=best_cost,selection_reason=selection_reason,destination=best and session.diagnostics.vec(best.destination),direct=best and best.direct==true,
-        cached=best and best.cached==true,elapsed_ms=math.round((os.clock()-started)*1000)})
-    if best then best.complete=exhausted;best.tested=attempted;best.candidates=#ranked end
-    return best,last_reason or "No native route"
 end
 
 local function navigate(target_override,label_override)
@@ -1884,199 +706,106 @@ local function navigate(target_override,label_override)
     stop_hive_claim()
     cancel_navigation()
     local current=generation
+    local field_name=label_override or settings.field
     route_cache.busy=true
     route_cache.deadline=os.clock()+120
-    route_cache.stats.plans=0
-    route_cache.stats.replans=0
-    route_cache.stats.stalls=0
-    local field_name=label_override or settings.field
+    route_cache.stats.plans=0;route_cache.stats.replans=0;route_cache.stats.stalls=0
     navigation_status="Finding "..field_name
-    navigation_detail="Resolving live destination"
-    session.diagnostics.record("navigation","start",{generation=current,field=field_name,override=target_override~=nil})
+    navigation_detail="Native navigation baseline"
+    session.diagnostics.record("navigation","start",{generation=current,field=field_name,engine="native-baseline"})
     task.spawn(function()
-        local owned_path
-        local started_at=os.clock()
+        local owned_path,best_path
+        local started=os.clock()
         local ok,err=xpcall(function()
             local character=player.Character
             local humanoid=character and character:FindFirstChildOfClass("Humanoid")
             local root=character and character:FindFirstChild("HumanoidRootPart")
             if not humanoid or not root then navigation_status="Character unavailable";return end
-            if not navigation_active(current,humanoid) then return end
-            if root.Anchored or humanoid.WalkSpeed<=0 then navigation_status="Movement unavailable";return end
-            local target,target_error=target_override,nil
-            if not target then target,target_error=selected_field_target(root,field_name) end
-            if not target or not target.Parent then navigation_status=target_error or "Field target unavailable";return end
-            local is_rose=not target_override and field_name=="Rose Field"
-            local points,cf,size=field_destinations(target,character,root,is_rose)
-            session.diagnostics.record("navigation","target_resolved",{generation=current,field=field_name,center=session.diagnostics.vec(cf.Position),size=session.diagnostics.vec(size),candidates=#points,origin=session.diagnostics.vec(root.Position)})
+            local target=target_override or selected_field_target(root,field_name)
+            if not target or not target.Parent then navigation_status="Field not found: "..field_name;return end
+            local cf,size=zone_bounds(target)
             local params=ground_params(character,root)
-            local nav_started=os.clock()
-            local failed={}
-            local last_reason="No route"
             local function active()
                 return navigation_active(current,humanoid) and root.Parent==character and target.Parent~=nil
             end
             local function arrived()
                 if not active() or humanoid.FloorMaterial==Enum.Material.Air then return false end
-                if target_override then
-                    local d=root.Position-cf.Position
-                    return Vector2.new(d.X,d.Z).Magnitude<=5 and math.abs(d.Y)<=math.max(7,size.Y*.5+5)
-                end
-                local p=cf:PointToObjectSpace(root.Position)
-                if math.abs(p.X)>size.X*.49 or math.abs(p.Z)>size.Z*.49
-                    or math.abs(p.Y)>math.max(6,size.Y*.5+3) then return false end
-                local hit=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
-                return hit~=nil and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance)
-                    and math.abs(hit.Position.Y-cf.Position.Y)<=math.max(5,size.Y*.5+3)
+                local d=root.Position-cf.Position
+                if target_override then return Vector2.new(d.X,d.Z).Magnitude<=5 and math.abs(d.Y)<=math.max(7,size.Y*.5+5) end
+                local q=cf:PointToObjectSpace(root.Position)
+                if math.abs(q.X)>size.X*.49 or math.abs(q.Z)>size.Z*.49 or math.abs(q.Y)>math.max(6,size.Y*.5+3) then return false end
+                local floor=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
+                return floor~=nil and not decorative_surface(floor.Instance) and math.abs(floor.Position.Y-cf.Position.Y)<=math.max(5,size.Y*.5+3)
             end
-            local function done(method)
-                if not active() or not arrived() then return false end
-                humanoid:MoveTo(root.Position)
-                navigation_detail=method.." | "..string.format("%.1fs",os.clock()-nav_started)
+            local function done()
                 navigation_status="Destination reached"
-                return true
+                navigation_detail=string.format("Native route | %.1fs",os.clock()-started)
             end
-            local function refresh()
-                points,cf,size=field_destinations(target,character,root,is_rose)
-            end
-            local function native_pass(limit)
-                if not active() then return false end
-                if done("Already inside destination") then return true end
-                refresh()
-                -- Cached and direct routes compete on distance with newly
-                -- calculated native paths rather than automatically winning.
-                local cached=not target_override and route_cache.take(target,character,root,humanoid)
-                local chosen,reason=route_cache.plan(humanoid,root,points,current,limit,failed,cached)
-                if not chosen then last_reason=reason;return false end
-                owned_path=chosen.path
-                local reached
-                if chosen.direct then
-                    navigation_status="Shortest grounded approach"
-                    reached=walk_segment(humanoid,root,chosen.destination,current,
-                        math.clamp(chosen.cost/math.max(humanoid.WalkSpeed,1)+3,4,10),
-                        function() return not active() or arrived() end,3.5,nil,true)
-                    reached=reached or arrived()
-                else
-                    navigation_status=chosen.cached and "Shortest cached route" or "Shortest native route"
-                    reached=follow_field_path(owned_path,humanoid,root,chosen.destination,current,function() return not active() end,arrived)
-                end
-                local method=string.format("%s | %.1f studs | %d planned",chosen.complete and "Shortest sampled route" or "Best route within budget",chosen.cost,chosen.tested)
-                if reached and done(method) then
-                    if chosen.cached then route_cache.stats.hits+=1 end
-                    if owned_path then
-                        route_cache.store(owned_path,chosen.origin,chosen.destination,target,character,settings.jump_routes,root.CollisionGroup)
-                        owned_path=nil
-                    end
-                    return true
-                end
-                if owned_path then owned_path:Destroy();owned_path=nil end
-                failed[chosen.key]=true
-                route_cache.stats.replans+=1
-                last_reason="Selected route blocked or wrong landing"
-                if active() then
-                    humanoid:MoveTo(root.Position)
-                    local landing_deadline=os.clock()+5
-                    while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<landing_deadline do task.wait(.1) end
-                end
-                return false
-            end
-            if done("Already inside destination") then return end
-            local ground_deadline=os.clock()+3
-            while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<ground_deadline do task.wait(.1) end
-            if not active() then return end
-
-            local native_origin=root.Position
-            if native_pass(math.min(#points,6)) then return end
-            if not active() then return end
-            -- A failed traversal can still get us around an obstacle. Try
-            -- the destination again from that new position before detouring.
-            if (root.Position-native_origin).Magnitude>=5 then
-                session.diagnostics.record("navigation","local_replan",{generation=current,position=session.diagnostics.vec(root.Position)})
-                if native_pass(8) then return end
+            local tried={}
+            local reason="No native path"
+            for attempt=1,4 do
                 if not active() then return end
-            end
-            local delta=root.Position-cf.Position
-            local elevated=math.abs(delta.Y)>10
-            if not target_override and elevated then
-                -- Do not spend another round on the same unreachable elevation.
-                if not is_rose and settings.cannon_routes and cannon_fields[field_name] then
-                    local landed,reason=use_red_cannon(humanoid,root,cf,current)
-                    last_reason=reason
+                local land=os.clock()+4
+                while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<land do task.wait(.1) end
+                if not active() then return end
+                if arrived() then done();return end
+                if humanoid.FloorMaterial==Enum.Material.Air then reason="Waiting for landing";break end
+                local origin=root.Position
+                local points=field_destinations(target,character,root,target_override~=nil)
+                local best_point,best_length,best_key
+                local count=0
+                local plan_start=os.clock()
+                for _,point in ipairs(points) do
+                    if not active() or count>=3 or (best_path and os.clock()-plan_start>1.5) then break end
+                    local key=string.format("%.0f:%.0f:%.0f>%.0f:%.0f:%.0f",origin.X/5,origin.Y/5,origin.Z/5,point.X/2,point.Y/2,point.Z/2)
+                    if tried[key] then continue end
+                    if best_length and (point-origin).Magnitude>=best_length then break end
+                    count+=1;route_cache.stats.plans+=1
+                    navigation_status="Planning native route "..count.."/3"
+                    owned_path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=6})
+                    local computed=session.diagnostics.compute(owned_path,origin,point,"native_baseline")
                     if not active() then return end
-                    if done("Cannon arrival") then return end
-                    if landed and native_pass(10) then return end
+                    if computed and owned_path.Status==Enum.PathStatus.Success then
+                        local waypoints=owned_path:GetWaypoints()
+                        local length=0
+                        local previous=origin
+                        for _,wp in ipairs(waypoints) do length+=(wp.Position-previous).Magnitude;previous=wp.Position end
+                        length+=(point-previous).Magnitude
+                        if #waypoints>0 and (not best_length or length<best_length) then
+                            if best_path then best_path:Destroy() end
+                            best_path=owned_path;owned_path=nil
+                            best_point=point;best_length=length;best_key=key
+                        end
+                    else tried[key]=true;reason="Native path unavailable" end
+                    if owned_path then owned_path:Destroy();owned_path=nil end
                 end
-                if not active() then return end
-                if humanoid.FloorMaterial==Enum.Material.Air then
-                    local landing=os.clock()+4
-                    while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<landing do task.wait(.1) end
-                    if humanoid.FloorMaterial==Enum.Material.Air then navigation_status="No reachable path: waiting for landing";return end
-                end
-                if is_rose then
-                    navigation_status="Rose entrance and slope route"
-                    local _,reason=rose_approach(humanoid,root,target,cf,size,current)
-                    last_reason=reason
-                else
-                    local used_ramps={}
-                    for transition=1,3 do
-                        if not active() then return end
-                        navigation_status="Elevation transition "..transition.."/3"
-                        local before=root.Position
-                        local advanced,reason=climb_ramps(humanoid,root,cf,current,true,used_ramps)
-                        last_reason=reason
-                        if not active() then return end
-                        if done("Elevation route") then return end
-                        if not advanced or (root.Position-before).Magnitude<3 then break end
-                        if native_pass(8) then return end
-                        if math.abs(root.Position.Y-cf.Position.Y)<=8 then break end
-                    end
-                end
-                if not active() then return end
-                if done("Elevation route") or native_pass(10) then return end
-            elseif native_pass(8) then return end
-            if not active() then return end
-            refresh()
-            local remaining=root.Position-cf.Position
-            local long_route=math.abs(remaining.Y)>10 or Vector2.new(remaining.X,remaining.Z).Magnitude>100
-            if long_route and not target_override then
-                navigation_status="Planning intermediate checkpoints"
-                local _,reason=navigate_stages(humanoid,root,target,points,cf,size,current)
-                last_reason=reason
-                if not active() then return end
-                if done("Checkpoint route") or native_pass(8) then return end
+                if best_path then
+                    if not active() then return end
+                    session.diagnostics.record("path","selected",{length=best_length,candidates=count,attempt=attempt})
+                    navigation_status="Following native route"
+                    local reached,why=follow_field_path(best_path,humanoid,root,best_point,current,function() return not active() end,arrived)
+                    best_path:Destroy();best_path=nil
+                    if not active() then return end
+                    if arrived() then done();return end
+                    reason=why or "Route ended outside destination"
+                    tried[best_key]=true
+                    route_cache.stats.replans+=1
+                elseif count==0 then break end
             end
-            if not active() then return end
-            navigation_status="Planning local terrain detour"
-            local _,reason=approach_field(humanoid,root,cf,size,current,math.max(1,math.min(25,route_cache.deadline-os.clock())))
-            last_reason=reason
-            if not active() then return end
-            if done("Terrain detour") or native_pass(8) then return end
-            if active() then
-                navigation_status="No reachable path: "..field_name
-                navigation_detail=last_reason.." | "..string.format("%.1fs",os.clock()-nav_started)
-            end
+            navigation_status="No reachable path: "..field_name
+            navigation_detail=reason
         end,session.diagnostics.trace("navigation"))
         if owned_path then owned_path:Destroy() end
+        if best_path then best_path:Destroy() end
         if current==generation then
-            local timed_out=route_cache.deadline and os.clock()>=route_cache.deadline
-            route_cache.busy=false
-            route_cache.deadline=nil
-            if session.active and navigation_status~="Destination reached" then
-                local character=player.Character
-                local humanoid=character and character:FindFirstChildOfClass("Humanoid")
-                local root=character and character:FindFirstChild("HumanoidRootPart")
-                if humanoid and root then humanoid:MoveTo(root.Position) end
-                if not ok then
-                    navigation_status="Navigation error"
-                    navigation_detail=tostring(err):sub(1,200)
-                elseif timed_out then
-                    navigation_status="No reachable path: time budget reached"
-                elseif not navigation_status:find("No reachable",1,true) and not navigation_status:find("unavailable",1,true)
-                    and not navigation_status:find("not found",1,true) then
-                    navigation_status="No reachable path: "..field_name
-                end
+            route_cache.stop_motion()
+            route_cache.busy=false;route_cache.deadline=nil
+            if not ok then navigation_status="Navigation error";navigation_detail=tostring(err):sub(1,200)
+            elseif navigation_status~="Destination reached" and not navigation_status:find("No reachable",1,true)
+                and not navigation_status:find("unavailable",1,true) and not navigation_status:find("not found",1,true) then
+                navigation_status="No reachable path: "..field_name
             end
-            session.diagnostics.record("navigation","end",{generation=current,field=field_name,status=navigation_status,detail=navigation_detail,elapsed_ms=math.round((os.clock()-started_at)*1000),plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls})
+            session.diagnostics.record("navigation","end",{generation=current,field=field_name,status=navigation_status,detail=navigation_detail,elapsed_ms=math.round((os.clock()-started)*1000),plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls})
         end
     end)
     return current
@@ -2480,17 +1209,15 @@ do
             local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=4})
             local ok=session.diagnostics.compute(path,root.Position,point,"anchor")
             local waypoints=ok and path.Status==Enum.PathStatus.Success and path:GetWaypoints() or nil
+            if not active(id,character,humanoid,root) or nav_id~=generation or not waypoints then path:Destroy();return false end
+            for _,wp in ipairs(waypoints) do
+                if not inside_farm(full_cf,full_size,wp.Position,0) then path:Destroy();return false end
+            end
+            local reached=follow_field_path(path,humanoid,root,point,nav_id,function()
+                return not active(id,character,humanoid,root) or not inside_farm(full_cf,full_size,root.Position,0)
+            end)
             path:Destroy()
-            if not active(id,character,humanoid,root) or nav_id~=generation or not waypoints then return false end
-            for _,wp in ipairs(waypoints) do
-                if not inside_farm(full_cf,full_size,wp.Position,0) then return false end
-            end
-            for _,wp in ipairs(waypoints) do
-                if not active(id,character,humanoid,root) or nav_id~=generation then return false end
-                if wp.Action==Enum.PathWaypointAction.Jump then humanoid.Jump=true end
-                if not walk_segment(humanoid,root,wp.Position,nav_id,5,nil,4) then return false end
-            end
-            return near()
+            return reached and near()
         end
         local nav_id=generation
         local timeout=math.clamp(horizontal(root.Position,point)/math.max(humanoid.WalkSpeed,1)+3,4,12)
@@ -3960,62 +2687,7 @@ local function get_owned_hive()
     return nil
 end
 
--- Prepare the next leg during an existing productive phase, one worker
--- at a time. No background controller is allowed to move the character.
-function route_cache.warm(id,character,root,direction)
-    if route_cache.busy or route_cache.warming or not farm_active(id) or not root.Parent then return end
-    local humanoid=character:FindFirstChildOfClass("Humanoid")
-    if not humanoid or humanoid.FloorMaterial==Enum.Material.Air then return end
-    local field=settings.field
-    local target
-    if direction=="hive" then
-        local hive=get_owned_hive()
-        target=hive and hive_claim_pad(hive)
-    else
-        target=selected_field_target(root,field)
-    end
-    if not target or not target.Parent or route_cache.has(target,character,root) then return end
-    local epoch=route_cache.epoch
-    local nav_id=generation
-    local origin=root.Position
-    local group=root.CollisionGroup
-    local jump=settings.jump_routes
-    route_cache.warming=true
-    task.spawn(function()
-        local path
-        local function valid()
-            return session.active and farm_active(id) and player.Character==character and root.Parent
-                and generation==nav_id and route_cache.epoch==epoch and not route_cache.busy
-                and settings.field==field and settings.jump_routes==jump and target.Parent
-        end
-        local ok,err=pcall(function()
-            if not valid() then return end
-            local proxy={Position=origin,CollisionGroup=group}
-            local points=field_destinations(target,character,proxy,direction=="field" and field=="Rose Field")
-            for i=1,math.min(#points,2) do
-                if not valid() then break end
-                local destination=points[i]
-                path=PathfindingService:CreatePath({
-                    AgentRadius=2,AgentHeight=5,AgentCanJump=jump,WaypointSpacing=4
-                })
-                local computed,compute_error=session.diagnostics.compute(path,origin,destination,"background")
-                if not computed then error(compute_error,0) end
-                if valid() and path.Status==Enum.PathStatus.Success then
-                    local waypoints=path:GetWaypoints()
-                    if #waypoints>1 then
-                        local stored=route_cache.store(path,origin,destination,target,character,jump,group)
-                        path=nil
-                        if stored then route_cache.stats.prepared+=1;break end
-                    end
-                end
-                if path then path:Destroy();path=nil end
-                if i<#points then task.wait(.3) end
-            end
-        end)
-        if path then path:Destroy() end
-        route_cache.warming=false
-    end)
-end
+-- Background preparation is disabled in the native baseline.
 
 -- Single conversion request, only at the player's confirmed owned hive.
 -- Pollen changes are observed rather than assuming that the request succeeded.
@@ -4039,7 +2711,6 @@ convert_at_owned_hive=function(id)
     if Vector2.new(delta.X,delta.Z).Magnitude>7 or math.abs(delta.Y)>10 then
         return false,"Not close enough to owned hive"
     end
-    route_cache.warm(id,character,root,"field")
     local before=read_stat("Pollen")
     if before==nil then return false,"Pollen stat unavailable" end
     if before<=0 then return true,"Backpack empty" end
@@ -4061,12 +2732,7 @@ convert_at_owned_hive=function(id)
     local deadline=os.clock()+600
     local last_progress=os.clock()
     local last=current_pollen
-    local next_warm=os.clock()+12
     while farm_active(id) and os.clock()<deadline do
-        if os.clock()>=next_warm then
-            next_warm=os.clock()+12
-            route_cache.warm(id,character,root,"field")
-        end
         if not settings.convert then return false,"Auto Convert disabled" end
         if player.Character~=character or not hive_owned_by_player(hive) then return false,"Hive or character changed" end
         local now=read_stat("Pollen")
@@ -4194,7 +2860,7 @@ local function claim_hive(startup)
                 if not target_changed() then
                     local position=destination_part.Position+Vector3.new(0,destination_part.Size.Y/2+2.5,0)
                     hive_status="Walking to hive"
-                    local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+                    local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=6})
                     local computed=session.diagnostics.compute(path,root.Position,position,"hive")
                     if not active() then path:Destroy();return end
                     if computed and path.Status==Enum.PathStatus.Success then
@@ -4203,8 +2869,8 @@ local function claim_hive(startup)
                     path:Destroy()
                     if not active() then return end
                     if not target_changed() and not at_position(root,position,3.5) then
-                        hive_status="Stepping onto claim platform"
-                        walk_segment(humanoid,root,position,nav_id,9,target_changed)
+                        hive_status="Retrying native route to claim platform"
+                        stage_native(humanoid,root,position,nav_id,false,target_changed)
                     end
                     if not active() then return end
                     humanoid:MoveTo(root.Position)
@@ -5155,8 +3821,8 @@ do
 end
 toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
 toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
-toggle(farming,"Jump shortcuts","jump_routes")
-toggle(farming,"Red Cannon","cannon_routes")
+toggle(farming,"Native path jumps","jump_routes")
+card(farming,"Navigation test build: native walking only. Cannon and background routing are disabled.",66)
 local hive_selector=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,50),
     BackgroundColor3=colors.card,
