@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="fast-ramp-navigation-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="center-terrain-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -936,13 +936,17 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget)
+local function approach_field(humanoid,root,cf,size,current,budget,zone)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
     budget=budget or 75
     local height_limit=math.max(7,size.Y/2+4)
     local function inside(p)
+        if zone then
+            local d=p-center
+            return d.X*d.X+d.Z*d.Z<=4 and math.abs(d.Y)<=4.5
+        end
         local q=cf:PointToObjectSpace(p)
         return math.abs(q.X)<=math.max(2,size.X*.42)
             and math.abs(q.Z)<=math.max(2,size.Z*.42)
@@ -1083,7 +1087,8 @@ local function approach_field(humanoid,root,cf,size,current,budget)
         local start_score=heuristic(start_floor)
         local limit_x=math.abs(center.X-origin.X)+math.max(145,size.X/2+40)
         local limit_z=math.abs(center.Z-origin.Z)+math.max(145,size.Z/2+40)
-        local deadline=math.min(os.clock()+seconds,started+budget)
+        local slice=os.clock()
+        local deadline=math.min(slice+seconds,started+budget)
         while #open>0 and expanded<node_limit and os.clock()<deadline do
             if not navigation_active(current,humanoid) then floor_cache=nil;return nil,"Cancelled" end
             local node=heap_pop(open)
@@ -1091,6 +1096,17 @@ local function approach_field(humanoid,root,cf,size,current,budget)
                 closed[node.id]=true
                 expanded+=1
                 if inside(node.p+Vector3.new(0,root_height,0)) then goal=node;break end
+                -- A fixed center rarely coincides with a grid cell.
+                if zone and (node.p-center).Magnitude<=14 then
+                    local dest=floor_at(center.X,center.Z,center.Y-root_height)
+                    if dest and inside(dest+Vector3.new(0,root_height,0)) then
+                        local edge=world_key(node.p)..">"..world_key(dest)
+                        if not blocked_edges[edge] and clear_edge(node.p,dest) then
+                            goal={p=dest,parent=node,edge=edge}
+                            break
+                        end
+                    end
+                end
                 local h=heuristic(node.p)
                 if node.parent and node.g>20 and h<start_score-12 and h<frontier_score and not frontier_visited[world_key(node.p)] then
                     frontier=node
@@ -1113,17 +1129,18 @@ local function approach_field(humanoid,root,cf,size,current,budget)
                             local edge=world_key(node.p)..">"..world_key(floor)
                             if not closed[id] and (not best[id] or cost<best[id].g)
                                 and not blocked_edges[edge] then
-                                local next_node={x=nx,z=nz,p=floor,g=cost,f=cost+heuristic(floor),id=id,parent=node,edge=edge,jump=jumping}
+                                local next_node={x=nx,z=nz,p=floor,g=cost,f=cost+(zone and 1.45 or 1)*heuristic(floor),id=id,parent=node,edge=edge,jump=jumping}
                                 best[id]=next_node
                                 heap_push(open,next_node)
                             end
                         end
                     end
                 end
-                if expanded%24==0 then
+                if os.clock()-slice>=.004 then
                     navigation_status="Mapping terrain ("..spacing.." stud grid)"
                     navigation_detail=expanded.."/"..node_limit.." nodes | "..#open.." open"
                     task.wait()
+                    slice=os.clock()
                 end
             end
         end
@@ -1145,6 +1162,12 @@ local function approach_field(humanoid,root,cf,size,current,budget)
         return route,complete and "Complete terrain route" or "Partial route; exploring automatically",complete
     end
     local last_reason="No connected route"
+    local function remember(route)
+        if zone and route.complete and humanoid.FloorMaterial~=Enum.Material.Air then
+            route_cache.trails[zone]={route=route,group=root.CollisionGroup,jump=settings.jump_routes}
+        end
+        return true,"Field reached by clear detour"
+    end
     for attempt=1,4 do
         if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
         local floor=workspace:Raycast(root.Position+Vector3.new(0,1,0),Vector3.new(0,-10,0),params)
@@ -1157,17 +1180,39 @@ local function approach_field(humanoid,root,cf,size,current,budget)
             passes=far and {{8,2200,4.5},{4,6500,12}} or {{5,1600,3.5},{3.5,4800,9}}
         end
         local route,partial
+        local saved=zone and route_cache.trails[zone]
+        if saved and attempt==1 and saved.group==root.CollisionGroup and saved.jump==settings.jump_routes then
+            for i=#saved.route,1,-1 do
+                local node=saved.route[i]
+                if not node.jump and (node.p-floor.Position).Magnitude<=14 and clear_edge(floor.Position,node.p) then
+                    route={resolution=saved.route.resolution}
+                    for j=i,#saved.route do table.insert(route,saved.route[j]) end
+                    route_cache.stats.hits+=1
+                    last_reason="Reusing verified terrain route"
+                    break
+                end
+            end
+        end
+        if zone then
+            passes=far and {{7,3600,6},{4,6500,10}} or {{5,1800,3},{3,3600,6}}
+        end
         for _,pass in ipairs(passes) do
+            if route then break end
+            if zone then route_cache.stats.plans+=1 end
             if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
             local candidate,reason,complete=plan(floor.Position,pass[1],pass[2],pass[3])
             last_reason=reason
             if candidate and #candidate>0 then
-                if complete then route=candidate;break end
+                if complete then route=candidate;route.complete=true;break end
                 if not partial or heuristic(candidate[#candidate].p)<heuristic(partial[#partial].p) then partial=candidate end
-                if heuristic(floor.Position)-heuristic(candidate[#candidate].p)>=28 then break end
+                if not zone and heuristic(floor.Position)-heuristic(candidate[#candidate].p)>=28 then break end
             end
         end
         route=route or partial
+        if zone then
+            session.diagnostics.record("navigation","terrain_plan",{attempt=attempt,reason=last_reason,
+                nodes=route and #route or 0,origin=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(center)})
+        end
         if not route then return false,last_reason end
         spacing=route.resolution or spacing
         local failed=false
@@ -1211,18 +1256,28 @@ local function approach_field(humanoid,root,cf,size,current,budget)
                 humanoid.Jump=true
             end
             local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
-            local supported=node.jump or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false)
-            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,node.jump and 2.2 or 1.25,not node.jump) then
+            local supported=node.jump or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false,zone~=nil)
+            local radius=node.jump and 2.2 or 1.25
+            if zone and next_index==#route then radius=1 end
+            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,radius,not node.jump) then
+                if zone then
+                    last_reason=supported and "Movement stalled" or "Unsupported terrain"
+                    session.diagnostics.record("navigation","terrain_retry",{reason=last_reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(target)})
+                end
                 blocked_edges[edge]=true
                 failed=true
                 break
             end
-            if inside(root.Position) then return true,"Field reached by clear detour" end
+            if inside(root.Position) then return remember(route) end
             index=next_index+1
         end
-        if not failed and inside(root.Position) then return true,"Field reached by clear detour" end
+        if not failed and inside(root.Position) then return remember(route) end
         if not navigation_active(current,humanoid) then return false,"Cancelled" end
         humanoid:MoveTo(root.Position)
+        if zone then
+            route_cache.stats.replans+=1
+            if failed then route_cache.trails[zone]=nil end
+        end
         navigation_status="Detour blocked; replanning"
     end
     return false,last_reason
@@ -1940,48 +1995,16 @@ do
         return centers[zone]
     end
 
-    -- Search directed connections lazily. Test the destination first from
-    -- every reachable zone and never execute an incomplete chain.
-    local function connect(start,goal,via,probe,active)
-        local queue={}
-        local reached={[start]=true}
-        local function expand(node)
-            local last=probe(node,goal)
-            if last then
-                local chain={last}
-                while node.edge do
-                    table.insert(chain,1,node.edge)
-                    node=node.parent
-                end
-                return chain
-            end
-            for _,nextNode in ipairs(via()) do
-                if not reached[nextNode] then
-                    local cost=node.cost+(node.p-nextNode.p).Magnitude
-                    table.insert(queue,{from=node,to=nextNode,cost=cost,
-                        score=cost+(nextNode.p-goal.p).Magnitude*1.25})
-                end
-            end
-        end
-        local result=expand(start)
-        while not result and #queue>0 and active() do
-            table.sort(queue,function(a,b) return a.score>b.score end)
-            local link=table.remove(queue)
-            if not reached[link.to] then
-                local edge=probe(link.from,link.to)
-                if edge then
-                    reached[link.to]=true
-                    link.to.parent,link.to.edge,link.to.cost=link.from,edge,link.cost
-                    result=expand(link.to)
-                end
-            end
-        end
-        return result
-    end
+    route_cache.trails=setmetatable({},{__mode="k"})
 
     function route_cache.walk_center(humanoid,root,target,name,current)
         local params=ground_params(humanoid.Parent,root)
-        local fixed=center(target)
+        local raw=center(target)
+        local fixed=raw+Vector3.new(0,3,0)
+        local hit=surface_at(raw,params)
+        if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
+            fixed=Vector3.new(raw.X,hit.Position.Y+3,raw.Z)
+        end
         local goal={p=fixed,name=name}
         local function active()
             return navigation_active(current,humanoid) and root.Parent==humanoid.Parent and target.Parent~=nil
@@ -1994,24 +2017,7 @@ do
         end
         session.diagnostics.record("navigation","target_resolved",{generation=current,field=name,
             center=session.diagnostics.vec(fixed),origin=session.diagnostics.vec(root.Position),candidates=1})
-        local zones
-        local function via()
-            if zones then return zones end
-            zones={}
-            local names={}
-            for _,field in ipairs(field_names) do names[normalize_name(field)]=field end
-            for _,zone in ipairs(target.Parent:GetChildren()) do
-                local field=names[normalize_name(zone.Name)]
-                if zone~=target and field and (zone:IsA("BasePart") or zone:IsA("Model")) then
-                    table.insert(zones,{name=field,p=center(zone)})
-                end
-            end
-            return zones
-        end
-        local blocked={}
-        local avoided={}
         local function probe(a,b)
-            if not active() or blocked[b.name] then return nil end
             local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,
                 AgentCanJump=settings.jump_routes,WaypointSpacing=5})
             route_cache.stats.plans+=1
@@ -2022,9 +2028,6 @@ do
             local last=points[#points].Position
             if not route_cache.endpoint_ok(last,b.p) then return nil end
             for _,wp in ipairs(points) do
-                for _,bad in ipairs(avoided) do
-                    if (wp.Position-bad).Magnitude<3 and (wp.Position-a.p).Magnitude>3 then return nil end
-                end
                 local floor=route_cache.waypoint_floor(wp.Position,params)
                 if floor and decorative_surface(floor.Instance) then return nil end
             end
@@ -2047,7 +2050,6 @@ do
                 local radius=(jump or i==#points) and 1.25 or 2
                 if not walk_segment(humanoid,root,point,current,math.clamp(delta.Magnitude/math.max(1,humanoid.WalkSpeed)+3,4,8),
                     function() return not active() end,3.5,radius,not jump) then
-                    table.insert(avoided,wp.Position)
                     return false
                 end
             end
@@ -2062,31 +2064,38 @@ do
             while active() and not landed() and os.clock()<untilGround do task.wait(.05) end
             return active() and landed() and at_position(root,edge.to.p,2)
         end
-        for attempt=1,3 do
-            if not active() or arrived() then break end
-            navigation_status="Planning to "..name
-            navigation_detail=string.format("Center (%.2f, %.2f, %.2f)",fixed.X,fixed.Y,fixed.Z)
-            local deadline=os.clock()+12
-            local function planning() return active() and os.clock()<deadline end
-            local chain=connect({p=root.Position,cost=0},goal,via,probe,planning)
-            if not active() then return end
-            if chain then
-                for _,edge in ipairs(chain) do
-                    if not follow(edge) then
-                        if edge.to~=goal then blocked[edge.to.name]=true end
-                        break
-                    end
-                    if arrived() then break end
-                end
-            elseif attempt==1 and settings.cannon_routes and cannon_fields[name] then
-                use_red_cannon(humanoid,root,CFrame.new(fixed),current)
-            else
-                break
+        local function settle()
+            local untilGround=os.clock()+3
+            while active() and not landed() and os.clock()<untilGround do task.wait(.05) end
+        end
+        settle()
+        if not active() then return end
+        local reason
+        local saved=route_cache.trails[target]
+        local nearby=false
+        if saved and saved.group==root.CollisionGroup and saved.jump==settings.jump_routes then
+            for _,node in ipairs(saved.route) do
+                if (node.p-root.Position).Magnitude<=14 then nearby=true;break end
             end
-            if not active() or arrived() then break end
+        end
+        if not arrived() and not nearby then
+            navigation_status="Planning to "..name
+            local edge=probe({p=root.Position},goal)
+            if not active() then return end
+            if edge then follow(edge) end
+            if not active() then return end
+            if not arrived() and settings.cannon_routes and cannon_fields[name] then
+                use_red_cannon(humanoid,root,CFrame.new(fixed),current)
+            end
+        end
+        if active() and not arrived() then
             humanoid:MoveTo(root.Position)
-            route_cache.stats.replans+=1
-            task.wait(.15)
+            settle()
+            if not active() then return end
+            navigation_status="Finding ground route to "..name
+            local ok
+            ok,reason=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),current,90,target)
+            settle()
         end
         if not active() then return end
         if arrived() then
@@ -2095,7 +2104,7 @@ do
         else
             navigation_status="No reachable path: "..name
         end
-        navigation_detail=string.format("Center (%.2f, %.2f, %.2f) | %.1f studs away",fixed.X,fixed.Y,fixed.Z,(root.Position-fixed).Magnitude)
+        navigation_detail=(reason and reason.." | " or "")..string.format("Center (%.2f, %.2f, %.2f) | %.1f studs away",fixed.X,fixed.Y,fixed.Z,(root.Position-fixed).Magnitude)
     end
 end
 
