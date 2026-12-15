@@ -1,5 +1,6 @@
 -- Luau | Loader.lua | Roblox client | Native navigation test startup
-local BUILD = "nav-test-2"
+local BUILD = "nav-test-4"
+local EXPECTED = 'build="native-navigation-baseline-4"'
 local BASE = "https://raw.githubusercontent.com/IceCitron/Aries/"
 local logs={}
 local panel
@@ -62,7 +63,7 @@ local function run()
     end
     local function fetch(url)
         local ok,body=pcall(function() return game:HttpGet(url,true) end)
-        if ok and type(body)=="string" and #body>0 and body:find("local PathfindingService",1,true) then
+        if ok and type(body)=="string" and #body>0 and body:find(EXPECTED,1,true) then
             return body
         end
         local reason=ok and "Response was not the expected Lua source" or tostring(body)
@@ -70,16 +71,16 @@ local function run()
         if type(request_function)=="function" then
             local got,response=pcall(request_function,{Url=url,Method="GET",Headers={["Cache-Control"]="no-cache"}})
             if got and type(response)=="table" and response.StatusCode==200 and type(response.Body)=="string"
-                and response.Body:find("local PathfindingService",1,true) then return response.Body end
+                and response.Body:find(EXPECTED,1,true) then return response.Body end
             if got and type(response)=="table" then reason="HTTP status: "..tostring(response.StatusCode) end
         end
         return nil,reason
     end
     local source
-    for _,ref in ipairs({"navigation-rewrite","b1e47b06c7a1f9b06cefe9766126bea8266f1cbb"}) do
+    for _,ref in ipairs({"navigation-rewrite","2a19256584daef6761202a18dabb584925f0f1a1"}) do
         report("Download",ref)
         local err
-        source,err=fetch(BASE..ref.."/Main.lua?build="..BUILD)
+        source,err=fetch(BASE..ref.."/Main.lua?build="..BUILD.."&t="..tostring(DateTime.now().UnixTimestampMillis))
         if source then break end
         report("Download retry",err)
     end
