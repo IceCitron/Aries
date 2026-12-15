@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="continuous-navigation-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="shortest-navigation-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -529,17 +529,24 @@ local function field_destinations(target,character,root,entrance_first)
     -- Put the first candidates along the actual approach edge rather than
     -- calculating multiple paths to the same X/Z at artificial Y heights.
     local relative=cf:PointToObjectSpace(origin)
-    local dx,dz=size.X*.38,size.Z*.38
-    sample(math.clamp(relative.X,-dx,dx),math.clamp(relative.Z,-dz,dz))
+    -- Sample the actual field perimeter as well as interior approaches.
+    -- A route can end just inside a field rather than at its center.
+    local dx=math.max(0,math.min(size.X*.46,size.X*.5-1.5))
+    local dz=math.max(0,math.min(size.Z*.46,size.Z*.5-1.5))
+    local x,z=math.clamp(relative.X,-dx,dx),math.clamp(relative.Z,-dz,dz)
+    sample(x,z)
+    sample(dx,z);sample(-dx,z);sample(x,dz);sample(x,-dz)
     sample(0,0)
-    for _,f in ipairs({-.65,0,.65}) do
+    for _,f in ipairs({-1,-.5,0,.5,1}) do
         sample(dx,dz*f);sample(-dx,dz*f)
         sample(dx*f,dz);sample(dx*f,-dz)
     end
+    sample(dx*.65,dz*.65);sample(-dx*.65,dz*.65)
+    sample(dx*.65,-dz*.65);sample(-dx*.65,-dz*.65)
     local function rank(a,b)
         local function cost(p)
             local d=p-origin
-            return Vector2.new(d.X,d.Z).Magnitude+math.abs(d.Y)*1.4
+            return d.Magnitude
         end
         return cost(a)<cost(b)
     end
@@ -1648,62 +1655,103 @@ end
 -- Compute a small batch from the current position and choose actual path
 -- cost, not just distance to the field. Failed traversals are replanned from
 -- the live position instead of replaying the old path from its first point.
-function route_cache.plan(humanoid,root,points,current,limit,failed)
+-- Minimize the measured polyline length to a valid sampled entrance.
+-- The straight-line distance is a lower bound, not a route estimate.
+function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
     local origin=root.Position
-    local best,best_cost,last_reason
-    local attempted=0
     local params=ground_params(humanoid.Parent,root)
+    local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
+    local height=floor and math.clamp(origin.Y-floor.Position.Y,2,4.5) or 3
+    local ranked={}
+    local function key(p)
+        return math.floor(p.X/3+.5)..":"..math.floor(p.Y/3+.5)..":"..math.floor(p.Z/3+.5)
+    end
+    local function route_key(destination)
+        return key(origin)..">"..key(destination)
+    end
     for _,destination in ipairs(points) do
-        if not navigation_active(current,humanoid) or attempted>=limit then break end
-        local function key(p)
-            return math.floor(p.X/3+.5)..":"..math.floor(p.Y/3+.5)..":"..math.floor(p.Z/3+.5)
+        ranked[#ranked+1]={destination=destination,bound=(destination-origin).Magnitude}
+    end
+    table.sort(ranked,function(a,b) return a.bound<b.bound end)
+    local best,best_cost,last_reason
+    local attempted,pruned=0,0
+    local started=os.clock()
+    local deadline=math.min(started+16,route_cache.deadline or math.huge)
+    local function measure(path,destination)
+        local waypoints=path:GetWaypoints()
+        if #waypoints==0 then return nil end
+        local previous=origin
+        local cost=0
+        for _,wp in ipairs(waypoints) do
+            local hit=route_cache.waypoint_floor(wp.Position,params)
+            if (hit and decorative_surface(hit.Instance))
+                or (wp.Action==Enum.PathWaypointAction.Jump and not settings.jump_routes) then return nil end
+            local point=hit and hit.Position+Vector3.new(0,height,0) or wp.Position
+            cost+=(point-previous).Magnitude
+            previous=point
         end
-        local route_key=key(origin)..">"..key(destination)
-        if failed[route_key] then continue end
-        attempted+=1
-        route_cache.stats.plans+=1
-        navigation_status="Planning native route "..attempted.."/"..limit
-        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=8})
-        local ok,err=session.diagnostics.compute(path,origin,destination,"foreground")
+        -- Include the final connection so all costs are comparable to
+        -- the same straight-line lower bound, including cached paths.
+        return cost+(destination-previous).Magnitude
+    end
+    local function consider(candidate,cost)
+        if not cost or (best_cost and cost>=best_cost) then
+            if candidate.path then candidate.path:Destroy() end
+            return
+        end
+        if best and best.path then best.path:Destroy() end
+        best,best_cost=candidate,cost
+        best.cost=cost
+    end
+    if cached then
+        consider({path=cached.path,origin=cached.origin,destination=cached.destination,key=route_key(cached.destination),cached=true},
+            measure(cached.path,cached.destination))
+    end
+    local exhausted=true
+    for i,candidate in ipairs(ranked) do
         if not navigation_active(current,humanoid) then
-            path:Destroy()
-            if best then best.path:Destroy() end
+            if best and best.path then best.path:Destroy() end
             return nil,"Cancelled"
         end
-        if ok and path.Status==Enum.PathStatus.Success then
-            local cost=0
-            local previous=origin
-            local waypoints=path:GetWaypoints()
-            local valid=#waypoints>0
-            for _,wp in ipairs(waypoints) do
-                local floor=route_cache.waypoint_floor(wp.Position,params)
-                if (floor and decorative_surface(floor.Instance)) or (wp.Action==Enum.PathWaypointAction.Jump and not settings.jump_routes) then
-                    valid=false;break
-                end
-                cost+=(wp.Position-previous).Magnitude+(wp.Action==Enum.PathWaypointAction.Jump and 5 or 0)
-                previous=wp.Position
-            end
-            if not valid then
-                failed[route_key]=true
-                last_reason="Native path rejected: invalid surface or empty waypoints"
-                session.diagnostics.record("path","candidate_rejected",{destination=session.diagnostics.vec(destination),reason=last_reason})
-            end
-            if valid and (not best_cost or cost<best_cost) then
-                if best then best.path:Destroy() end
-                best={path=path,origin=origin,destination=destination,key=route_key}
-                best_cost=cost
-                path=nil
-            end
-            if path then path:Destroy() end
-            -- A nearly direct native route is good enough; don't delay it
-            -- merely to calculate an alternative to the same field.
-            if best and best_cost<=(best.destination-origin).Magnitude*1.18+6 then break end
+        -- Sorted lower bounds let us stop when every remaining sampled
+        -- entrance is mathematically unable to beat our best measured route.
+        if best_cost and candidate.bound>=best_cost-.01 then
+            pruned=#ranked-i+1
+            break
+        end
+        if attempted>=limit or os.clock()>=deadline then exhausted=false;break end
+        local destination=candidate.destination
+        local id=route_key(destination)
+        if failed[id] then continue end
+        if candidate.bound<=32 and route_cache.clear_walk(humanoid,root,destination,params,32) then
+            consider({direct=true,origin=origin,destination=destination,key=id},candidate.bound)
+            continue
+        end
+        attempted+=1
+        route_cache.stats.plans+=1
+        navigation_status="Comparing shortest routes "..i.."/"..#ranked
+        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=settings.jump_routes,WaypointSpacing=8})
+        local ok,err=session.diagnostics.compute(path,origin,destination,"shortest")
+        if not navigation_active(current,humanoid) then
+            path:Destroy()
+            if best and best.path then best.path:Destroy() end
+            return nil,"Cancelled"
+        end
+        local cost=ok and path.Status==Enum.PathStatus.Success and measure(path,destination) or nil
+        if cost then
+            session.diagnostics.record("path","candidate_length",{destination=session.diagnostics.vec(destination),length=cost,lower_bound=candidate.bound})
+            consider({path=path,origin=origin,destination=destination,key=id},cost)
         else
             last_reason=ok and path.Status.Name or tostring(err):sub(1,90)
-            failed[route_key]=true
+            if ok and path.Status==Enum.PathStatus.Success then last_reason="Invalid route surface" end
+            failed[id]=true
             path:Destroy()
         end
     end
+    session.diagnostics.record("path","shortest_selection",{tested=attempted,candidates=#ranked,pruned=pruned,complete=exhausted,
+        length=best_cost,destination=best and session.diagnostics.vec(best.destination),direct=best and best.direct==true,
+        cached=best and best.cached==true,elapsed_ms=math.round((os.clock()-started)*1000)})
+    if best then best.complete=exhausted;best.tested=attempted;best.candidates=#ranked end
     return best,last_reason or "No native route"
 end
 
@@ -1771,31 +1819,36 @@ local function navigate(target_override,label_override)
                 if not active() then return false end
                 if done("Already inside destination") then return true end
                 refresh()
-                -- Cheap, grounded direct movement for nearby unobstructed entrances.
-                for i=1,math.min(#points,3) do
-                    local point=points[i]
-                    if route_cache.clear_walk(humanoid,root,point,params,24) then
-                        navigation_status="Direct grounded approach"
-                        walk_segment(humanoid,root,point,current,5,arrived,3.5)
-                        if done("Direct approach") then return true end
-                        if not active() then return false end
-                        break
-                    end
-                end
-                refresh()
-                local chosen,reason=route_cache.plan(humanoid,root,points,current,limit,failed)
+                -- Cached and direct routes compete on distance with newly
+                -- calculated native paths rather than automatically winning.
+                local cached=not target_override and route_cache.take(target,character,root,humanoid)
+                local chosen,reason=route_cache.plan(humanoid,root,points,current,limit,failed,cached)
                 if not chosen then last_reason=reason;return false end
                 owned_path=chosen.path
-                local reached=follow_field_path(owned_path,humanoid,root,chosen.destination,current,function() return not active() end,arrived)
-                if reached and done("Native path") then
-                    route_cache.store(owned_path,chosen.origin,chosen.destination,target,character,settings.jump_routes,root.CollisionGroup)
-                    owned_path=nil
+                local reached
+                if chosen.direct then
+                    navigation_status="Shortest grounded approach"
+                    reached=walk_segment(humanoid,root,chosen.destination,current,
+                        math.clamp(chosen.cost/math.max(humanoid.WalkSpeed,1)+3,4,10),
+                        function() return not active() or arrived() end,3.5)
+                    reached=reached or arrived()
+                else
+                    navigation_status=chosen.cached and "Shortest cached route" or "Shortest native route"
+                    reached=follow_field_path(owned_path,humanoid,root,chosen.destination,current,function() return not active() end,arrived)
+                end
+                local method=string.format("%s | %.1f studs | %d planned",chosen.complete and "Shortest sampled route" or "Best route within budget",chosen.cost,chosen.tested)
+                if reached and done(method) then
+                    if chosen.cached then route_cache.stats.hits+=1 end
+                    if owned_path then
+                        route_cache.store(owned_path,chosen.origin,chosen.destination,target,character,settings.jump_routes,root.CollisionGroup)
+                        owned_path=nil
+                    end
                     return true
                 end
-                owned_path:Destroy();owned_path=nil
+                if owned_path then owned_path:Destroy();owned_path=nil end
                 failed[chosen.key]=true
                 route_cache.stats.replans+=1
-                last_reason="Native route blocked or wrong landing"
+                last_reason="Selected route blocked or wrong landing"
                 if active() then humanoid:MoveTo(root.Position) end
                 return false
             end
@@ -1803,29 +1856,15 @@ local function navigate(target_override,label_override)
             local ground_deadline=os.clock()+3
             while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<ground_deadline do task.wait(.1) end
             if not active() then return end
-            local cached=not target_override and route_cache.take(target,character,root,humanoid)
-            if cached then
-                owned_path=cached.path
-                navigation_status="Following validated prepared route"
-                local reached=follow_field_path(owned_path,humanoid,root,cached.destination,current,nil,arrived)
-                if reached and done("Cached native route") then
-                    route_cache.stats.hits+=1
-                    route_cache.store(owned_path,cached.origin,cached.destination,target,character,cached.jump,cached.group)
-                    owned_path=nil
-                    return
-                end
-                owned_path:Destroy();owned_path=nil
-                route_cache.stats.replans+=1
-                if not active() then return end
-            end
+
             local native_origin=root.Position
-            if native_pass(3) then return end
+            if native_pass(#points) then return end
             if not active() then return end
             -- A failed traversal can still get us around an obstacle. Try
             -- the destination again from that new position before detouring.
             if (root.Position-native_origin).Magnitude>=8 then
                 session.diagnostics.record("navigation","local_replan",{generation=current,position=session.diagnostics.vec(root.Position)})
-                if native_pass(2) then return end
+                if native_pass(8) then return end
                 if not active() then return end
             end
             local delta=root.Position-cf.Position
@@ -1837,7 +1876,7 @@ local function navigate(target_override,label_override)
                     last_reason=reason
                     if not active() then return end
                     if done("Cannon arrival") then return end
-                    if landed and native_pass(3) then return end
+                    if landed and native_pass(10) then return end
                 end
                 if not active() then return end
                 if humanoid.FloorMaterial==Enum.Material.Air then
@@ -1860,13 +1899,13 @@ local function navigate(target_override,label_override)
                         if not active() then return end
                         if done("Elevation route") then return end
                         if not advanced or (root.Position-before).Magnitude<3 then break end
-                        if native_pass(2) then return end
+                        if native_pass(8) then return end
                         if math.abs(root.Position.Y-cf.Position.Y)<=8 then break end
                     end
                 end
                 if not active() then return end
-                if done("Elevation route") or native_pass(3) then return end
-            elseif native_pass(3) then return end
+                if done("Elevation route") or native_pass(10) then return end
+            elseif native_pass(8) then return end
             if not active() then return end
             refresh()
             local remaining=root.Position-cf.Position
@@ -1876,14 +1915,14 @@ local function navigate(target_override,label_override)
                 local _,reason=navigate_stages(humanoid,root,target,points,cf,size,current)
                 last_reason=reason
                 if not active() then return end
-                if done("Checkpoint route") or native_pass(2) then return end
+                if done("Checkpoint route") or native_pass(8) then return end
             end
             if not active() then return end
             navigation_status="Planning local terrain detour"
             local _,reason=approach_field(humanoid,root,cf,size,current,math.max(1,math.min(25,route_cache.deadline-os.clock())))
             last_reason=reason
             if not active() then return end
-            if done("Terrain detour") or native_pass(2) then return end
+            if done("Terrain detour") or native_pass(8) then return end
             if active() then
                 navigation_status="No reachable path: "..field_name
                 navigation_detail=last_reason.." | "..string.format("%.1fs",os.clock()-nav_started)
