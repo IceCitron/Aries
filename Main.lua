@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-graph-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-ramps-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2142,7 +2142,7 @@ do
     -- The graph proposes connections. Only the live terrain follower can
     -- confirm a walk, and only sampled ramps connect separate elevations.
     local links,linkOrder={},{}
-    local function travel_graph(humanoid,root,target,goal,current,params,active)
+    local function travel_graph(humanoid,root,target,goal,current,params,active,returning)
         local start={p=root.Position,id="start"}
         local nodes={start}
         local function add(p,id)
@@ -2153,7 +2153,13 @@ do
         local finish=add(goal,"goal")
         local names={}
         for _,field in ipairs(field_names) do names[normalize_name(field)]=true end
-        for _,zone in ipairs(target.Parent:GetChildren()) do
+        -- Hive pads belong to the hive model, not the field-zone folder.
+        local folder=target.Parent
+        if returning then
+            local field=selected_field_target(root,settings.field)
+            folder=field and field.Parent
+        end
+        for _,zone in ipairs(folder and folder:GetChildren() or {}) do
             if zone~=target and names[normalize_name(zone.Name)] and (zone:IsA("BasePart") or zone:IsA("Model")) then
                 -- Project the field onto the trip line and clamp to its interior.
                 -- Only the selected field is required to end at its center.
@@ -2180,6 +2186,7 @@ do
         navigation_status="Connecting ramp landings"
         local ramps=route_cache.discover_ramps(humanoid,root,current)
         if not active() then return false end
+        local support=returning and workspace:Raycast(root.Position,Vector3.new(0,-8,0),params)
         for i,ramp in ipairs(ramps) do
             if not ramp.part.Parent then continue end
             local axis=ramp.high-ramp.low
@@ -2198,6 +2205,10 @@ do
             low.other,high.other=high,low
             low.ramp,high.ramp=ramp,ramp
             high.reverse=true
+            if support and support.Instance==ramp.part and goal.Y<root.Position.Y-2
+                and low.p.Y<root.Position.Y-1 then
+                start.other,start.ramp,start.reverse=low,ramp,true
+            end
         end
         local function key(p)
             return string.format("%.0f/%.0f/%.0f",p.X,p.Y,p.Z)
@@ -2223,11 +2234,14 @@ do
                     if done[b] or visited[b] or b==start or (denied[a] and denied[a][b]) then continue end
                     local delta=b.p-a.p
                     local climb=a.other==b
-                    local descent=settings.jump_routes and delta.Y< -7 and delta.Y>=-18 and delta.Magnitude<=125
+                    local descent=not returning and settings.jump_routes and delta.Y< -7 and delta.Y>=-18 and delta.Magnitude<=125
                         and b.p.Y>=goal.Y-3
                     if not climb and ((math.abs(delta.Y)>7 and not descent) or delta.Magnitude>210) then continue end
                     local saved=links[link_id(a,b)]
                     local weight=delta.Magnitude+(climb and 1 or descent and 10 or 8+math.abs(delta.Y)*2)
+                    if returning and a.reverse and not climb and not (denied[a] and denied[a][a.other]) then
+                        weight+=100
+                    end
                     local trail=saved and route_cache.trails[saved]
                     if trail and trail.group==root.CollisionGroup and trail.jump==settings.jump_routes then weight*=.8 end
                     if not dist[b] or cost+weight<dist[b] then
@@ -2248,7 +2262,19 @@ do
             if a.other==b then
                 samples={}
                 local points=a.ramp.points
-                for j=1,#points do
+                local first=1
+                if returning and a.reverse then
+                    local under=workspace:Raycast(root.Position,Vector3.new(0,-8,0),params)
+                    if under and under.Instance==a.ramp.part then
+                        local best=math.huge
+                        for j=1,#points do
+                            local distance=(points[#points-j+1]-under.Position).Magnitude
+                            if distance<best then best,first=distance,j end
+                        end
+                        if points[#points-first+1].Y>under.Position.Y then first+=1 end
+                    end
+                end
+                for j=first,#points do
                     local p=points[a.reverse and #points-j+1 or j]
                     table.insert(samples,{p=p,ramp=id,edge=id.."/"..j})
                 end
@@ -2261,7 +2287,7 @@ do
             if not active() then return false end
             ok=ok and at_position(root,b.p,2) and humanoid.FloorMaterial~=Enum.Material.Air
             session.diagnostics.record("navigation","graph_leg",{from=a.id,to=b.id,goal=session.diagnostics.vec(b.p),
-                ramp=samples~=nil,backtrack=back,ok=ok,reason=reason})
+                ramp=samples~=nil,descending=samples~=nil and a.reverse==true,hive=returning==true,backtrack=back,ok=ok,reason=reason})
             if not ok then route_cache.trails[token]=nil end
             return ok
         end
@@ -2295,6 +2321,15 @@ do
             session.diagnostics.record("navigation","graph_fallback",{position=session.diagnostics.vec(root.Position),junctions=#stack})
         end
         return false
+    end
+
+    function route_cache.return_graph(humanoid,root,pad,current,params,active)
+        local hit=surface_at(pad.Position,params)
+        local goal=pad.Position+Vector3.new(0,3,0)
+        if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
+            goal=hit.Position+Vector3.new(0,3,0)
+        end
+        return travel_graph(humanoid,root,pad,goal,current,params,active,true)
     end
 
     function route_cache.walk_center(humanoid,root,target,name,current)
@@ -2561,6 +2596,11 @@ local function navigate(target_override,label_override)
             while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<ground_deadline do task.wait(.1) end
             if not active() then return end
 
+            if target_override and label_override=="Owned hive" and root.Position.Y>cf.Position.Y+6 then
+                route_cache.return_graph(humanoid,root,target,current,params,active)
+                if not active() or done("Hive ramp route") then return end
+                refresh()
+            end
             local native_origin=root.Position
             if native_pass(math.min(#points,6)) then return end
             if not active() then return end
