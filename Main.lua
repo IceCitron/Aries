@@ -24,10 +24,10 @@ if type(old_session)=="table" and type(old_session.stop)=="function" then
 end
 local session={active=true,startup_stage="initializing"}
 shared_env.AriesSession=session
-print("[zxcghoul] Session initialized")
+print("[ARIES] Session initialized")
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="zxcghoul-navigation-7",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hybrid-navigation-7",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -300,7 +300,7 @@ do
     local mark=make("TextLabel",header,{
         Position=UDim2.fromOffset(12,11),Size=UDim2.fromOffset(34,34),
         BackgroundColor3=colors.accent,TextColor3=colors.background,
-        Text="[Z]",TextSize=16,Font=Enum.Font.Code,BorderSizePixel=0,Active=false
+        Text="[A]",TextSize=16,Font=Enum.Font.Code,BorderSizePixel=0,Active=false
     })
     rounded(mark,10)
     make("Frame",header,{
@@ -308,7 +308,7 @@ do
         BackgroundColor3=colors.border,BorderSizePixel=0
     })
 end
-local title=label(header,"zxcghoul",UDim2.new(1,-174,1,0))
+local title=label(header,"ARIES",UDim2.new(1,-174,1,0))
 title.Position=UDim2.fromOffset(55,0)
 title.TextSize=20
 title.Font=Enum.Font.GothamBold
@@ -1337,7 +1337,7 @@ local function dig_once(character,humanoid)
     end
     if main.Visible then
         release_touch()
-        return false,"Minimize zxcghoul to resume touch hold",false
+        return false,"Minimize Aries to resume touch hold",false
     end
     if touch_hold and touch_hold.character~=character then release_touch() end
     if touch_hold then
@@ -2542,7 +2542,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             end
             local tool=character:FindFirstChildOfClass("Tool")
             if main.Visible then
-                dig_method="Minimize zxcghoul to resume collector"
+                dig_method="Minimize Aries to resume collector"
                 next_swing=now+.3
                 last_switch=now
             elseif collector_mode=="tool" and tool then
@@ -2810,7 +2810,7 @@ local function start_farming()
         cancel_navigation()
         if session.active then
             main.Visible=true
-            warn("[zxcghoul] Auto Farm stopped: "..farm_status)
+            warn("[ARIES] Auto Farm stopped: "..farm_status)
         end
     end)
 end
@@ -4206,8 +4206,8 @@ local function inspect_hive_remotes()
         matches=names,
         note="Inventory only. Remote names do not reveal required arguments."
     }
-    print("[zxcghoul] Passive hive remote inventory, "..#names.." matches")
-    for _,path in ipairs(names) do print("[zxcghoul]",path) end
+    print("[ARIES] Passive hive remote inventory, "..#names.." matches")
+    for _,path in ipairs(names) do print("[ARIES]",path) end
 end
 local scan_remote_button=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,39),
@@ -4465,7 +4465,7 @@ local terminate_settings=make("TextButton",options,{
     Size=UDim2.new(1,-6,0,44),
     BackgroundColor3=colors.accent,
     TextColor3=colors.background,
-    Text="TERMINATE zxcghoul",
+    Text="TERMINATE ARIES",
     Font=Enum.Font.GothamBold,
     TextSize=12
 })
@@ -4474,7 +4474,7 @@ terminate_settings.Activated:Connect(stop_aries)
 local launcher=make("TextButton",gui,{
     Position=UDim2.fromOffset(14,65),
     Size=UDim2.fromOffset(84,36),
-    Text="[Z] zxcghoul",TextSize=12,
+    Text="[A] ARIES",TextSize=12,
     Font=Enum.Font.GothamBold,BorderSizePixel=0,
     BackgroundColor3=colors.accent,
     TextColor3=colors.background
@@ -4527,7 +4527,7 @@ select_page("Dashboard")
 main.Visible=true
 session.startup_stage="ready"
 session.ready=true
-print("[zxcghoul] Native navigation interface ready")
+print("[ARIES] Native navigation interface ready")
 session.diagnostics.record("session","ready",{})
 -- Optional hive startup must not prevent the interface from launching.
 task.defer(function()
@@ -4536,7 +4536,7 @@ task.defer(function()
     if not ok then
         session.hive_claim_active=false
         hive_status="Startup hive claim failed: "..tostring(err):sub(1,120)
-        warn("[zxcghoul] "..hive_status)
+        warn("[ARIES] "..hive_status)
     end
 end)
 task.spawn(function()
