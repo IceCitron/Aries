@@ -367,7 +367,7 @@ local function select_page(name)
     end
 end
 local function new_page(name)
-    local order=({Dashboard=1,Farming=2,Tokens=3,Planters=4,Hive=5,Quests=6,Settings=7,Config=8,Diagnostics=9})[name] or 9
+    local order=({Search=1,Home=2,Farming=3,Combat=4,Quests=5,Planters=6,Toys=7,Webhook=8,Config=9,Debug=10})[name] or 11
     local tab=make("TextButton",nav,{
         LayoutOrder=order,Size=UDim2.new(1,-2,0,42),Text=name,TextSize=12,
         TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
@@ -4278,13 +4278,16 @@ local function toggle(parent,title,key,callback)
         sync()
     end)
 end
-local dashboard=new_page("Dashboard")
+local dashboard=new_page("Home")
 local farming=new_page("Farming")
-local tokens=new_page("Tokens")
+local tokens=new_page("Search")
 local quests=new_page("Quests")
-local options=new_page("Settings")
-local hives=new_page("Hive")
 local config=new_page("Config")
+local options=config
+local hives=dashboard
+for _,name in ipairs({"Combat","Toys","Webhook"}) do
+    card(new_page(name),name.." controls are not available yet.")
+end
 do
     local P=planter_service
     local planters=new_page("Planters")
@@ -4418,7 +4421,7 @@ end
 -- Diagnostics UI and independent read-only sampler.
 do
     local D=session.diagnostics
-    local page=new_page("Diagnostics")
+    local page=new_page("Debug")
     local ui={}
     function D.snapshot()
         local character=player.Character
@@ -5525,7 +5528,7 @@ gui.Destroying:Connect(function()
     release:Disconnect()
 end)
 local started=os.clock()
-select_page("Dashboard")
+select_page("Home")
 claim_hive(true)
 task.spawn(function()
     while gui.Parent and session.active do
