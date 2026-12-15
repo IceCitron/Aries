@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="center-terrain-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="center-ramps-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1071,6 +1071,27 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
         local dz=math.max(0,math.abs(q.Z)-math.max(2,size.Z*.42))
         return math.sqrt(dx*dx+dz*dz)+1.7*math.max(0,math.abs(q.Y)-height_limit)
     end
+    -- Index sampled entrances once. Search can leave the grid to climb a
+    -- narrow ramp, then rejoin it at the upper landing.
+    local entrances
+    local function index_ramps()
+        entrances={}
+        navigation_status="Locating ramps"
+        local ramps=route_cache.discover_ramps(humanoid,root,current)
+        for id,ramp in ipairs(ramps) do
+            if ramp.high.Y<=center.Y+5 then
+                local x,z=math.floor(ramp.low.X/12),math.floor(ramp.low.Z/12)
+                for i=x-1,x+1 do
+                    for j=z-1,z+1 do
+                        local k=i..":"..j
+                        entrances[k]=entrances[k] or {}
+                        table.insert(entrances[k],{id="ramp:"..id,ramp=ramp})
+                    end
+                end
+            end
+        end
+        session.diagnostics.record("navigation","ramp_scan",{count=#ramps,generation=current})
+    end
     local function plan(start_floor,resolution,node_limit,seconds)
         spacing=resolution
         floor_cache={}
@@ -1082,7 +1103,44 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
         local best={[start_key]=first}
         local closed={}
         local expanded=0
-        local goal,frontier
+        local goal,frontier,landing
+        local function expand_ramps(node)
+            local bucket=entrances[math.floor(node.p.X/12)..":"..math.floor(node.p.Z/12)]
+            if not bucket then return end
+            for _,link in ipairs(bucket) do
+                local ramp=link.ramp
+                if closed[link.id] or not ramp.part.Parent or (node.p-ramp.low).Magnitude>11
+                    or ramp.high.Y-node.p.Y<2 then continue end
+                local prev=node
+                -- Approach along the slope axis, starting on the flat apron.
+                -- A diagonal directly to the inset sample can clip the edge.
+                local axis=ramp.high-ramp.low
+                local along=Vector3.new(axis.X,0,axis.Z).Unit
+                local samples=table.clone(ramp.points)
+                local inset=math.clamp(Vector2.new(axis.X,axis.Z).Magnitude*.07+1,1,6)
+                local entry=ramp.low-along*inset
+                local exit=ramp.high+along*inset
+                local apron=floor_at(entry.X,entry.Z,ramp.low.Y)
+                local top=floor_at(exit.X,exit.Z,ramp.high.Y)
+                if apron and clear_edge(apron,ramp.low) then table.insert(samples,1,apron) end
+                if top and clear_edge(ramp.high,top) then table.insert(samples,top) end
+                for _,sample in ipairs(samples) do
+                    local edge=world_key(prev.p)..">"..world_key(sample)
+                    if blocked_edges[edge] or not clear_edge(prev.p,sample) then prev=nil;break end
+                    prev={p=sample,parent=prev,edge=edge,ramp=link.id,g=prev.g+(prev.p-sample).Magnitude}
+                end
+                if prev and (not best[link.id] or best[link.id].g>prev.g) then
+                    prev.id=link.id
+                    prev.x=math.round((prev.p.X-origin.X)/spacing)
+                    prev.z=math.round((prev.p.Z-origin.Z)/spacing)
+                    prev.f=prev.g+1.45*heuristic(prev.p)
+                    best[link.id]=prev
+                    heap_push(open,prev)
+                    if prev.p.Y>start_floor.Y+2 and not frontier_visited[world_key(prev.p)]
+                        and (not landing or prev.f<landing.f) then landing=prev end
+                end
+            end
+        end
         local frontier_score=math.huge
         local start_score=heuristic(start_floor)
         local limit_x=math.abs(center.X-origin.X)+math.max(145,size.X/2+40)
@@ -1107,6 +1165,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
                         end
                     end
                 end
+                if entrances then expand_ramps(node) end
                 local h=heuristic(node.p)
                 if node.parent and node.g>20 and h<start_score-12 and h<frontier_score and not frontier_visited[world_key(node.p)] then
                     frontier=node
@@ -1146,7 +1205,8 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
         end
         floor_cache=nil
         local complete=goal~=nil
-        if not goal then goal=frontier end
+        -- A reachable upper landing beats a same-level dead end.
+        if not goal then goal=landing or frontier end
         if not goal then return nil,"No connected terrain route ("..expanded.." nodes, "..spacing.." stud grid)" end
         local route={}
         if not complete then frontier_visited[world_key(goal.p)]=true end
@@ -1158,6 +1218,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
             local j=#route-i+1
             route[i],route[j]=route[j],route[i]
         end
+        route.landing=not complete and landing~=nil
         route.resolution=resolution
         return route,complete and "Complete terrain route" or "Partial route; exploring automatically",complete
     end
@@ -1200,17 +1261,23 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
             if route then break end
             if zone then route_cache.stats.plans+=1 end
             if not navigation_active(current,humanoid) or os.clock()-started>budget then break end
+            if zone and not entrances and center.Y-root.Position.Y>5 then index_ramps() end
             local candidate,reason,complete=plan(floor.Position,pass[1],pass[2],pass[3])
             last_reason=reason
             if candidate and #candidate>0 then
                 if complete then route=candidate;route.complete=true;break end
-                if not partial or heuristic(candidate[#candidate].p)<heuristic(partial[#partial].p) then partial=candidate end
+                if not partial or (candidate.landing and not partial.landing)
+                    or (candidate.landing==partial.landing and heuristic(candidate[#candidate].p)<heuristic(partial[#partial].p)) then
+                    partial=candidate
+                end
                 if not zone and heuristic(floor.Position)-heuristic(candidate[#candidate].p)>=28 then break end
             end
         end
         route=route or partial
         if zone then
-            session.diagnostics.record("navigation","terrain_plan",{attempt=attempt,reason=last_reason,
+            local rampSteps=0
+            for _,step in ipairs(route or {}) do if step.ramp then rampSteps+=1 end end
+            session.diagnostics.record("navigation","terrain_plan",{attempt=attempt,reason=last_reason,ramp_steps=rampSteps,
                 nodes=route and #route or 0,origin=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(center)})
         end
         if not route then return false,last_reason end
@@ -1236,7 +1303,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
             if not node.jump and (index==1 or not route[index-1].jump) then
                 local last=index
                 for j=index+1,math.min(#route,index+4) do
-                    if route[j].jump or (route[j].p-actual_floor.Position).Magnitude>18 then break end
+                    if route[j].jump or route[j].ramp~=node.ramp or (route[j].p-actual_floor.Position).Magnitude>18 then break end
                     last=j
                 end
                 for j=last,index+1,-1 do
@@ -1249,7 +1316,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
                     end
                 end
             end
-            navigation_status=(node.jump and "Jump shortcut " or "Following detour ")..next_index.."/"..#route
+            navigation_status=(node.ramp and "Climbing ramp " or node.jump and "Jump shortcut " or "Following detour ")..next_index.."/"..#route
             local target=node.p+Vector3.new(0,root_height,0)
             if node.jump then
                 if humanoid.FloorMaterial==Enum.Material.Air then failed=true;break end
@@ -1258,7 +1325,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone)
             local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
             local supported=node.jump or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false,zone~=nil)
             local radius=node.jump and 2.2 or 1.25
-            if zone and next_index==#route then radius=1 end
+            if zone and (next_index==#route or node.ramp) then radius=1 end
             if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.jump and 2.8 or 2,radius,not node.jump) then
                 if zone then
                     last_reason=supported and "Movement stalled" or "Unsupported terrain"
@@ -1588,7 +1655,7 @@ end
 -- Discover walkable slopes of any color and named ramp geometry.
 -- Use real raycast hits to trace an uphill centerline, not model pivots.
 local ramp_cache={generation=-1}
-local function discover_ramps(humanoid,root,current)
+function route_cache.discover_ramps(humanoid,root,current)
     local origin=root.Position
     if ramp_cache.origin and ramp_cache.character==humanoid.Parent and ramp_cache.group==root.CollisionGroup
         and os.clock()-(ramp_cache.time or 0)<15 and (origin-ramp_cache.origin).Magnitude<180 then return ramp_cache.ramps end
@@ -1664,7 +1731,7 @@ local function discover_ramps(humanoid,root,current)
 end
 
 local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
-    local ramps=discover_ramps(humanoid,root,current)
+    local ramps=route_cache.discover_ramps(humanoid,root,current)
     local used=visited or {}
     local params=ground_params(humanoid.Parent,root)
     local floor=workspace:Raycast(root.Position,Vector3.new(0,-9,0),params)
