@@ -27,7 +27,7 @@ shared_env.AriesSession=session
 print("[ARIES] Session initialized")
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hybrid-navigation-6",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hybrid-navigation-7",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -341,7 +341,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Nav test 6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Nav test 7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -773,26 +773,30 @@ end
 -- Independent, lazy 3D surface graph. Unlike the connector probe, this
 -- planner does not require ANY successful native path before walking.
 -- Each edge is sampled against actual collidable terrain and body clearance.
-function route_cache.terrain_plan(humanoid,root,cf,size,exact,params,active)
+function route_cache.terrain_plan(humanoid,root,cf,size,exact,params,active,step_size,budget)
     local origin=root.Position
     local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
     if not floor or decorative_surface(floor.Instance) then return nil,"No start surface" end
     local height=math.clamp(origin.Y-floor.Position.Y,2,4.5)
-    local step_size=4
+    step_size=step_size or 4
     local slope=math.tan(math.rad(math.clamp(humanoid.MaxSlopeAngle,20,50)))
     local started=os.clock()
-    local deadline=math.min(started+8,route_cache.deadline or math.huge)
+    local deadline=math.min(started+(budget or 8),route_cache.deadline or math.huge)
     local dx=math.max(0,size.X*.5-3)
     local dz=math.max(0,size.Z*.5-3)
     local max_distance=math.min(420,math.max(100,(origin-cf.Position).Magnitude+90))
     local dirs={{1,0},{0,1},{-1,0},{0,-1},{1,1},{-1,1},{-1,-1},{1,-1}}
-    local stats={expanded=0,edges=0,accepted=0,support=0,grade=0,collision=0,side=0}
+    local stats={expanded=0,edges=0,accepted=0,support=0,grade=0,collision=0,side=0,dominated=0,spacing=step_size,min_y=floor.Position.Y,max_y=floor.Position.Y}
+    local closest=math.huge
+    local closest_point=floor.Position
+    local best_vertical=math.abs(floor.Position.Y-cf.Position.Y)
     local function heuristic(p)
         local q=cf:PointToObjectSpace(p)
         local x=exact and math.max(0,math.abs(q.X)-2) or math.max(0,math.abs(q.X)-dx)
         local z=exact and math.max(0,math.abs(q.Z)-2) or math.max(0,math.abs(q.Z)-dz)
         local y=math.max(0,math.abs(p.Y-(cf.Position.Y+height))-3)
-        return math.sqrt(x*x+y*y+z*z)
+        -- Favor reaching the correct level, not merely the X/Z footprint.
+        return math.sqrt(x*x+z*z)+2.5*y
     end
     local function goal(p)
         local q=cf:PointToObjectSpace(p)
@@ -864,28 +868,48 @@ function route_cache.terrain_plan(humanoid,root,cf,size,exact,params,active)
     end
     local start={ix=0,iz=0,p=floor.Position,g=0}
     start.key=key(0,0,start.p.Y)
-    start.f=heuristic(start.p+Vector3.new(0,height,0))*1.12
+    local weight=step_size>=6 and 1.9 or 1.5
+    start.f=heuristic(start.p+Vector3.new(0,height,0))*weight
     local best={[start.key]=start}
     push(start)
     local found
-    session.diagnostics.record("path","terrain_start",{origin=session.diagnostics.vec(origin),floor=session.diagnostics.vec(floor.Position),target=session.diagnostics.vec(cf.Position),spacing=step_size})
+    session.diagnostics.record("path","terrain_start",{origin=session.diagnostics.vec(origin),floor=session.diagnostics.vec(floor.Position),target=session.diagnostics.vec(cf.Position),spacing=step_size,
+        floor_name=floor.Instance.Name,floor_class=floor.Instance.ClassName,
+        floor_size=floor.Instance:IsA("BasePart") and session.diagnostics.vec(floor.Instance.Size) or nil,
+        floor_transparency=floor.Instance:IsA("BasePart") and floor.Instance.Transparency or nil})
     while #heap>0 and stats.expanded<5500 and os.clock()<deadline do
         if not active() or (root.Position-origin).Magnitude>3 then return nil,"Terrain search cancelled" end
         local n=pop()
         if best[n.key]~=n then continue end
         stats.expanded+=1
+        stats.min_y=math.min(stats.min_y,n.p.Y);stats.max_y=math.max(stats.max_y,n.p.Y)
+        best_vertical=math.min(best_vertical,math.abs(n.p.Y-cf.Position.Y))
+        local h=heuristic(n.p+Vector3.new(0,height,0))
+        if h<closest then closest=h;closest_point=n.p end
         if goal(n.p+Vector3.new(0,height,0)) then found=n;break end
         for _,dir in ipairs(dirs) do
             local ix,iz=n.ix+dir[1],n.iz+dir[2]
             local tx,tz=origin.X+ix*step_size,origin.Z+iz*step_size
             if Vector2.new(tx-origin.X,tz-origin.Z).Magnitude>max_distance then continue end
+            -- A cheap endpoint probe can rule out a dominated same-level
+            -- neighbor before the expensive corridor casts. On slopes or
+            -- ambiguous levels, always validate the full edge as before.
+            local flat=Vector2.new(tx-n.p.X,tz-n.p.Z).Magnitude
+            local probe=workspace:Raycast(Vector3.new(tx,n.p.Y+2.7,tz),Vector3.new(0,-5.4,0),params)
+            if probe and probe.Normal.Y>.985 and math.abs(probe.Position.Y-n.p.Y)<.2 then
+                local known=best[key(ix,iz,probe.Position.Y)]
+                if known and math.abs(known.p.Y-probe.Position.Y)<.05 and known.g<=n.g+flat+.0001 then
+                    stats.dominated+=1
+                    continue
+                end
+            end
             local p=edge(n.p,tx,tz)
             if not p then continue end
             local k=key(ix,iz,p.Y)
             local g=n.g+(p-n.p).Magnitude
             if best[k] and best[k].g<=g+.001 then continue end
             local next_node={ix=ix,iz=iz,p=p,g=g,key=k,parent=n}
-            next_node.f=g+heuristic(p+Vector3.new(0,height,0))*1.12
+            next_node.f=g+heuristic(p+Vector3.new(0,height,0))*weight
             best[k]=next_node
             push(next_node)
         end
@@ -909,7 +933,9 @@ function route_cache.terrain_plan(humanoid,root,cf,size,exact,params,active)
             local vx,vz=a.ix-previous.ix,a.iz-previous.iz
             local j=i
             while j>1 and i-j<3 and chain[j-1].ix-chain[j].ix==vx
-                and chain[j-1].iz-chain[j].iz==vz do j-=1 end
+                and chain[j-1].iz-chain[j].iz==vz
+                and math.abs(chain[j-1].p.Y-chain[j].p.Y)<.5
+                and math.abs(chain[j].p.Y-previous.p.Y)<.5 do j-=1 end
             goals[#goals+1]={point=chain[j].p+Vector3.new(0,height,0),jump=false}
             i=j-1
         end
@@ -918,6 +944,9 @@ function route_cache.terrain_plan(humanoid,root,cf,size,exact,params,active)
     stats.reason=reason
     stats.waypoints=#goals
     stats.length=found and found.g or nil
+    stats.closest=session.diagnostics.vec(closest_point)
+    stats.best_vertical_error=best_vertical
+    stats.frontier=#heap
     session.diagnostics.record("path","terrain_end",stats)
     if #goals==0 then return nil,reason end
     return goals,reason,found.g
@@ -1040,7 +1069,14 @@ local function navigate(target_override,label_override)
                     navigation_status="Planning independent terrain route"
                     local before=root.Position
                     route_cache.stats.plans+=1
-                    local goals,why,length=route_cache.terrain_plan(humanoid,root,cf,size,target_override~=nil,params,active)
+                    -- Coarse pass covers a wider area with fewer expansions.
+                    -- If it misses narrow ramps, retain the original 4-stud grid.
+                    local goals,why,length=route_cache.terrain_plan(humanoid,root,cf,size,target_override~=nil,params,active,6,4)
+                    if not active() then return end
+                    if not goals then
+                        route_cache.stats.plans+=1
+                        goals,why,length=route_cache.terrain_plan(humanoid,root,cf,size,target_override~=nil,params,active,4,8)
+                    end
                     if not active() then return end
                     if not goals then reason=why;break end
                     navigation_status="Following terrain route"
@@ -3529,7 +3565,7 @@ do
                 end
             end
             if page.Visible and main.Visible then
-                summary.Text=(D.enabled and "RECORDING" or "PAUSED").." | "..D.count.."/"..D.capacity.." events\nOverwritten: "..D.dropped.." | Elapsed: "..math.floor(now-D.started).."s\nPlans: "..route_cache.stats.plans.." | Replans: "..route_cache.stats.replans.." | Stalls: "..route_cache.stats.stalls
+                summary.Text=D.build.." | "..(D.enabled and "RECORDING" or "PAUSED").." | "..D.count.."/"..D.capacity.." events\nOverwritten: "..D.dropped.." | Elapsed: "..math.floor(now-D.started).."s\nPlans: "..route_cache.stats.plans.." | Replans: "..route_cache.stats.replans.." | Stalls: "..route_cache.stats.stalls
                 local lines={"Recent events"}
                 for _,event in ipairs(D.events(9)) do
                     local data=event.data or {}
