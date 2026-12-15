@@ -815,7 +815,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
                 return finish(false)
             end
         end
-        if ramp_leg and not through_radius then through_radius=1.9 end
+        if ramp_leg and not jumping and not through_radius then through_radius=1.9 end
         if jumping or horizontal>(ramp_leg and 1.9 or 1.8) or math.abs(offset.Y)>(ramp_leg and 2.7 or 3) then
             if jumping and humanoid.FloorMaterial~=Enum.Material.Air then humanoid.Jump=true end
             navigation_status=(jumping and "Jump | " or "Walking | ")..math.floor((root.Position-destination).Magnitude).." studs"
@@ -1577,6 +1577,7 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
         if not navigation_active(current,humanoid) then return false,"Cancelled" end
         if not bidirectional and root.Position.Y>=cf.Position.Y-7 then return climbed>0,"Reached target elevation" end
         local candidates={}
+        local live_floor=workspace:Raycast(root.Position,Vector3.new(0,-(root_height+2),0),params)
         for _,ramp in ipairs(ramps) do
             if ramp.part.Parent and ramp.part.CanCollide and not used[ramp.part] then
                 local function consider(entry,exit,reverse)
@@ -1591,9 +1592,10 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
                     else
                         useful=finish.Y>root.Position.Y+1.5 and exit.Y<=cf.Position.Y+8
                     end
-                    if useful and math.abs(d.Y)<=15 and d.Magnitude<230 then
+                    local already_on=live_floor and live_floor.Instance==ramp.part
+                    if useful and (already_on or (math.abs(d.Y)<=15 and d.Magnitude<230)) then
                         table.insert(candidates,{ramp=ramp,entry=entry,reverse=reverse,
-                            score=d.Magnitude+(finish-cf.Position).Magnitude*.30-elevation_gain*.65})
+                            score=(already_on and -100 or d.Magnitude)+(finish-cf.Position).Magnitude*.30-elevation_gain*.65})
                     end
                 end
                 consider(ramp.low,ramp.high,false)
@@ -1619,7 +1621,9 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
                     local p=ramp.points[candidate.reverse and (#ramp.points-j+1) or j]+Vector3.new(0,root_height,0)
                     if (p-root.Position).Magnitude<distance then resume_index=j;distance=(p-root.Position).Magnitude end
                 end
-                if distance<=5 then entrance=ramp.points[candidate.reverse and (#ramp.points-resume_index+1) or resume_index]+Vector3.new(0,root_height,0) end
+                if distance<=5 then
+                    entrance=ramp.points[candidate.reverse and (#ramp.points-resume_index+1) or resume_index]+Vector3.new(0,root_height,0)
+                else resume_index=1 end
             end
             navigation_status="Approaching ramp"
             navigation_detail=ramp.part:GetFullName()
