@@ -15,6 +15,7 @@ local function report(stage,message,failed)
     end
 end
 local function run()
+    local ui_ok,ui_err=pcall(function()
     local player=game:GetService("Players").LocalPlayer
     if player then
         local pg=player:WaitForChild("PlayerGui",15)
@@ -50,6 +51,8 @@ local function run()
             close.Activated:Connect(function() panel=nil;screen:Destroy() end)
         end
     end
+    end)
+    if not ui_ok then warn("[ARIES] Startup panel unavailable: "..tostring(ui_err)) end
     report("Loader",BUILD)
     if not game:IsLoaded() then
         report("Waiting","Game loading")
@@ -62,7 +65,15 @@ local function run()
         if ok and type(body)=="string" and #body>0 and body:find("local PathfindingService",1,true) then
             return body
         end
-        return nil,ok and "Response was not the expected Lua source" or tostring(body)
+        local reason=ok and "Response was not the expected Lua source" or tostring(body)
+        local request_function=(syn and syn.request) or http_request or request
+        if type(request_function)=="function" then
+            local got,response=pcall(request_function,{Url=url,Method="GET",Headers={["Cache-Control"]="no-cache"}})
+            if got and type(response)=="table" and response.StatusCode==200 and type(response.Body)=="string"
+                and response.Body:find("local PathfindingService",1,true) then return response.Body end
+            if got and type(response)=="table" then reason="HTTP status: "..tostring(response.StatusCode) end
+        end
+        return nil,reason
     end
     local source
     for _,ref in ipairs({"navigation-rewrite","b1e47b06c7a1f9b06cefe9766126bea8266f1cbb"}) do
