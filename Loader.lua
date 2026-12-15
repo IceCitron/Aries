@@ -1,6 +1,6 @@
 -- Luau | Loader.lua | Roblox client | Native navigation test startup
-local BUILD = "nav-test-6"
-local EXPECTED = 'build="hybrid-navigation-6"'
+local BUILD = "nav-test-7"
+local EXPECTED = 'build="hybrid-navigation-7"'
 local BASE = "https://raw.githubusercontent.com/IceCitron/Aries/"
 local logs={}
 local panel
@@ -77,7 +77,7 @@ local function run()
         return nil,reason
     end
     local source
-    for _,ref in ipairs({"navigation-rewrite","0abefc1df1467f2709f5406144a446cc662caeb2"}) do
+    for _,ref in ipairs({"navigation-rewrite","108bc6a681ef4c8cda7035bcde1a5698a67c748b"}) do
         report("Download",ref)
         local err
         source,err=fetch(BASE..ref.."/Main.lua?build="..BUILD.."&t="..tostring(DateTime.now().UnixTimestampMillis))
