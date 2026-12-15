@@ -727,6 +727,11 @@ function route_cache.clear_walk(humanoid,root,point,params,max_length)
     return route_cache.walk_corridor(humanoid,start,point,params,height,max_length,true)
 end
 
+function route_cache.endpoint_ok(goal,destination)
+    local d=goal-destination
+    return d.X*d.X+d.Z*d.Z<=16 and math.abs(d.Y)<=4.5
+end
+
 local function follow_field_path(path,humanoid,root,destination,current,abort,arrival)
     if not navigation_active(current,humanoid) then return false end
     local waypoints=path:GetWaypoints()
@@ -745,6 +750,10 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
         -- Native waypoints commonly describe the ground, while MoveTo
         -- completion is checked against HumanoidRootPart height.
         goals[i]=floor and floor.Position+Vector3.new(0,height,0) or wp.Position
+    end
+    if not route_cache.endpoint_ok(goals[#goals],destination) then
+        session.diagnostics.record("path","short_endpoint",{generation=current,endpoint=session.diagnostics.vec(goals[#goals]),destination=session.diagnostics.vec(destination)})
+        return false,goals[#goals]
     end
     local blocked_index=nil
     local index=1
@@ -812,7 +821,7 @@ local function follow_field_path(path,humanoid,root,destination,current,abort,ar
             ramp_leg=ramp_leg or sloped
             if not supported then
                 session.diagnostics.record("path","unsupported_leg",{generation=current,index=index,reason=reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point)})
-                return finish(false)
+                return finish(false),root.Position
             end
         end
         if ramp_leg and not jumping and not through_radius then through_radius=1.9 end
@@ -1360,16 +1369,30 @@ local function stage_checkpoints(target,character,root)
 end
 
 local native_failures={generation=-1,entries={}}
+-- Keep lateral escapes, opposite approaches and other floors available.
+function route_cache.failed_approach(origin,point,current)
+    if native_failures.generation~=current then return false end
+    for _,area in ipairs(native_failures.areas or {}) do
+        local d=point-area.center
+        local from=origin-area.center
+        if os.clock()<area.expires and math.abs(d.Y)<=4.5 and math.abs(from.Y)<=6
+            and from.Magnitude<=55 and d.Magnitude<=30
+            and from:Dot(area.direction)<2 and d:Dot(area.direction)>2 then return true end
+    end
+    return false
+end
+
 local function stage_native(humanoid,root,point,current,wide,abort)
     if not navigation_active(current,humanoid) or (abort and abort()) then return false end
     if at_position(root,point,4) then return true end
     if native_failures.generation~=current then
-        native_failures={generation=current,entries={}}
+        native_failures={generation=current,entries={},areas={}}
     end
     local origin=root.Position
     local function key(p)
         return math.floor(p.X/3+.5)..":"..math.floor(p.Y/2+.5)..":"..math.floor(p.Z/3+.5)
     end
+    if route_cache.failed_approach(origin,point,current) then return false end
     local cache_key=key(origin)..">"..key(point)..":"..tostring(settings.jump_routes)..":"..tostring(wide==true)
     local failed_at=native_failures.entries[cache_key]
     if failed_at and os.clock()-failed_at<12 then return false end
@@ -1381,7 +1404,16 @@ local function stage_native(humanoid,root,point,current,wide,abort)
     if not navigation_active(current,humanoid) or (abort and abort()) then path:Destroy();return false end
     local reached=false
     if ok and path.Status==Enum.PathStatus.Success then
-        reached=follow_field_path(path,humanoid,root,point,current,abort)
+        local endpoint
+        reached,endpoint=follow_field_path(path,humanoid,root,point,current,abort)
+        if not reached and endpoint and native_failures.generation==current then
+            native_failures.entries[cache_key]=os.clock()
+            local d=point-endpoint
+            local flat=Vector3.new(d.X,0,d.Z)
+            if flat.Magnitude>2 and flat.Magnitude<=24 and math.abs(d.Y)<=4.5 then
+                table.insert(native_failures.areas,{center=endpoint,direction=flat.Unit,expires=os.clock()+15})
+            end
+        end
     elseif ok and path.Status==Enum.PathStatus.NoPath and native_failures.generation==current then
         native_failures.entries[cache_key]=os.clock()
     end
@@ -1404,12 +1436,16 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             and math.abs(q.Z)<=math.max(2,size.Z*.46)
             and math.abs(q.Y)<=math.max(7,size.Y/2+4)
     end
+    local last_test=root.Position
     for stage=1,9 do
         if not navigation_active(current,humanoid) then return false,"Cancelled" end
         if os.clock()>deadline then return false,"Stage time limit reached" end
         if inside() then return true,"Reached field through checkpoints" end
-        -- Re-test the actual destination from every intermediate landing.
-        for i=1,math.min(#points,math.abs(root.Position.Y-cf.Position.Y)>12 and 1 or 3) do
+        -- The direct pass ran before staging. Retry after meaningful movement.
+        local moved=root.Position-last_test
+        local retry=moved.Magnitude>=35 or math.abs(moved.Y)>=5
+        if retry then last_test=root.Position end
+        for i=1,retry and math.min(#points,math.abs(root.Position.Y-cf.Position.Y)>12 and 1 or 3) or 0 do
             if not navigation_active(current,humanoid) or os.clock()>deadline then break end
             navigation_status="Stage "..stage..": testing field route"
             if stage_native(humanoid,root,points[i],current,false,function() return os.clock()>=deadline end) and inside() then
@@ -1460,6 +1496,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
         for i=1,math.min(#ranked,5) do
             if not navigation_active(current,humanoid) or os.clock()>deadline then break end
             local cp=ranked[i].cp
+            if route_cache.failed_approach(root.Position,cp.p,current) then continue end
             navigation_status="Stage "..stage..": "..cp.name
             navigation_detail="Testing checkpoint "..i.."/"..math.min(#ranked,5).." | "..math.floor((root.Position-cp.p).Magnitude).." studs"
             local before=root.Position
@@ -1472,7 +1509,7 @@ local function navigate_stages(humanoid,root,target,points,cf,size,current)
             humanoid:MoveTo(root.Position)
             visited[cp.key]=true
             if distance(before)-distance(root.Position)>12 then advanced=true;break end
-            if (root.Position-cp.p).Magnitude<=115 then table.insert(fallback,cp) end
+            if not route_cache.failed_approach(root.Position,cp.p,current) and (root.Position-cp.p).Magnitude<=115 then table.insert(fallback,cp) end
         end
         if not advanced then
             for i=1,math.min(#fallback,2) do
@@ -1502,10 +1539,12 @@ local function discover_ramps(humanoid,root,current)
         and os.clock()-(ramp_cache.time or 0)<15 and (origin-ramp_cache.origin).Magnitude<180 then return ramp_cache.ramps end
     local ramps={}
     local params=ground_params(humanoid.Parent,root)
-    for index,part in ipairs(workspace:GetDescendants()) do
-        if index%180==0 then
-            if not navigation_active(current,humanoid) then return ramps end
+    local slice=os.clock()
+    for _,part in ipairs(workspace:GetDescendants()) do
+        if os.clock()-slice>=.004 then
             task.wait()
+            if not navigation_active(current,humanoid) then return ramps end
+            slice=os.clock()
         end
         if part:IsA("BasePart") and part.CanCollide
             and math.max(part.Size.X,part.Size.Z)>=8 and (part.Position-origin).Magnitude<700 then
@@ -1597,8 +1636,15 @@ local function climb_ramps(humanoid,root,cf,current,bidirectional,visited)
                     end
                     local already_on=live_floor and live_floor.Instance==ramp.part
                     if useful and (already_on or (math.abs(d.Y)<=15 and d.Magnitude<230)) then
+                        local bonus=0
+                        if cf.Position.Y-root.Position.Y>12 and not reverse and elevation_gain>1.5 then
+                            bonus=math.min(24,elevation_gain*1.5)
+                            if not already_on and d.Magnitude<=32 and route_cache.clear_walk(humanoid,root,start,params,32) then
+                                bonus+=20
+                            end
+                        end
                         table.insert(candidates,{ramp=ramp,entry=entry,reverse=reverse,
-                            score=(already_on and -100 or d.Magnitude)+(finish-cf.Position).Magnitude*.30-elevation_gain*.65})
+                            score=(already_on and -100 or d.Magnitude)+(finish-cf.Position).Magnitude*.30-elevation_gain*.65-bonus})
                     end
                 end
                 consider(ramp.low,ramp.high,false)
@@ -1809,6 +1855,7 @@ function route_cache.plan(humanoid,root,points,current,limit,failed,cached)
             cost+=(point-previous).Magnitude
             previous=point
         end
+        if not route_cache.endpoint_ok(previous,destination) then return nil end
         -- Include the final connection so all costs are comparable to
         -- the same straight-line lower bound, including cached paths.
         return cost+(destination-previous).Magnitude
@@ -1942,9 +1989,17 @@ local function navigate(target_override,label_override)
             local function refresh()
                 points,cf,size=field_destinations(target,character,root,is_rose)
             end
+            local last_pass
             local function native_pass(limit)
                 if not active() then return false end
                 if done("Already inside destination") then return true end
+                if last_pass then
+                    local shift=root.Position-last_pass
+                    if shift.Magnitude<4 then return false end
+                    -- Entrances unreachable from below may work after a climb.
+                    if shift.Magnitude>=20 or math.abs(shift.Y)>=4 then failed={} end
+                end
+                last_pass=root.Position
                 refresh()
                 -- Cached and direct routes compete on distance with newly
                 -- calculated native paths rather than automatically winning.
