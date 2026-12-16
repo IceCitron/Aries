@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-remote-12",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-handoff-13",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.9",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.10",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1381,8 +1381,8 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     return false,last_reason
 end
 
--- Red Cannon assistance uses a single ToyEvent activation after approach.
--- Server-side unlock and eligibility requirements remain in force.
+-- Red Cannon assistance approaches the platform and awaits normal activation.
+-- Do not consume a toy cooldown with an incomplete activation request.
 local cannon_fields={["Mountain Top Field"]=true,["Coconut Field"]=true,["Pepper Patch"]=true}
 local function find_red_cannon()
     local toys=workspace:FindFirstChild("Toys")
@@ -1554,74 +1554,46 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         pad=pad and pad:GetFullName() or nil,pad_size=pad and session.diagnostics.vec(pad.Size) or nil,
         distance=(origin-anchor()).Magnitude,floor=floor and floor.Instance:GetFullName() or nil,
         floor_position=floor and session.diagnostics.vec(floor.Position) or nil})
-    -- Request the toy's normal server action exactly once, only at its
-    -- activation point. The server remains responsible for eligibility.
-    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-    local remote=events and events:FindFirstChild("ToyEvent")
-    if not remote or not remote:IsA("RemoteEvent") then
-        session.diagnostics.record("cannon","activation_failed",{reason="ToyEvent unavailable"})
-        return result(false,"Red Cannon ToyEvent unavailable")
-    end
+    -- Until the original toy handler is available, the ordinary game
+    -- interaction is the only verified way to initiate a complete launch.
     if not active() or not centered() then return result(false,"Cancelled or left platform") end
-    navigation_status="Activating Red Cannon"
-    navigation_detail="Waiting for server launch"
-    -- Listen only to replies on the existing toy event during this request;
-    -- a reply is diagnostic evidence, not proof of server acceptance.
-    local replies=0
-    local reply_connection=remote.OnClientEvent:Connect(function(...)
-        replies+=1
-        local args=table.pack(...)
-        local types={}
-        for i=1,math.min(args.n,8) do types[i]=typeof(args[i]) end
-        session.diagnostics.record("cannon","remote_reply",{count=args.n,types=types})
+    local manual_start=os.clock()
+    local deadline=math.min(manual_start+25,route_cache.deadline or math.huge)
+    main.Visible=false
+    navigation_status="Waiting for manual Red Cannon activation"
+    navigation_detail="Press the game's Fire the Red Cannon button"
+    session.diagnostics.record("cannon","manual_handoff",{position=session.diagnostics.vec(root.Position),
+        timeout_s=math.max(0,deadline-manual_start)})
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification",{
+            Title="Aries",Text="At Red Cannon. Use the game's normal Fire button. Aries resumes after landing.",
+            Duration=8
+        })
     end)
-    local requested_at=os.clock()
-    local sent,err=pcall(function() remote:FireServer("Red Cannon") end)
-    session.diagnostics.record("cannon","remote_request",{remote=remote:GetFullName(),toy="Red Cannon",sent=sent,
-        error=not sent and tostring(err):sub(1,160) or nil})
-    if not sent then
-        reply_connection:Disconnect()
-        return result(false,"ToyEvent request failed: "..tostring(err):sub(1,120))
-    end
-    -- The previous six-second window ended before a later observed flight.
-    -- Keep observing the original request; never resend during this window.
-    local deadline=math.min(requested_at+15,route_cache.deadline or math.huge)
-    local peak_rise,peak_speed,peak_up,peak_travel=0,0,0,0
     local launched=false
-    local launch_delay
-    local delayed_logged=false
+    local peak_rise,peak_up,peak_speed=0,0,0
     while active() and os.clock()<deadline do
         local delta=root.Position-origin
         local velocity=root.AssemblyLinearVelocity
         local air=humanoid.FloorMaterial==Enum.Material.Air
         peak_rise=math.max(peak_rise,delta.Y)
-        peak_speed=math.max(peak_speed,velocity.Magnitude)
         peak_up=math.max(peak_up,velocity.Y)
-        peak_travel=math.max(peak_travel,delta.Magnitude)
-        local elapsed=os.clock()-requested_at
+        peak_speed=math.max(peak_speed,velocity.Magnitude)
         if air and (delta.Y>10 or (delta.Y>4 and peak_up>45)) then
-            launched=true;launch_delay=elapsed;break
+            launched=true;break
         end
-        if elapsed>=6 and not delayed_logged then
-            delayed_logged=true
-            session.diagnostics.record("cannon","awaiting_delayed_launch",{elapsed_ms=math.round(elapsed*1000),position=session.diagnostics.vec(root.Position),replies=replies})
+        if not air and (Vector2.new(delta.X,delta.Z).Magnitude>14 or math.abs(delta.Y)>8) then
+            return result(false,"Left cannon activation area")
         end
-        if delayed_logged then navigation_detail=string.format("Waiting for launch | %.1f/15s",elapsed) end
+        navigation_detail=string.format("Use normal Fire button | %.0fs remaining",math.max(0,deadline-os.clock()))
         RunService.Heartbeat:Wait()
     end
-    reply_connection:Disconnect()
-    session.diagnostics.record("cannon","launch_observation",{launched=launched,replies=replies,
-        elapsed_ms=math.round((os.clock()-requested_at)*1000),
-        launch_delay_ms=launch_delay and math.round(launch_delay*1000) or nil,
-        peak_rise=peak_rise,peak_speed=peak_speed,peak_up=peak_up,peak_travel=peak_travel,
-        position=session.diagnostics.vec(root.Position),floor=tostring(humanoid.FloorMaterial)})
+    session.diagnostics.record("cannon","manual_observation",{launched=launched,
+        elapsed_ms=math.round((os.clock()-manual_start)*1000),peak_rise=peak_rise,
+        peak_up=peak_up,peak_speed=peak_speed})
     if not active() then return result(false,"Cancelled") end
-    if not launched then
-        local detail=string.format("No launch | replies %d | rise %.1f | up %.1f",replies,peak_rise,peak_up)
-        session.diagnostics.record("cannon","activation_failed",{reason=detail})
-        return result(false,detail)
-    end
-    session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position),delay_ms=math.round(launch_delay*1000)})
+    if not launched then return result(false,"Manual cannon activation timed out; no toy request sent") end
+    session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position),method="manual"})
     navigation_status="Red Cannon flight"
     navigation_detail="Waiting for landing"
     local groundSince
@@ -5936,11 +5908,11 @@ end
 toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
 toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
 toggle(farming,"Ledge drops","drop_routes")
-toggle(farming,"Red Cannon","cannon_routes")
+toggle(farming,"Red Cannon (manual launch)","cannon_routes")
 do
     local test=make("TextButton",farming,{
         Size=UDim2.new(1,-6,0,42),BackgroundColor3=colors.accent,TextColor3=colors.background,
-        Text="Test Red Cannon",Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0
+        Text="Test Red Cannon (manual launch)",Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0
     })
     rounded(test,9)
     test.Activated:Connect(function()
