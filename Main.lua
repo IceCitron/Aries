@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-hive-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="strawberry-hive-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1232,7 +1232,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     end
     local last_reason="No connected route"
     local function remember(route)
-        if dropShortcut=="roseExit" then return true,"Rose exit landed" end
+        if dropShortcut=="hiveExit" then return true,"Hive shortcut landed" end
         if zone and route.complete and humanoid.FloorMaterial~=Enum.Material.Air then
             route_cache.trails[zone]={route=route,group=root.CollisionGroup,jump=settings.drop_routes}
         end
@@ -1249,9 +1249,9 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
         else
             passes=far and {{8,2200,4.5},{4,6500,12}} or {{5,1600,3.5},{3.5,4800,9}}
         end
-        -- Trace the Rose exit independently of the terrain grid. Try progressively
+        -- Trace the field exit independently of the terrain grid. Try progressively
         -- farther landing points when the first sample is right on the lip.
-        if dropShortcut=="rose" or dropShortcut=="roseExit" then
+        if dropShortcut=="rose" or dropShortcut=="hiveExit" then
             local pos=floor.Position
             local direct={resolution=4}
             local dropped=false
@@ -1268,14 +1268,14 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                         nextFloor=drop_floor(pos,candidate.X,candidate.Z)
                         if nextFloor then break end
                     end
-                    if not nextFloor then return false,"Rose crossing blocked" end
+                    if not nextFloor then return false,"Field crossing blocked" end
                     drop=true
                     dropped=true
                 end
                 table.insert(direct,{p=nextFloor,drop=drop,edge=world_key(pos)..">"..world_key(nextFloor)})
                 pos=nextFloor
                 -- On hive returns the landing ends this leg. Plan the rest from there.
-                if drop and dropShortcut=="roseExit" then
+                if drop and dropShortcut=="hiveExit" then
                     center=pos+Vector3.new(0,root_height,0)
                     break
                 end
@@ -2703,29 +2703,39 @@ do
         settle()
         if not active() then return end
         if (returning or name=="Sunflower Field") and settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
-            local rose=selected_field_target(root,"Rose Field")
-            if rose then
-                local cf,size=zone_bounds(rose)
+            local function within(field)
+                local zone=selected_field_target(root,field)
+                if not zone then return false end
+                local cf,size=zone_bounds(zone)
                 local p=size and cf:PointToObjectSpace(root.Position)
-                if p and math.abs(p.X)<=size.X*.5+3 and math.abs(p.Z)<=size.Z*.5+3 and math.abs(p.Y)<=size.Y*.5+7 then
-                    local sunflower=target
-                    if returning then sunflower=selected_field_target(root,"Sunflower Field") end
+                return p and math.abs(p.X)<=size.X*.5+3 and math.abs(p.Z)<=size.Z*.5+3
+                    and math.abs(p.Y)<=size.Y*.5+7
+            end
+            local aim,event
+            if within("Rose Field") then
+                event="rose_drop"
+                if returning then
+                    local sunflower=selected_field_target(root,"Sunflower Field")
                     if sunflower then
-                        local aim=fixed
-                        if returning then
-                            local rawSun=center(sunflower)
-                            local ground=surface_at(rawSun,params)
-                            aim=Vector3.new(rawSun.X,(ground and ground.Position.Y or rawSun.Y)+3,rawSun.Z)
-                        end
-                        -- A partial exit must never be cached as a complete field or hive trail.
-                        local ok,why=approach_field(humanoid,root,CFrame.new(aim),Vector3.new(4,1,4),
-                            current,5,returning and {} or target,true,nil,nil,nil,nil,returning and "roseExit" or "rose")
-                        session.diagnostics.record("navigation","rose_drop",{ok=ok,reason=why,hive=returning==true})
-                        if not active() then return end
-                        settle()
-                        if not active() then return end
+                        local rawSun=center(sunflower)
+                        local ground=surface_at(rawSun,params)
+                        aim=Vector3.new(rawSun.X,(ground and ground.Position.Y or rawSun.Y)+3,rawSun.Z)
                     end
+                else
+                    aim=fixed
                 end
+            elseif returning and within("Strawberry Field") then
+                -- Trace the downhill line toward the owned pad, stopping at the first landing.
+                aim,event=fixed,"strawberry_drop"
+            end
+            if aim then
+                -- A partial exit must never be cached as a complete field or hive trail.
+                local ok,why=approach_field(humanoid,root,CFrame.new(aim),Vector3.new(4,1,4),
+                    current,5,returning and {} or target,true,nil,nil,nil,nil,returning and "hiveExit" or "rose")
+                session.diagnostics.record("navigation",event,{ok=ok,reason=why,hive=returning==true})
+                if not active() then return end
+                settle()
+                if not active() then return end
             end
         end
         local reason
