@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-7",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-8",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1527,7 +1527,8 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         end
     end
     if not active() then return result(false,"Cancelled") end
-    local function tap_visible_button()
+    local firstButton
+    local function tap_visible_button(mouse)
         local chosen
         for _,label in ipairs(pg:GetDescendants()) do
             if not (label:IsA("TextButton") or label:IsA("TextLabel")) or label:IsDescendantOf(gui) then continue end
@@ -1581,10 +1582,31 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         if not pos then return false,"covered" end
         if not active() or not close() or airborne() then return false,"left platform" end
         local vim=game:GetService("VirtualInputManager")
-        vim:SendTouchEvent(3,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
-        task.wait(.08)
-        vim:SendTouchEvent(3,Enum.UserInputState.End.Value,pos.X,pos.Y)
-        return true,"tap sent"
+        if mouse and chosen~=firstButton then return false,"button changed" end
+        firstButton=chosen
+        local activated=false
+        local connection=chosen.Activated:Connect(function() activated=true end)
+        local sent,err=pcall(function()
+            if mouse then
+                vim:SendMouseButtonEvent(pos.X,pos.Y,0,true,game,0)
+                task.wait(.08)
+                vim:SendMouseButtonEvent(pos.X,pos.Y,0,false,game,0)
+            else
+                vim:SendTouchEvent(3,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
+                task.wait(.12)
+                vim:SendTouchEvent(3,Enum.UserInputState.End.Value,pos.X,pos.Y)
+            end
+        end)
+        local untilTime=os.clock()+.8
+        while active() and not activated and not airborne() and os.clock()<untilTime do task.wait(.05) end
+        connection:Disconnect()
+        session.diagnostics.record("cannon","input_result",{method=mouse and "mouse" or "touch",
+            sent=sent,activated=activated,x=pos.X,y=pos.Y,error=not sent and tostring(err):sub(1,120) or nil})
+        if activated or airborne() then return true,"button activated" end
+        if not mouse and active() and close() and humanoid.FloorMaterial~=Enum.Material.Air then
+            return tap_visible_button(true)
+        end
+        return true,sent and "no button response" or "input unavailable"
     end
     local scanAt=os.clock()+(held and 1 or 0)
     local deadline=scanAt+3
