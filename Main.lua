@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-path-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-drops-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -943,7 +943,7 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition)
+local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition,hiveShortcut)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
@@ -989,15 +989,16 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
         return result
     end
     -- A drop is a one-way edge. Sweep to the lip and down to solid ground.
+    local dropLimit=hiveShortcut and 40 or 18
     local function drop_floor(from,x,z)
         if not zone or not settings.drop_routes or center.Y>=from.Y+root_height-2 then return nil end
         local delta=Vector3.new(x-from.X,0,z-from.Z)
         if delta.Magnitude<2 or delta.Magnitude>10 then return nil end
-        local hit=workspace:Raycast(Vector3.new(x,from.Y+1,z),Vector3.new(0,-19,0),params)
+        local hit=workspace:Raycast(Vector3.new(x,from.Y+1,z),Vector3.new(0,-(dropLimit+1),0),params)
         if not hit or hit.Normal.Y<.8 or decorative_surface(hit.Instance) then return nil end
         local to=hit.Position
         local fall=from.Y-to.Y
-        if fall<2.5 or fall>18 or to.Y+root_height<center.Y-3 then return nil end
+        if fall<2.5 or fall>dropLimit or to.Y+root_height<center.Y-3 then return nil end
         local side=Vector3.new(-delta.Z,0,delta.X).Unit
         if not route_cache.side_support(hit,side,params,1.3,1)
             or not route_cache.side_support(hit,delta.Unit,params,1.3,1) then return nil end
@@ -1263,7 +1264,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             end
         end
         if localLeg then
-            passes={{6,450,1.8},{3.5,550,1.4}}
+            passes=hiveShortcut and {{6,450,1.8},{4.5,550,1.4}} or {{6,450,1.8},{3.5,550,1.4}}
         elseif zone then
             passes=far and {{7,3600,6},{4,6500,10}} or {{5,1800,3},{3,3600,6}}
         end
@@ -2407,12 +2408,12 @@ do
                     if done[b] or visited[b] or b==start or (denied[a] and denied[a][b]) then continue end
                     local delta=b.p-a.p
                     local climb=a.other==b
-                    local descent=not returning and settings.drop_routes and delta.Y< -7 and delta.Y>=-18 and delta.Magnitude<=125
+                    local descent=settings.drop_routes and delta.Y< -7 and delta.Y>=-18 and delta.Magnitude<=125
                         and b.p.Y>=goal.Y-3
                     if not climb and ((math.abs(delta.Y)>7 and not descent) or delta.Magnitude>210) then continue end
                     local saved=links[link_id(a,b)]
                     local weight=delta.Magnitude+(climb and 1 or descent and 10 or 8+math.abs(delta.Y)*2)
-                    if returning and a.reverse and not climb and not (denied[a] and denied[a][a.other]) then
+                    if returning and a.reverse and not climb and not descent and not (denied[a] and denied[a][a.other]) then
                         weight+=100
                     end
                     local trail=saved and route_cache.trails[saved]
@@ -2689,19 +2690,27 @@ do
             if not active() then if edge then edge.path:Destroy() end;return end
             -- Compare a short terrain crossing against a long native detour.
             local delta=fixed-root.Position
-            if edge and settings.drop_routes and delta.Magnitude<=160 and delta.Y< -2
-                and delta.Y>=-18 and delta.Y<=6 then
+            -- Compare the entire descent before committing to a ramp. The
+            -- height limit applies to each checked landing, not the whole trip.
+            local compare=returning or (edge and delta.Magnitude<=160 and delta.Y>=-18)
+            if compare and settings.drop_routes and delta.Y< -2 and active() and landed() then
                 local length,prev=0,root.Position
-                for _,wp in ipairs(edge.points) do
-                    length+=(wp.Position-prev).Magnitude
-                    prev=wp.Position
+                if edge then
+                    for _,wp in ipairs(edge.points) do
+                        length+=(wp.Position-prev).Magnitude
+                        prev=wp.Position
+                    end
                 end
-                if length>delta.Magnitude*1.2+6 then
+                local threshold=returning and delta.Magnitude+4 or delta.Magnitude*1.2+6
+                if not edge or length>threshold then
                     local origin=root.Position
                     local crossed=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),
-                        current,15,target,true,nil,length-3)
-                    if not active() then edge.path:Destroy();return end
-                    if crossed or (root.Position-origin).Magnitude>3 then edge.path:Destroy();edge=nil end
+                        current,15,target,true,nil,edge and length-3 or nil,nil,nil,returning)
+                    if edge and (not active() or crossed or (root.Position-origin).Magnitude>3) then
+                        edge.path:Destroy()
+                        edge=nil
+                    end
+                    if not active() then return end
                 end
             end
             for attempt=1,3 do
