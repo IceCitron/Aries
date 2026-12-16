@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-3",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-4",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1527,10 +1527,54 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         end
     end
     if not active() then return result(false,"Cancelled") end
+    local function tap_visible_button()
+        local chosen
+        for _,label in ipairs(pg:GetDescendants()) do
+            if not (label:IsA("TextButton") or label:IsA("TextLabel")) or label:IsDescendantOf(gui) then continue end
+            local text=normalize_name(label.ContentText or label.Text)
+            if text~="useredcannon" and text~="usetheredcannon" and text~="fireredcannon"
+                and text~="launchredcannon" and text~="activateredcannon" and text~="redcannon" then continue end
+            local button=label:IsA("TextButton") and label or label:FindFirstAncestorWhichIsA("GuiButton")
+            if not button or not button.Active or not button.Interactable then continue end
+            local node=label
+            while node and node~=pg do
+                if (node:IsA("GuiObject") and not node.Visible) or (node:IsA("ScreenGui") and not node.Enabled) then break end
+                node=node.Parent
+            end
+            if node~=pg or button.AbsoluteSize.X<8 or button.AbsoluteSize.Y<8 then continue end
+            if chosen and chosen~=button then return false,"ambiguous" end
+            chosen=button
+        end
+        if not chosen then return false,"no visible button" end
+        local pos=chosen.AbsolutePosition+chosen.AbsoluteSize*.5
+        local top=pg:GetGuiObjectsAtPosition(pos.X,pos.Y)[1]
+        if not top or (top~=chosen and not top:IsDescendantOf(chosen)) then return false,"covered" end
+        if not active() or not close() or airborne() then return false,"left platform" end
+        local vim=game:GetService("VirtualInputManager")
+        vim:SendTouchEvent(3,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
+        task.wait(.08)
+        vim:SendTouchEvent(3,Enum.UserInputState.End.Value,pos.X,pos.Y)
+        return true,"tap sent"
+    end
     local deadline=os.clock()+12
-    local notifyAt=os.clock()+(held and 1 or 0)
+    local scanAt=os.clock()+(held and 1 or 0)
+    local notifyAt=scanAt+3
+    local detail="waiting"
     while active() and not airborne() and os.clock()<deadline do
+        if os.clock()>=scanAt and os.clock()<notifyAt then
+            local ok,tapped,reason=pcall(tap_visible_button)
+            detail=ok and reason or "touch unavailable"
+            scanAt=ok and not tapped and os.clock()+.25 or math.huge
+            if tapped and ok then
+                navigation_status="Red Cannon tapped"
+                notifyAt=os.clock()+2
+                session.diagnostics.record("cannon","button_tap",{result=detail})
+            end
+            if not active() or airborne() then break end
+        end
         if os.clock()>=notifyAt then
+            scanAt=math.huge
+            session.diagnostics.record("cannon","manual_fallback",{reason=detail})
             notifyAt=math.huge
             navigation_status="Tap the in-game Red Cannon button"
             pcall(function()
