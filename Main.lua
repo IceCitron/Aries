@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="downhill-fields-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="ledge-jumps-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],drop_routes=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +158,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"drop_routes","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -2702,6 +2702,62 @@ do
         end
         settle()
         if not active() then return end
+        -- Try one ordinary jump on the line to a higher field. Keep the existing
+        -- walking planner available from the actual position after the attempt.
+        local function try_ledge()
+            local gravity=workspace.Gravity
+            if gravity<=0 then return end
+            local height=humanoid.JumpHeight
+            if humanoid.UseJumpPower then height=humanoid.JumpPower^2/(2*gravity) end
+            if not height or height<3 then return end
+            local start=root.Position
+            local base=workspace:Raycast(start,Vector3.new(0,-8,0),params)
+            if not base then return end
+            local offset=fixed-start
+            local flat=Vector3.new(offset.X,0,offset.Z)
+            if flat.Magnitude<5 then return end
+            local dir=flat.Unit
+            local up=Vector3.new(0,1,0)
+            local wall=workspace:Raycast(base.Position+up*2,dir*math.min(flat.Magnitude-2,150),params)
+            if not wall or math.abs(wall.Normal.Y)>.25 or decorative_surface(wall.Instance) then return end
+            local toe=wall.Position-up*2
+            local launch=toe-dir*2.4
+            local lift=start.Y-base.Position.Y
+            local function landing()
+                local hit=workspace:Raycast(toe+dir*3+up*(height+1),up*(-height),params)
+                if not hit or hit.Normal.Y<.85 or decorative_surface(hit.Instance) then return end
+                local rise=hit.Position.Y-toe.Y
+                if rise<2 or rise>height-.5 or hit.Position.Y+lift>fixed.Y+3 then return end
+                local side=Vector3.new(-dir.Z,0,dir.X)
+                if not route_cache.side_support(hit,side,params,1.4,.7)
+                    or not route_cache.side_support(hit,dir,params,1.4,.7) then return end
+                local body=Vector3.new(2.4,4.6,2.4)
+                local origin=launch+up*2.6
+                if workspace:Blockcast(CFrame.new(origin),body,up*height,params)
+                    or workspace:Blockcast(CFrame.new(origin+up*height),body,dir*5.4,params)
+                    or workspace:Blockcast(CFrame.new(origin+up*height+dir*5.4),body,up*(rise-height),params) then return end
+                return hit.Position+up*lift
+            end
+            if not landing() then return end
+            local approach=launch+up*lift
+            if not route_cache.clear_walk(humanoid,root,approach,params,155) then return end
+            navigation_status="Approaching ledge to "..name
+            if not walk_segment(humanoid,root,approach,current,flat.Magnitude/math.max(1,humanoid.WalkSpeed)+3,
+                function() return not active() or not settings.ledge_jumps end,1,1,true) then return end
+            if not active() or not settings.ledge_jumps or not landed() then return end
+            local goalPoint=landing()
+            if not goalPoint then return end
+            navigation_status="Jumping to "..name
+            humanoid.Jump=true
+            local ok=walk_segment(humanoid,root,goalPoint,current,2.5,function() return not active() end,1,1.5,false)
+            if not active() then return end
+            settle()
+            session.diagnostics.record("navigation","ledge_jump",{field=name,ok=ok and landed() and at_position(root,goalPoint,2)})
+        end
+        if settings.ledge_jumps and not returning and landed() and fixed.Y>root.Position.Y+2 then
+            try_ledge()
+            if not active() then return end
+        end
         if settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
             local function within(field)
                 local zone=selected_field_target(root,field)
@@ -6152,6 +6208,7 @@ end
 toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
 toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
 toggle(farming,"Ledge drops","drop_routes")
+toggle(farming,"Ledge jumps","ledge_jumps")
 toggle(farming,"Red Cannon","cannon_routes")
 do
     local test=make("TextButton",farming,{
