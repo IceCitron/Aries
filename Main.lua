@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-drops-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-drops-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -943,7 +943,7 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition,hiveShortcut)
+local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition,dropShortcut)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
@@ -989,7 +989,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
         return result
     end
     -- A drop is a one-way edge. Sweep to the lip and down to solid ground.
-    local dropLimit=hiveShortcut and 40 or 18
+    local dropLimit=dropShortcut and 40 or 18
     local function drop_floor(from,x,z)
         if not zone or not settings.drop_routes or center.Y>=from.Y+root_height-2 then return nil end
         local delta=Vector3.new(x-from.X,0,z-from.Z)
@@ -1264,7 +1264,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             end
         end
         if localLeg then
-            passes=hiveShortcut and {{6,450,1.8},{4.5,550,1.4}} or {{6,450,1.8},{3.5,550,1.4}}
+            passes=dropShortcut and {{6,450,1.8},{4.5,550,1.4}} or {{6,450,1.8},{3.5,550,1.4}}
         elseif zone then
             passes=far and {{7,3600,6},{4,6500,10}} or {{5,1800,3},{3,3600,6}}
         end
@@ -2692,8 +2692,7 @@ do
             local delta=fixed-root.Position
             -- Compare the entire descent before committing to a ramp. The
             -- height limit applies to each checked landing, not the whole trip.
-            local compare=returning or (edge and delta.Magnitude<=160 and delta.Y>=-18)
-            if compare and settings.drop_routes and delta.Y< -2 and active() and landed() then
+            if settings.drop_routes and delta.Y< -2 and active() and landed() then
                 local length,prev=0,root.Position
                 if edge then
                     for _,wp in ipairs(edge.points) do
@@ -2701,11 +2700,11 @@ do
                         prev=wp.Position
                     end
                 end
-                local threshold=returning and delta.Magnitude+4 or delta.Magnitude*1.2+6
+                local threshold=delta.Magnitude+4
                 if not edge or length>threshold then
                     local origin=root.Position
                     local crossed=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),
-                        current,15,target,true,nil,edge and length-3 or nil,nil,nil,returning)
+                        current,15,target,true,nil,edge and length-3 or nil,nil,nil,true)
                     if edge and (not active() or crossed or (root.Position-origin).Magnitude>3) then
                         edge.path:Destroy()
                         edge=nil
