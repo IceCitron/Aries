@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="all-fields-hive-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="downhill-fields-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1232,7 +1232,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     end
     local last_reason="No connected route"
     local function remember(route)
-        if dropShortcut=="hiveExit" then return true,"Hive shortcut landed" end
+        if dropShortcut=="ledgeExit" then return true,"Ledge shortcut landed" end
         if zone and route.complete and humanoid.FloorMaterial~=Enum.Material.Air then
             route_cache.trails[zone]={route=route,group=root.CollisionGroup,jump=settings.drop_routes}
         end
@@ -1251,7 +1251,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
         end
         -- Trace the field exit independently of the terrain grid. Try progressively
         -- farther landing points when the first sample is right on the lip.
-        if dropShortcut=="rose" or dropShortcut=="hiveExit" then
+        if dropShortcut=="rose" or dropShortcut=="ledgeExit" then
             local pos=floor.Position
             local direct={resolution=4}
             local dropped=false
@@ -1274,8 +1274,8 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                 end
                 table.insert(direct,{p=nextFloor,drop=drop,edge=world_key(pos)..">"..world_key(nextFloor)})
                 pos=nextFloor
-                -- On hive returns the landing ends this leg. Plan the rest from there.
-                if drop and dropShortcut=="hiveExit" then
+                -- For direct exits the landing ends this leg. Plan the rest from there.
+                if drop and dropShortcut=="ledgeExit" then
                     center=pos+Vector3.new(0,root_height,0)
                     break
                 end
@@ -2702,7 +2702,7 @@ do
         end
         settle()
         if not active() then return end
-        if (returning or name=="Sunflower Field") and settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
+        if settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
             local function within(field)
                 local zone=selected_field_target(root,field)
                 if not zone then return false end
@@ -2712,7 +2712,7 @@ do
                     and math.abs(p.Y)<=size.Y*.5+7
             end
             local aim,event
-            if within("Rose Field") then
+            if (returning or name=="Sunflower Field") and within("Rose Field") then
                 event="rose_drop"
                 if returning then
                     local sunflower=selected_field_target(root,"Sunflower Field")
@@ -2724,15 +2724,15 @@ do
                 else
                     aim=fixed
                 end
-            elseif returning then
-                -- Use the live position so a field change or a start just outside
-                -- a zone cannot disable the downhill exit toward the owned pad.
-                aim,event=fixed,"hive_drop"
+            else
+                aim,event=fixed,returning and "hive_drop" or "field_drop"
             end
             if aim then
-                -- A partial exit must never be cached as a complete field or hive trail.
+                -- Only the dedicated Rose to Sunflower route traces the entire trip.
+                -- Other exits replan from the first landing without caching a partial trail.
+                local fullCrossing=not returning and event=="rose_drop"
                 local ok,why=approach_field(humanoid,root,CFrame.new(aim),Vector3.new(4,1,4),
-                    current,5,returning and {} or target,true,nil,nil,nil,nil,returning and "hiveExit" or "rose")
+                    current,5,fullCrossing and target or {},true,nil,nil,nil,nil,fullCrossing and "rose" or "ledgeExit")
                 session.diagnostics.record("navigation",event,{ok=ok,reason=why,hive=returning==true})
                 if not active() then return end
                 settle()
