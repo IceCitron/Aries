@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-remote-9",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-remote-10",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1512,10 +1512,25 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     if not active() then return result(false,"Cancelled") end
     if not close() then return result(false,"Cannot reach Red Cannon activation point") end
     humanoid:MoveTo(root.Position)
-    local origin=root.Position
-    local function airborne()
-        return root.Position.Y-origin.Y>10 and humanoid.FloorMaterial==Enum.Material.Air
+    -- Avoid sending during the last walking step or while falling.
+    local settle=os.clock()+1.25
+    while active() and close() and os.clock()<settle do
+        local v=root.AssemblyLinearVelocity
+        if humanoid.FloorMaterial~=Enum.Material.Air and Vector2.new(v.X,v.Z).Magnitude<2
+            and math.abs(v.Y)<3 then break end
+        task.wait(.05)
     end
+    if not active() or not close() or humanoid.FloorMaterial==Enum.Material.Air then
+        return result(false,"Not grounded at cannon activation point")
+    end
+    local origin=root.Position
+    local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
+    session.diagnostics.record("cannon","activation_position",{toy_path=cannon:GetFullName(),
+        root=session.diagnostics.vec(origin),anchor=session.diagnostics.vec(anchor()),
+        standing=standing and session.diagnostics.vec(standing) or nil,
+        pad=pad and pad:GetFullName() or nil,pad_size=pad and session.diagnostics.vec(pad.Size) or nil,
+        distance=(origin-anchor()).Magnitude,floor=floor and floor.Instance:GetFullName() or nil,
+        floor_position=floor and session.diagnostics.vec(floor.Position) or nil})
     -- Request the toy's normal server action exactly once, only at its
     -- activation point. The server remains responsible for eligibility.
     local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
@@ -1527,16 +1542,48 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     if not active() or not close() then return result(false,"Cancelled or left platform") end
     navigation_status="Activating Red Cannon"
     navigation_detail="Waiting for server launch"
+    -- Listen only to replies on the existing toy event during this request;
+    -- a reply is diagnostic evidence, not proof of server acceptance.
+    local replies=0
+    local reply_connection=remote.OnClientEvent:Connect(function(...)
+        replies+=1
+        local args=table.pack(...)
+        local types={}
+        for i=1,math.min(args.n,8) do types[i]=typeof(args[i]) end
+        session.diagnostics.record("cannon","remote_reply",{count=args.n,types=types})
+    end)
     local sent,err=pcall(function() remote:FireServer("Red Cannon") end)
-    session.diagnostics.record("cannon","remote_request",{remote=remote.Name,toy="Red Cannon",sent=sent,
+    session.diagnostics.record("cannon","remote_request",{remote=remote:GetFullName(),toy="Red Cannon",sent=sent,
         error=not sent and tostring(err):sub(1,160) or nil})
-    if not sent then return result(false,"ToyEvent request failed: "..tostring(err):sub(1,120)) end
-    local deadline=os.clock()+4
-    while active() and not airborne() and os.clock()<deadline do task.wait(.05) end
+    if not sent then
+        reply_connection:Disconnect()
+        return result(false,"ToyEvent request failed: "..tostring(err):sub(1,120))
+    end
+    local deadline=os.clock()+6
+    local peak_rise,peak_speed,peak_up,peak_travel=0,0,0,0
+    local launched=false
+    while active() and os.clock()<deadline do
+        local delta=root.Position-origin
+        local velocity=root.AssemblyLinearVelocity
+        local air=humanoid.FloorMaterial==Enum.Material.Air
+        peak_rise=math.max(peak_rise,delta.Y)
+        peak_speed=math.max(peak_speed,velocity.Magnitude)
+        peak_up=math.max(peak_up,velocity.Y)
+        peak_travel=math.max(peak_travel,delta.Magnitude)
+        if air and (delta.Y>10 or (delta.Y>4 and peak_up>45)) then
+            launched=true;break
+        end
+        RunService.Heartbeat:Wait()
+    end
+    reply_connection:Disconnect()
+    session.diagnostics.record("cannon","launch_observation",{launched=launched,replies=replies,
+        peak_rise=peak_rise,peak_speed=peak_speed,peak_up=peak_up,peak_travel=peak_travel,
+        position=session.diagnostics.vec(root.Position),floor=tostring(humanoid.FloorMaterial)})
     if not active() then return result(false,"Cancelled") end
-    if not airborne() then
-        session.diagnostics.record("cannon","activation_failed",{reason="No launch after ToyEvent"})
-        return result(false,"No launch detected after ToyEvent")
+    if not launched then
+        local detail=string.format("No launch | replies %d | rise %.1f | up %.1f",replies,peak_rise,peak_up)
+        session.diagnostics.record("cannon","activation_failed",{reason=detail})
+        return result(false,detail)
     end
     session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position)})
     navigation_status="Red Cannon flight"
