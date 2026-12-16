@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="automatic-routing-15",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-9",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.11",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.5",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2794,6 +2794,13 @@ local function navigate(target_override,label_override)
             local elevated=math.abs(delta.Y)>10
             if not target_override and elevated then
                 -- Do not spend another round on the same unreachable elevation.
+                if not is_rose and settings.cannon_routes and cannon_fields[field_name] then
+                    local landed,reason=use_red_cannon(humanoid,root,cf,current)
+                    last_reason=reason
+                    if not active() then return end
+                    if done("Cannon arrival") then return end
+                    if landed and native_pass(10) then return end
+                end
                 if not active() then return end
                 if humanoid.FloorMaterial==Enum.Material.Air then
                     local landing=os.clock()+4
