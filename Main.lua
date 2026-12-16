@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-handoff-13",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="automatic-routing-14",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.10",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.11",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1381,232 +1381,8 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     return false,last_reason
 end
 
--- Red Cannon assistance approaches the platform and awaits normal activation.
--- Do not consume a toy cooldown with an incomplete activation request.
-local cannon_fields={["Mountain Top Field"]=true,["Coconut Field"]=true,["Pepper Patch"]=true}
-local function find_red_cannon()
-    local toys=workspace:FindFirstChild("Toys")
-    local exact=toys and toys:FindFirstChild("Red Cannon")
-    if exact and (exact:IsA("Model") or exact:IsA("BasePart")) then return exact end
-    for _,object in ipairs(workspace:GetDescendants()) do
-        if normalize_name(object.Name)=="redcannon" and (object:IsA("Model") or object:IsA("BasePart")) then
-            return object
-        end
-    end
-end
-local function use_red_cannon(humanoid,root,field_cf,current)
-    local function active()
-        return navigation_active(current,humanoid) and root.Parent==humanoid.Parent
-    end
-    local function result(ok,reason)
-        session.diagnostics.record("cannon","result",{ok=ok,reason=reason,position=session.diagnostics.vec(root.Position)})
-        return ok,reason
-    end
-    local cannon=find_red_cannon()
-    if not cannon then return result(false,"Red Cannon not found") end
-    if field_cf and field_cf.Position.Y-root.Position.Y<12 then return result(false,"Already near field elevation") end
-    local prompt,pad
-    for _,item in ipairs(cannon:GetDescendants()) do
-        if item:IsA("ProximityPrompt") and item.Enabled and not prompt then prompt=item end
-        if item:IsA("BasePart") then
-            local n=normalize_name(item.Name)
-            if n=="platform" then pad=item elseif not pad and (n=="pad" or n=="activationpad") then pad=item end
-        end
-    end
-    -- Platform cylinders can be rotated: local Size.Y is not world height.
-    local circle=pad and pad:FindFirstChild("Circle",true)
-    local surface=circle and circle:IsA("BasePart") and circle or pad
-    local function top_of(part)
-        local cf,size=part.CFrame,part.Size
-        local half_y=(math.abs(cf.RightVector.Y)*size.X+
-            math.abs(cf.UpVector.Y)*size.Y+math.abs(cf.LookVector.Y)*size.Z)*.5
-        return part.Position+Vector3.new(0,half_y,0)
-    end
-    local function anchor()
-        local parent=prompt and prompt.Parent
-        if parent and parent:IsA("Attachment") then return parent.WorldPosition end
-        if parent and parent:IsA("BasePart") then return parent.Position end
-        if surface and surface.Parent then return top_of(surface) end
-        return zone_bounds(cannon).Position
-    end
-    if not prompt and not pad then return result(false,"No Red Cannon prompt or platform found") end
-    local standing
-    if surface and not prompt then
-        local marker=anchor()
-        local ground=ground_params(humanoid.Parent,root)
-        local support=workspace:Raycast(root.Position,Vector3.new(0,-10,0),ground)
-        local height=support and math.clamp(root.Position.Y-support.Position.Y,2,4.5) or 3
-        local hit=workspace:Raycast(marker+Vector3.new(0,1,0),Vector3.new(0,-9,0),ground)
-        if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance)
-            and (hit.Instance==pad or hit.Instance:IsDescendantOf(pad)) then
-            standing=hit.Position+Vector3.new(0,height,0)
-        else
-            return result(false,"Cannot verify Red Cannon platform center")
-        end
-        session.diagnostics.record("cannon","platform_geometry",{surface=surface:GetFullName(),
-            size=session.diagnostics.vec(surface.Size),up=session.diagnostics.vec(surface.CFrame.UpVector),
-            right=session.diagnostics.vec(surface.CFrame.RightVector),center=session.diagnostics.vec(marker),
-            standing=session.diagnostics.vec(standing),support=hit.Instance:GetFullName()})
-    end
-    local function close()
-        local d=root.Position-(standing or anchor())
-        if prompt then return d.Magnitude<=prompt.MaxActivationDistance end
-        return d.X*d.X+d.Z*d.Z<=9 and math.abs(d.Y)<=5
-    end
-    local params=ground_params(humanoid.Parent,root)
-    local candidates={}
-    local function candidate(goal)
-        local d=goal-(standing or anchor())
-        if prompt then
-            if d.Magnitude>prompt.MaxActivationDistance then return end
-        elseif d.X*d.X+d.Z*d.Z>9 or math.abs(d.Y)>5 then return end
-        for _,other in ipairs(candidates) do
-            if (other-goal).Magnitude<1 then return end
-        end
-        table.insert(candidates,goal)
-    end
-    local function add(p)
-        local hit=workspace:Raycast(p+Vector3.new(0,4,0),Vector3.new(0,-14,0),params)
-        if not hit or hit.Normal.Y<.5 or decorative_surface(hit.Instance) then return end
-        candidate(hit.Position+Vector3.new(0,3,0))
-    end
-    if pad then
-        local top=top_of(surface or pad)
-        if standing then candidate(standing) else add(top) end
-        -- Activation pads may be non-collidable. Keep the measured location
-        -- as a planning target even when the center ray misses.
-        if not standing then candidate(top+Vector3.new(0,3,0)) end
-        for i=0,7 do
-            local a=i*math.pi/4
-            add(top+Vector3.new(math.cos(a)*2.5,0,math.sin(a)*2.5))
-        end
-    end
-    if prompt then
-        local r=math.min(5,prompt.MaxActivationDistance*.6)
-        for i=0,7 do
-            local a=i*math.pi/4
-            add(anchor()+Vector3.new(math.cos(a)*r,0,math.sin(a)*r))
-        end
-        add(anchor())
-        if #candidates==0 then candidate(anchor()) end
-    end
-    table.sort(candidates,function(a,b) return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
-    session.diagnostics.record("cannon","approach",{prompt=prompt~=nil,pad=pad~=nil,goals=#candidates,position=session.diagnostics.vec(anchor())})
-    local graphTried=false
-    for i=1,math.min(3,#candidates) do
-        if not active() or close() then break end
-        navigation_status="Walking to Red Cannon"
-        local p=candidates[i]
-        route_cache.stats.plans+=1
-        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=false,WaypointSpacing=4})
-        local ok=session.diagnostics.compute(path,root.Position,p,"cannon")
-        if ok and path.Status==Enum.PathStatus.Success and active() then
-            session.diagnostics.record("cannon","walk_target",{goal=session.diagnostics.vec(p)})
-            follow_field_path(path,humanoid,root,p,current,nil,close)
-        end
-        path:Destroy()
-        if active() and not close() and not graphTried and math.abs(root.Position.Y-p.Y)>7 then
-            graphTried=true
-            route_cache.cannon_graph(humanoid,root,cannon,p,current,params,active)
-        end
-        if active() and not close() then
-            local _,why=approach_field(humanoid,root,CFrame.new(p),Vector3.new(4,1,4),current,20,cannon,i>1)
-            session.diagnostics.record("cannon","walk",{goal=session.diagnostics.vec(p),reason=why,position=session.diagnostics.vec(root.Position)})
-        end
-    end
-    if not active() then return result(false,"Cancelled") end
-    if not close() then return result(false,"Cannot reach Red Cannon activation point") end
-    local function centered()
-        if not standing or prompt then return close() end
-        local d=root.Position-standing
-        return Vector2.new(d.X,d.Z).Magnitude<=1.25 and math.abs(d.Y)<=2
-    end
-    if not centered() then
-        local support=workspace:Raycast(root.Position,Vector3.new(0,-8,0),params)
-        local height=support and math.clamp(root.Position.Y-support.Position.Y,2,4.5) or 3
-        local clear=route_cache.walk_corridor(humanoid,root.Position,standing,params,height,6,true,true)
-        if not clear then return result(false,"Platform center approach obstructed") end
-        navigation_status="Centering on Red Cannon platform"
-        walk_segment(humanoid,root,standing,current,3,nil,2,1.1,true)
-        if not active() then return result(false,"Cancelled") end
-        if not centered() then return result(false,"Cannot center on Red Cannon platform") end
-    end
-    humanoid:MoveTo(root.Position)
-    -- Avoid sending during the last walking step or while falling.
-    local settle=os.clock()+1.25
-    while active() and centered() and os.clock()<settle do
-        local v=root.AssemblyLinearVelocity
-        if humanoid.FloorMaterial~=Enum.Material.Air and Vector2.new(v.X,v.Z).Magnitude<2
-            and math.abs(v.Y)<3 then break end
-        task.wait(.05)
-    end
-    if not active() or not centered() or humanoid.FloorMaterial==Enum.Material.Air then
-        return result(false,"Not grounded at cannon activation point")
-    end
-    local origin=root.Position
-    local floor=workspace:Raycast(origin,Vector3.new(0,-10,0),params)
-    if standing and (not floor or not (floor.Instance==pad or floor.Instance:IsDescendantOf(pad))) then
-        return result(false,"Character is not standing on Red Cannon platform")
-    end
-    session.diagnostics.record("cannon","activation_position",{toy_path=cannon:GetFullName(),
-        root=session.diagnostics.vec(origin),anchor=session.diagnostics.vec(anchor()),
-        standing=standing and session.diagnostics.vec(standing) or nil,
-        pad=pad and pad:GetFullName() or nil,pad_size=pad and session.diagnostics.vec(pad.Size) or nil,
-        distance=(origin-anchor()).Magnitude,floor=floor and floor.Instance:GetFullName() or nil,
-        floor_position=floor and session.diagnostics.vec(floor.Position) or nil})
-    -- Until the original toy handler is available, the ordinary game
-    -- interaction is the only verified way to initiate a complete launch.
-    if not active() or not centered() then return result(false,"Cancelled or left platform") end
-    local manual_start=os.clock()
-    local deadline=math.min(manual_start+25,route_cache.deadline or math.huge)
-    main.Visible=false
-    navigation_status="Waiting for manual Red Cannon activation"
-    navigation_detail="Press the game's Fire the Red Cannon button"
-    session.diagnostics.record("cannon","manual_handoff",{position=session.diagnostics.vec(root.Position),
-        timeout_s=math.max(0,deadline-manual_start)})
-    pcall(function()
-        game:GetService("StarterGui"):SetCore("SendNotification",{
-            Title="Aries",Text="At Red Cannon. Use the game's normal Fire button. Aries resumes after landing.",
-            Duration=8
-        })
-    end)
-    local launched=false
-    local peak_rise,peak_up,peak_speed=0,0,0
-    while active() and os.clock()<deadline do
-        local delta=root.Position-origin
-        local velocity=root.AssemblyLinearVelocity
-        local air=humanoid.FloorMaterial==Enum.Material.Air
-        peak_rise=math.max(peak_rise,delta.Y)
-        peak_up=math.max(peak_up,velocity.Y)
-        peak_speed=math.max(peak_speed,velocity.Magnitude)
-        if air and (delta.Y>10 or (delta.Y>4 and peak_up>45)) then
-            launched=true;break
-        end
-        if not air and (Vector2.new(delta.X,delta.Z).Magnitude>14 or math.abs(delta.Y)>8) then
-            return result(false,"Left cannon activation area")
-        end
-        navigation_detail=string.format("Use normal Fire button | %.0fs remaining",math.max(0,deadline-os.clock()))
-        RunService.Heartbeat:Wait()
-    end
-    session.diagnostics.record("cannon","manual_observation",{launched=launched,
-        elapsed_ms=math.round((os.clock()-manual_start)*1000),peak_rise=peak_rise,
-        peak_up=peak_up,peak_speed=peak_speed})
-    if not active() then return result(false,"Cancelled") end
-    if not launched then return result(false,"Manual cannon activation timed out; no toy request sent") end
-    session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position),method="manual"})
-    navigation_status="Red Cannon flight"
-    navigation_detail="Waiting for landing"
-    local groundSince
-    deadline=os.clock()+22
-    while active() and os.clock()<deadline do
-        if humanoid.FloorMaterial~=Enum.Material.Air and math.abs(root.AssemblyLinearVelocity.Y)<8 then
-            groundSince=groundSince or os.clock()
-            if os.clock()-groundSince>.5 then return result(true,"Red Cannon landing confirmed") end
-        else groundSince=nil end
-        task.wait(.1)
-    end
-    return result(false,"Red Cannon landing not confirmed")
-end
+-- Cannon routing is temporarily unavailable until the complete activation contract is verified.
+-- Field navigation continues using the existing autonomous walking planners.
 
 -- Multi-stage navigation: resolve live zone geometry and gate approaches.
 -- Never alter gate properties, unlocks, collisions, or character physics.
@@ -2525,15 +2301,6 @@ do
                 if (node.p-root.Position).Magnitude<=14 then nearby=true;break end
             end
         end
-        if not arrived() and settings.cannon_routes and cannon_fields[name] and fixed.Y-root.Position.Y>=12 then
-            local launched,why=use_red_cannon(humanoid,root,CFrame.new(fixed),current)
-            if not active() then return end
-            navigation_detail=why
-            settle()
-            if not active() then return end
-            if not landed() then navigation_status="No reachable path: waiting for landing";return end
-            nearby=false
-        end
         if not arrived() and not nearby then
             navigation_status="Planning to "..name
             local edge=probe({p=root.Position},goal)
@@ -2614,17 +2381,9 @@ local function navigate(target_override,label_override)
                 route_cache.autoJumpOwner=humanoid
             end
             if label_override=="Red Cannon" and not target_override then
-                local landed,why=use_red_cannon(humanoid,root,nil,current)
-                if current==generation then
-                    navigation_status=landed and "Destination reached" or "Red Cannon unavailable"
-                    navigation_detail=why
-                    if not landed then
-                        main.Visible=true
-                        pcall(function()
-                            game:GetService("StarterGui"):SetCore("SendNotification",{Title="Aries",Text=why,Duration=6})
-                        end)
-                    end
-                end
+                navigation_status="Red Cannon unavailable"
+                navigation_detail="Automatic activation contract unverified"
+                main.Visible=true
                 return
             end
             local target,target_error=target_override,nil
@@ -2740,13 +2499,6 @@ local function navigate(target_override,label_override)
             local elevated=math.abs(delta.Y)>10
             if not target_override and elevated then
                 -- Do not spend another round on the same unreachable elevation.
-                if not is_rose and settings.cannon_routes and cannon_fields[field_name] then
-                    local landed,reason=use_red_cannon(humanoid,root,cf,current)
-                    last_reason=reason
-                    if not active() then return end
-                    if done("Cannon arrival") then return end
-                    if landed and native_pass(10) then return end
-                end
                 if not active() then return end
                 if humanoid.FloorMaterial==Enum.Material.Air then
                     local landing=os.clock()+4
@@ -5908,20 +5660,7 @@ end
 toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
 toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
 toggle(farming,"Ledge drops","drop_routes")
-toggle(farming,"Red Cannon (manual launch)","cannon_routes")
-do
-    local test=make("TextButton",farming,{
-        Size=UDim2.new(1,-6,0,42),BackgroundColor3=colors.accent,TextColor3=colors.background,
-        Text="Test Red Cannon (manual launch)",Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0
-    })
-    rounded(test,9)
-    test.Activated:Connect(function()
-        stop_dig_test()
-        stop_farming()
-        main.Visible=false
-        navigate(nil,"Red Cannon")
-    end)
-end
+card(farming,"Red Cannon temporarily unavailable. Automatic walking routes remain enabled.",66)
 local hive_selector=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,50),
     BackgroundColor3=colors.card,
