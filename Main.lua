@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-drop-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-hive-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1232,6 +1232,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     end
     local last_reason="No connected route"
     local function remember(route)
+        if dropShortcut=="roseExit" then return true,"Rose exit landed" end
         if zone and route.complete and humanoid.FloorMaterial~=Enum.Material.Air then
             route_cache.trails[zone]={route=route,group=root.CollisionGroup,jump=settings.drop_routes}
         end
@@ -1250,7 +1251,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
         end
         -- Trace the Rose exit independently of the terrain grid. Try progressively
         -- farther landing points when the first sample is right on the lip.
-        if dropShortcut=="rose" then
+        if dropShortcut=="rose" or dropShortcut=="roseExit" then
             local pos=floor.Position
             local direct={resolution=4}
             local dropped=false
@@ -1273,6 +1274,11 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                 end
                 table.insert(direct,{p=nextFloor,drop=drop,edge=world_key(pos)..">"..world_key(nextFloor)})
                 pos=nextFloor
+                -- On hive returns the landing ends this leg. Plan the rest from there.
+                if drop and dropShortcut=="roseExit" then
+                    center=pos+Vector3.new(0,root_height,0)
+                    break
+                end
             end
             if not dropped or not inside(pos+Vector3.new(0,root_height,0)) then return false,"No direct landing" end
             direct.complete=true
@@ -2696,18 +2702,29 @@ do
         end
         settle()
         if not active() then return end
-        if name=="Sunflower Field" and settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
+        if (returning or name=="Sunflower Field") and settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
             local rose=selected_field_target(root,"Rose Field")
             if rose then
                 local cf,size=zone_bounds(rose)
-                local p=cf:PointToObjectSpace(root.Position)
-                if math.abs(p.X)<=size.X*.5+3 and math.abs(p.Z)<=size.Z*.5+3 and math.abs(p.Y)<=size.Y*.5+7 then
-                    local ok,why=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),
-                        current,5,target,true,nil,nil,nil,nil,"rose")
-                    session.diagnostics.record("navigation","rose_drop",{ok=ok,reason=why})
-                    if not active() then return end
-                    settle()
-                    if not active() then return end
+                local p=size and cf:PointToObjectSpace(root.Position)
+                if p and math.abs(p.X)<=size.X*.5+3 and math.abs(p.Z)<=size.Z*.5+3 and math.abs(p.Y)<=size.Y*.5+7 then
+                    local sunflower=target
+                    if returning then sunflower=selected_field_target(root,"Sunflower Field") end
+                    if sunflower then
+                        local aim=fixed
+                        if returning then
+                            local rawSun=center(sunflower)
+                            local ground=surface_at(rawSun,params)
+                            aim=Vector3.new(rawSun.X,(ground and ground.Position.Y or rawSun.Y)+3,rawSun.Z)
+                        end
+                        -- A partial exit must never be cached as a complete field or hive trail.
+                        local ok,why=approach_field(humanoid,root,CFrame.new(aim),Vector3.new(4,1,4),
+                            current,5,returning and {} or target,true,nil,nil,nil,nil,returning and "roseExit" or "rose")
+                        session.diagnostics.record("navigation","rose_drop",{ok=ok,reason=why,hive=returning==true})
+                        if not active() then return end
+                        settle()
+                        if not active() then return end
+                    end
                 end
             end
         end
