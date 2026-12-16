@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-jumps-3",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-jumps-4",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2722,13 +2722,16 @@ do
                 local reach=math.min(80,math.max(height+2,fixed.Y-y+2))
                 return workspace:Raycast(Vector3.new(pos.X,y+reach,pos.Z),up*(-reach-4),params)
             end
+            local rose=name=="Rose Field"
+            local depths=rose and {3,1.6,2.25,4.5,6} or {3}
             local function scan(angle,origin,axis,staged)
                 local forward=axis.Unit
                 local across=Vector3.new(-forward.Z,0,forward.X)
                 local dir=(forward+across*angle).Unit
                 local side=Vector3.new(-dir.Z,0,dir.X)
                 local prev=origin
-                for distance=2,math.min(axis.Magnitude,160),2 do
+                local step=rose and 1.25 or 2
+                for distance=step,math.min(axis.Magnitude,160),step do
                     local hit=top(origin+dir*distance,prev.Y)
                     if not hit or decorative_surface(hit.Instance) then reason="gap or decoration";return end
                     if hit.Position.Y-prev.Y<1.9 then
@@ -2747,8 +2750,8 @@ do
                     local launchHit=top(lo-dir*2.2,prev.Y)
                     if not launchHit or launchHit.Normal.Y<.8 or decorative_surface(launchHit.Instance) then return end
                     local launch=launchHit.Position
-                    local function landing()
-                        local surface=top(hi+dir*3,launch.Y)
+                    local function checkDepth(depth)
+                        local surface=top(hi+dir*depth,launch.Y)
                         if not surface or surface.Normal.Y<.8 or decorative_surface(surface.Instance) then
                             reason="no solid landing";return
                         end
@@ -2772,7 +2775,22 @@ do
                         end
                         return surface.Position+up*lift
                     end
-                    if not landing() then return end
+                    -- A single fixed sample can miss a shelf between two rises.
+                    -- Keep both support checks and revalidate the chosen point at takeoff.
+                    local depth
+                    local bestRise,bestReason
+                    for _,candidate in ipairs(depths) do
+                        riseSeen=nil
+                        if checkDepth(candidate) then depth=candidate;break end
+                        if riseSeen and riseSeen>=2 and (not bestRise or riseSeen<bestRise) then
+                            bestRise,bestReason=riseSeen,reason
+                        end
+                    end
+                    if not depth then
+                        if bestRise then riseSeen,reason=bestRise,bestReason end
+                        return
+                    end
+                    local function landing() return checkDepth(depth) end
                     local approach=launch+up*lift
                     if not staged and not route_cache.clear_walk(humanoid,root,approach,params,165) then
                         reason="blocked approach";return
@@ -2789,7 +2807,6 @@ do
                     table.insert(attempts,{angle=angle,rise=riseSeen,reason=reason,sunflower=remoteStart})
                 end
             end
-            local rose=name=="Rose Field"
             local angles=rose and {0,.12,-.12,.25,-.25,.45,-.45,.7,-.7} or {0,.2,-.2}
             if not rose or flat.Magnitude<=160 then search(base.Position,flat,angles,false) end
             -- A trip from the hive may start beyond the jump scan. Probe the
@@ -2800,7 +2817,25 @@ do
                 if floor and not decorative_surface(floor.Instance) and math.abs(floor.Position.Y-base.Position.Y)<8 then
                     local d=fixed-floor.Position
                     local axis=Vector3.new(d.X,0,d.Z)
-                    if axis.Magnitude>5 then search(floor.Position,axis,angles,true) end
+                    if axis.Magnitude>5 then
+                        search(floor.Position,axis,angles,true)
+                        -- Search parallel lines along the shared boundary. A raised
+                        -- foothold can be only a few studs wide between fan rays.
+                        local lateral=Vector3.new(-axis.Z,0,axis.X).Unit
+                        for n=1,24 do
+                            if approach then break end
+                            if n%6==0 then
+                                task.wait()
+                                if not active() or not settings.ledge_jumps then return end
+                            end
+                            local offset=math.ceil(n/2)*3*(n%2==0 and -1 or 1)
+                            local lane=surface_at(floor.Position+lateral*offset,params)
+                            if lane and math.abs(lane.Position.Y-floor.Position.Y)<2 and not decorative_surface(lane.Instance) then
+                                search(lane.Position,axis,{0},true)
+                                if not approach then attempts[#attempts].offset=offset end
+                            end
+                        end
+                    end
                 end
             end
             if not approach and rose and flat.Magnitude>160 then search(base.Position,flat,angles,false) end
