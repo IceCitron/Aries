@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tap-walk-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="center-walk-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -598,35 +598,17 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
     local started=os.clock()
     local progress_time=started
     local best_flat,best_vertical=distance()
-    local steer=route_cache.busy
     local last_command=started
+    local refreshed=false
     local ground_params_live=guard_ground and ground_params(humanoid.Parent,root) or nil
     local ground_start=ground_params_live and workspace:Raycast(root.Position,Vector3.new(0,-8,0),ground_params_live)
     local ground_height=ground_start and math.clamp(root.Position.Y-ground_start.Position.Y,2,4.5) or 3
     local air_since=nil
     local start_position=root.Position
     local horizontal_delta=Vector2.new(point.X-start_position.X,point.Z-start_position.Z)
-    -- Feed a world-space direction after player controls each simulation step.
-    -- Short farming movements outside navigation retain their MoveTo behavior.
-    if not steer then humanoid:MoveTo(point) end
-    local function steer_step()
-        local d=point-root.Position
-        local flat=Vector3.new(d.X,0,d.Z)
-        local length=flat.Magnitude
-        if length<.05 then humanoid:Move(Vector3.zero,false);return false end
-        if through_radius and through_radius>=2 and horizontal_delta.Magnitude>.1
-            and math.abs(d.Y)<=(vertical_tolerance or 4.5) then
-            local axis=horizontal_delta.Unit
-            local along=d.X*axis.X+d.Z*axis.Y
-            local lateral=math.abs(d.X*axis.Y-d.Z*axis.X)
-            local v=root.AssemblyLinearVelocity
-            local speed=math.max(0,v.X*axis.X+v.Z*axis.Y)
-            if lateral<1 and along>=-1 and along<=math.min(3,speed*.0625) then return true end
-        end
-        local step=route_cache.frameTime or 1/60
-        humanoid:Move(flat.Unit*math.min(1,length/(humanoid.WalkSpeed*step)),false)
-        return false
-    end
+    humanoid:MoveTo(point)
+    -- Position progress is authoritative. MoveToFinished can belong to an
+    -- earlier command, so never treat it as arrival or cancellation.
     while active() and os.clock()-started<timeout do
         if blocked and blocked() then return false end
         if close(reach_radius) then return true end
@@ -646,6 +628,7 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         if flat<best_flat-.4 or (flat<=best_flat+.75 and vertical<best_vertical-.45) then
             progress_time=now
             best_flat,best_vertical=flat,vertical
+            refreshed=false
         end
         local stall=math.clamp(1.4+12/math.max(humanoid.WalkSpeed,1),2,3.5)
         if humanoid.FloorMaterial==Enum.Material.Air then stall+=.6 end
@@ -654,16 +637,15 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
             session.diagnostics.record("movement","stall",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),horizontal=flat,vertical=vertical,elapsed_ms=math.round((now-started)*1000),walk_speed=humanoid.WalkSpeed,state=humanoid:GetState().Name})
             return false
         end
-        if steer then
-            if steer_step() then return true end
-            route_cache.frameTime=math.clamp(RunService.PreSimulation:Wait(),.005,.1)
-        else
-            if now-last_command>=1.15 and (now-progress_time>1 or now-last_command>=3.5) then
-                humanoid:MoveTo(point)
-                last_command=now
-            end
-            if through_radius then RunService.Heartbeat:Wait() else task.wait(.05) end
+        -- Refresh an interrupted MoveTo once per short interval, not every
+        -- frame. Generation checks still prevent stale movement commands.
+        if now-last_command>=1.15 and now-progress_time>1 and not refreshed then
+            humanoid:MoveTo(point);last_command=now;refreshed=true
+            session.diagnostics.record("movement","command_refresh",{generation=current,goal=session.diagnostics.vec(point)})
+        elseif now-last_command>=3.5 then
+            humanoid:MoveTo(point);last_command=now
         end
+        if through_radius then RunService.Heartbeat:Wait() else task.wait(.05) end
     end
     local reached=active() and close(through_radius or 2.5)
     if not reached then session.diagnostics.record("movement","segment_end_failed",{generation=current,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(point),elapsed_ms=math.round((os.clock()-started)*1000)}) end
@@ -2612,18 +2594,19 @@ do
                 if (node.p-root.Position).Magnitude<=14 then nearby=true;break end
             end
         end
-        if not arrived() and settings.cannon_routes and cannon_fields[name] and fixed.Y-root.Position.Y>=12 then
-            local launched,why=use_red_cannon(humanoid,root,CFrame.new(fixed),current)
-            if not active() then return end
-            navigation_detail=why
-            settle()
-            if not active() then return end
-            if not landed() then navigation_status="No reachable path: waiting for landing";return end
-            nearby=false
-        end
-        if not arrived() and not nearby then
+        if not arrived() then
+            -- A field selection acts as a single virtual tap on the field center.
             navigation_status="Planning to "..name
             local edge=probe({p=root.Position},goal)
+            if not edge and not nearby and active() and settings.cannon_routes and cannon_fields[name] and fixed.Y-root.Position.Y>=12 then
+                local launched,why=use_red_cannon(humanoid,root,CFrame.new(fixed),current)
+                if not active() then return end
+                navigation_detail=why
+                settle()
+                if not active() then return end
+                if not landed() then navigation_status="No reachable path: waiting for landing";return end
+                if not arrived() then edge=probe({p=root.Position},goal) end
+            end
             if not active() then if edge then edge.path:Destroy() end;return end
             -- Compare a short terrain crossing against a long native detour.
             local delta=fixed-root.Position
@@ -2646,7 +2629,7 @@ do
                 if not edge then break end
                 local reached,blocked=run_edge(edge)
                 if reached or not blocked or not active() or arrived() or attempt==3 then break end
-                humanoid:Move(Vector3.zero,false)
+                humanoid:MoveTo(root.Position)
                 route_cache.stats.replans+=1
                 navigation_status="Replanning around obstacle"
                 edge=probe({p=root.Position},goal)
