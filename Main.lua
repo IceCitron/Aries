@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1428,14 +1428,32 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     end
     local params=ground_params(humanoid.Parent,root)
     local candidates={}
+    local function candidate(goal)
+        local d=goal-anchor()
+        if prompt then
+            if d.Magnitude>prompt.MaxActivationDistance then return end
+        elseif d.X*d.X+d.Z*d.Z>9 or math.abs(d.Y)>5 then return end
+        for _,other in ipairs(candidates) do
+            if (other-goal).Magnitude<1 then return end
+        end
+        table.insert(candidates,goal)
+    end
     local function add(p)
         local hit=workspace:Raycast(p+Vector3.new(0,4,0),Vector3.new(0,-14,0),params)
         if not hit or hit.Normal.Y<.5 or decorative_surface(hit.Instance) then return end
-        local goal=hit.Position+Vector3.new(0,3,0)
-        if prompt and (goal-anchor()).Magnitude>prompt.MaxActivationDistance then return end
-        table.insert(candidates,goal)
+        candidate(hit.Position+Vector3.new(0,3,0))
     end
-    if pad then add(pad.Position+Vector3.new(0,pad.Size.Y/2,0)) end
+    if pad then
+        local top=pad.Position+Vector3.new(0,pad.Size.Y/2,0)
+        add(top)
+        -- Activation pads may be non-collidable. Keep the measured location
+        -- as a planning target even when the center ray misses.
+        candidate(top+Vector3.new(0,3,0))
+        for i=0,7 do
+            local a=i*math.pi/4
+            add(top+Vector3.new(math.cos(a)*2.5,0,math.sin(a)*2.5))
+        end
+    end
     if prompt then
         local r=math.min(5,prompt.MaxActivationDistance*.6)
         for i=0,7 do
@@ -1443,21 +1461,29 @@ local function use_red_cannon(humanoid,root,field_cf,current)
             add(anchor()+Vector3.new(math.cos(a)*r,0,math.sin(a)*r))
         end
         add(anchor())
+        if #candidates==0 then candidate(anchor()) end
     end
     table.sort(candidates,function(a,b) return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
     session.diagnostics.record("cannon","approach",{prompt=prompt~=nil,pad=pad~=nil,goals=#candidates,position=session.diagnostics.vec(anchor())})
+    local graphTried=false
     for i=1,math.min(3,#candidates) do
         if not active() or close() then break end
         navigation_status="Walking to Red Cannon"
         local p=candidates[i]
+        route_cache.stats.plans+=1
         local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=false,WaypointSpacing=4})
         local ok=session.diagnostics.compute(path,root.Position,p,"cannon")
         if ok and path.Status==Enum.PathStatus.Success and active() then
             follow_field_path(path,humanoid,root,p,current,nil,close)
         end
         path:Destroy()
+        if active() and not close() and not graphTried and math.abs(root.Position.Y-p.Y)>7 then
+            graphTried=true
+            route_cache.cannon_graph(humanoid,root,cannon,p,current,params,active)
+        end
         if active() and not close() then
-            approach_field(humanoid,root,CFrame.new(p),Vector3.new(4,1,4),current,20,cannon,true)
+            local _,why=approach_field(humanoid,root,CFrame.new(p),Vector3.new(4,1,4),current,20,cannon,i>1)
+            session.diagnostics.record("cannon","walk",{goal=session.diagnostics.vec(p),reason=why,position=session.diagnostics.vec(root.Position)})
         end
     end
     if not active() then return result(false,"Cancelled") end
@@ -2138,7 +2164,7 @@ do
     -- The graph proposes connections. Only the live terrain follower can
     -- confirm a walk, and only sampled ramps connect separate elevations.
     local links,linkOrder={},{}
-    local function travel_graph(humanoid,root,target,goal,current,params,active,returning)
+    local function travel_graph(humanoid,root,target,goal,current,params,active,returning,toCannon)
         local start={p=root.Position,id="start"}
         local nodes={start}
         local function add(p,id)
@@ -2151,7 +2177,7 @@ do
         for _,field in ipairs(field_names) do names[normalize_name(field)]=true end
         -- Hive pads belong to the hive model, not the field-zone folder.
         local folder=target.Parent
-        if returning then
+        if returning or toCannon then
             local field=selected_field_target(root,settings.field)
             folder=field and field.Parent
         end
@@ -2317,6 +2343,10 @@ do
             session.diagnostics.record("navigation","graph_fallback",{position=session.diagnostics.vec(root.Position),junctions=#stack})
         end
         return false
+    end
+
+    function route_cache.cannon_graph(humanoid,root,cannon,goal,current,params,active)
+        return travel_graph(humanoid,root,cannon,goal,current,params,active,false,true)
     end
 
     function route_cache.return_graph(humanoid,root,pad,current,params,active)
@@ -2513,6 +2543,12 @@ local function navigate(target_override,label_override)
                 if current==generation then
                     navigation_status=landed and "Destination reached" or "Red Cannon unavailable"
                     navigation_detail=why
+                    if not landed then
+                        main.Visible=true
+                        pcall(function()
+                            game:GetService("StarterGui"):SetCore("SendNotification",{Title="Aries",Text=why,Duration=6})
+                        end)
+                    end
                 end
                 return
             end
