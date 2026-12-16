@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-5",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-6",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1531,10 +1531,20 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         local chosen
         for _,label in ipairs(pg:GetDescendants()) do
             if not (label:IsA("TextButton") or label:IsA("TextLabel")) or label:IsDescendantOf(gui) then continue end
-            local text=normalize_name(label.ContentText or label.Text)
-            if text~="useredcannon" and text~="usetheredcannon" and text~="fireredcannon"
+            local text=normalize_name(label.ContentText or label.Text):gsub("^tap","")
+            if text~="useredcannon" and text~="usetheredcannon" and text~="fireredcannon" and text~="firetheredcannon"
                 and text~="launchredcannon" and text~="activateredcannon" and text~="redcannon" then continue end
             local button=label:IsA("TextButton") and label or label:FindFirstAncestorWhichIsA("GuiButton")
+            -- Mobile can render the action caption beside a separate Tap control.
+            if not button and text=="firetheredcannon" and label.Parent~=pg then
+                for _,item in ipairs(label.Parent:GetChildren()) do
+                    if item:IsA("TextButton") and item.Visible and item.Active and item.Interactable
+                        and normalize_name(item.ContentText or item.Text)=="tap" then
+                        if button then return false,"ambiguous" end
+                        button=item
+                    end
+                end
+            end
             if not button or not button.Active or not button.Interactable then continue end
             local node=label
             while node and node~=pg do
