@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smooth-ramps-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smooth-ramps-3",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2395,9 +2395,12 @@ do
                 end
                 if not a then return nil end
                 if a==finish then
-                    local after
-                    while prev[a]~=source do after,a=a,prev[a] end
-                    return a,after
+                    local path={}
+                    while a~=source do
+                        table.insert(path,1,a)
+                        a=prev[a]
+                    end
+                    return path
                 end
                 done[a]=true
                 for _,b in ipairs(nodes) do
@@ -2420,8 +2423,24 @@ do
                 end
             end
         end
-        local prepared
-        local function walk(a,b,back,after)
+        local deadline=os.clock()+45
+        local prepared,early
+        local function start_preview(origin,target)
+            local nextId=link_id(origin,target)
+            local existing=links[nextId] and route_cache.trails[links[nextId]]
+            if not existing then
+                local pending={id=nextId,active=true}
+                local proxy={Position=origin.p,CollisionGroup=root.CollisionGroup}
+                task.defer(function()
+                    if not pending.active or not active() then return end
+                    local ok,err=pcall(approach_field,humanoid,proxy,CFrame.new(target.p),
+                        Vector3.new(4,1,4),current,5,{},true,nil,nil,pending)
+                    if not ok then session.diagnostics.record("navigation","preview_error",{reason=tostring(err)}) end
+                end)
+                return pending
+            end
+        end
+        local function walk(a,b,back,after,beyond)
             local id=link_id(a,b)
             if not links[id] then
                 if #linkOrder>=96 then links[table.remove(linkOrder,1)]=nil end
@@ -2458,20 +2477,16 @@ do
                 route_cache.trails[token]={route=prepared.route,group=root.CollisionGroup,jump=settings.drop_routes}
             end
             prepared=nil
+            -- Give short ramps the approach time to plan the ground route past the exit.
             local pending
             if samples and after and b.other~=after and not back then
-                local nextId=link_id(b,after)
-                local existing=links[nextId] and route_cache.trails[links[nextId]]
-                if not existing then
-                    pending={id=nextId,active=true}
-                    local proxy={Position=b.p,CollisionGroup=root.CollisionGroup}
-                    task.defer(function()
-                        if not pending.active or not active() then return end
-                        local ok,err=pcall(approach_field,humanoid,proxy,CFrame.new(after.p),
-                            Vector3.new(4,1,4),current,5,{},true,nil,nil,pending)
-                        if not ok then session.diagnostics.record("navigation","preview_error",{reason=tostring(err)}) end
-                    end)
-                end
+                if early and early.id==link_id(b,after) then pending=early
+                else pending=start_preview(b,after) end
+            end
+            if early and early~=pending then early.active=false end
+            early=nil
+            if not samples and beyond and b.other==after and not back then
+                early=start_preview(after,beyond)
             end
             navigation_detail=a.id.." to "..b.id
             local transition=after and samples~=nil
@@ -2481,6 +2496,7 @@ do
                 pending.active=false
                 if ok and pending.route then prepared=pending end
             end
+            if early and (not ok or not active() or os.clock()>=deadline) then early.active=false;early=nil end
             if not active() then return false end
             ok=ok and at_position(root,b.p,2) and humanoid.FloorMaterial~=Enum.Material.Air
             session.diagnostics.record("navigation","graph_leg",{from=a.id,to=b.id,goal=session.diagnostics.vec(b.p),
@@ -2488,23 +2504,26 @@ do
             if not ok then route_cache.trails[token]=nil end
             return ok
         end
+        local itinerary
         local stack={start}
-        local deadline=os.clock()+45
         for _=1,32 do
             if not active() or os.clock()>=deadline then break end
             local a=stack[#stack]
             if a==finish then return true end
-            local b,after=next_leg(a)
+            itinerary=itinerary or next_leg(a)
+            local b=itinerary and itinerary[1]
             if not b then
                 if #stack==1 then break end
                 visited[a]=true
                 table.remove(stack)
                 if not walk(a,stack[#stack],true) then break end
-            elseif walk(a,b,false,after) then
+            elseif walk(a,b,false,itinerary[2],itinerary[3]) then
+                table.remove(itinerary,1)
                 visited[a]=true
                 table.insert(stack,b)
             else
                 if not active() then break end
+                itinerary=nil
                 denied[a]=denied[a] or {}
                 denied[a][b]=true
                 route_cache.stats.replans+=1
