@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-3",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1421,15 +1421,25 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         return zone_bounds(cannon).Position
     end
     if not prompt and not pad then return result(false,"No Red Cannon prompt or platform found") end
+    local standing
+    if pad and not prompt then
+        local marker=anchor()
+        local ground=ground_params(humanoid.Parent,root)
+        ground.FilterDescendantsInstances={humanoid.Parent,cannon}
+        local hit=workspace:Raycast(marker+Vector3.new(0,1,0),Vector3.new(0,-23,0),ground)
+        if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
+            standing=hit.Position+Vector3.new(0,3,0)
+        end
+    end
     local function close()
-        local d=root.Position-anchor()
+        local d=root.Position-(standing or anchor())
         if prompt then return d.Magnitude<=prompt.MaxActivationDistance end
         return d.X*d.X+d.Z*d.Z<=9 and math.abs(d.Y)<=5
     end
     local params=ground_params(humanoid.Parent,root)
     local candidates={}
     local function candidate(goal)
-        local d=goal-anchor()
+        local d=goal-(standing or anchor())
         if prompt then
             if d.Magnitude>prompt.MaxActivationDistance then return end
         elseif d.X*d.X+d.Z*d.Z>9 or math.abs(d.Y)>5 then return end
@@ -1445,10 +1455,10 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     end
     if pad then
         local top=pad.Position+Vector3.new(0,pad.Size.Y/2,0)
-        add(top)
+        if standing then candidate(standing) else add(top) end
         -- Activation pads may be non-collidable. Keep the measured location
         -- as a planning target even when the center ray misses.
-        candidate(top+Vector3.new(0,3,0))
+        if not standing then candidate(top+Vector3.new(0,3,0)) end
         for i=0,7 do
             local a=i*math.pi/4
             add(top+Vector3.new(math.cos(a)*2.5,0,math.sin(a)*2.5))
@@ -1474,6 +1484,19 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=false,WaypointSpacing=4})
         local ok=session.diagnostics.compute(path,root.Position,p,"cannon")
         if ok and path.Status==Enum.PathStatus.Success and active() then
+            if pad and not prompt then
+                local points=path:GetWaypoints()
+                local last=points[#points]
+                local floor=last and route_cache.waypoint_floor(last.Position,params)
+                if floor and not decorative_surface(floor.Instance) then
+                    local d=floor.Position-anchor()
+                    if d.X*d.X+d.Z*d.Z<=9 and d.Y>=-22 and d.Y<=2 then
+                        p=floor.Position+Vector3.new(0,3,0)
+                        standing=p
+                    end
+                end
+            end
+            session.diagnostics.record("cannon","walk_target",{goal=session.diagnostics.vec(p)})
             follow_field_path(path,humanoid,root,p,current,nil,close)
         end
         path:Destroy()
