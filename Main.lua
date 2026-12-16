@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="center-walk-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smooth-ramps-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1318,8 +1318,8 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             local edge=node.edge
             if not node.drop and (index==1 or not route[index-1].drop) then
                 local last=index
-                local reach=node.ramp and 36 or 18
-                for j=index+1,math.min(#route,index+(node.ramp and 14 or 4)) do
+                local reach=node.ramp and math.clamp(humanoid.WalkSpeed*4.5,36,112) or 18
+                for j=index+1,math.min(#route,index+(node.ramp and 32 or 4)) do
                     if route[j].drop or route[j].ramp~=node.ramp or (route[j].p-actual_floor.Position).Magnitude>reach then break end
                     last=j
                 end
@@ -1343,11 +1343,13 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             local supported=node.drop or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false,zone~=nil)
             local radius=node.drop and 2.2 or 1.25
             if node.ramp and next_index<#route and route[next_index+1].ramp==node.ramp then
-                radius=math.clamp(humanoid.WalkSpeed*.12,1.5,2.6)
+                radius=math.clamp(humanoid.WalkSpeed*.18,2.4,4.5)
             elseif zone and (next_index==#route or (route[next_index+1] and route[next_index+1].drop)) then
                 radius=1
             end
-            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,node.drop and 2.8 or 2,radius,not node.drop) then
+            local tolerance=node.drop and 2.8 or 2
+            if node.ramp and radius>2 then tolerance=math.max(tolerance,radius*.85) end
+            if not supported or not walk_segment(humanoid,root,target,current,timeout,nil,tolerance,radius,not node.drop) then
                 if zone then
                     last_reason=supported and "Movement stalled" or "Unsupported terrain"
                     session.diagnostics.record("navigation","terrain_retry",{reason=last_reason,position=session.diagnostics.vec(root.Position),goal=session.diagnostics.vec(target)})
@@ -2538,20 +2540,36 @@ do
                 local point=wp.Position
                 local floor=route_cache.waypoint_floor(point,params)
                 if floor then point=floor.Position+Vector3.new(0,3,0) end
-                if not jump and floor and floor.Normal.Y<.985 and landed() then
-                    for j=i+1,math.min(i+6,#points) do
+                local handoff=false
+                if floor and floor.Normal.Y<.985 and landed() then
+                    -- Collect the straight run first. Validate longest-first so a
+                    -- long slope doesn't repeat the same casts for every sample.
+                    local goals={[i]=point}
+                    local last=i
+                    local reach=math.clamp(humanoid.WalkSpeed*4.5,32,112)
+                    for j=i+1,math.min(i+28,#points) do
                         if points[j].Action~=Enum.PathWaypointAction.Walk then break end
                         local hit=route_cache.waypoint_floor(points[j].Position,params)
-                        if not hit or hit.Instance~=floor.Instance then break end
-                        local nextPoint=hit.Position+Vector3.new(0,3,0)
-                        if not route_cache.clear_walk(humanoid,root,nextPoint,params,32) then break end
-                        point,through=nextPoint,j
+                        if not hit or decorative_surface(hit.Instance) then break end
+                        goals[j]=hit.Position+Vector3.new(0,3,0)
+                        if (goals[j]-root.Position).Magnitude>reach+6 then break end
+                        if not route_cache.aligned_goals(goals,i,j,root.Position) then break end
+                        last=j
+                        if hit.Normal.Y>=.985 then break end
+                    end
+                    for j=last,i+1,-1 do
+                        if route_cache.clear_walk(humanoid,root,goals[j],params,reach) then
+                            point,through=goals[j],j
+                            handoff=j<last and route_cache.clear_walk(humanoid,root,goals[j+1],params,reach+6)
+                            break
+                        end
                     end
                 end
                 local delta=point-root.Position
                 navigation_status="Walking to "..name
                 navigation_detail=edge.to.name.." | "..i.."/"..#points.." | Center "..math.floor((fixed-root.Position).Magnitude).." studs"
-                local radius=(jump or math.max(i,through)==#points) and 1.25 or 2
+                local radius=math.max(i,through)==#points and 1.25 or 2
+                if handoff then radius=math.clamp(humanoid.WalkSpeed*.18,2.4,4) end
                 if not walk_segment(humanoid,root,point,current,math.clamp(delta.Magnitude/math.max(1,humanoid.WalkSpeed)+3,4,8),
                     function() return edge.blocked or not active() end,3.5,radius,not jump) then
                     return false
