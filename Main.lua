@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-remote-11",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-remote-12",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.8",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.9",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1575,6 +1575,7 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         for i=1,math.min(args.n,8) do types[i]=typeof(args[i]) end
         session.diagnostics.record("cannon","remote_reply",{count=args.n,types=types})
     end)
+    local requested_at=os.clock()
     local sent,err=pcall(function() remote:FireServer("Red Cannon") end)
     session.diagnostics.record("cannon","remote_request",{remote=remote:GetFullName(),toy="Red Cannon",sent=sent,
         error=not sent and tostring(err):sub(1,160) or nil})
@@ -1582,9 +1583,13 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         reply_connection:Disconnect()
         return result(false,"ToyEvent request failed: "..tostring(err):sub(1,120))
     end
-    local deadline=os.clock()+6
+    -- The previous six-second window ended before a later observed flight.
+    -- Keep observing the original request; never resend during this window.
+    local deadline=math.min(requested_at+15,route_cache.deadline or math.huge)
     local peak_rise,peak_speed,peak_up,peak_travel=0,0,0,0
     local launched=false
+    local launch_delay
+    local delayed_logged=false
     while active() and os.clock()<deadline do
         local delta=root.Position-origin
         local velocity=root.AssemblyLinearVelocity
@@ -1593,13 +1598,21 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         peak_speed=math.max(peak_speed,velocity.Magnitude)
         peak_up=math.max(peak_up,velocity.Y)
         peak_travel=math.max(peak_travel,delta.Magnitude)
+        local elapsed=os.clock()-requested_at
         if air and (delta.Y>10 or (delta.Y>4 and peak_up>45)) then
-            launched=true;break
+            launched=true;launch_delay=elapsed;break
         end
+        if elapsed>=6 and not delayed_logged then
+            delayed_logged=true
+            session.diagnostics.record("cannon","awaiting_delayed_launch",{elapsed_ms=math.round(elapsed*1000),position=session.diagnostics.vec(root.Position),replies=replies})
+        end
+        if delayed_logged then navigation_detail=string.format("Waiting for launch | %.1f/15s",elapsed) end
         RunService.Heartbeat:Wait()
     end
     reply_connection:Disconnect()
     session.diagnostics.record("cannon","launch_observation",{launched=launched,replies=replies,
+        elapsed_ms=math.round((os.clock()-requested_at)*1000),
+        launch_delay_ms=launch_delay and math.round(launch_delay*1000) or nil,
         peak_rise=peak_rise,peak_speed=peak_speed,peak_up=peak_up,peak_travel=peak_travel,
         position=session.diagnostics.vec(root.Position),floor=tostring(humanoid.FloorMaterial)})
     if not active() then return result(false,"Cancelled") end
@@ -1608,7 +1621,7 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         session.diagnostics.record("cannon","activation_failed",{reason=detail})
         return result(false,detail)
     end
-    session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position)})
+    session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position),delay_ms=math.round(launch_delay*1000)})
     navigation_status="Red Cannon flight"
     navigation_detail="Waiting for landing"
     local groundSince
