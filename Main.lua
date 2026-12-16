@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-jumps-4",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-wall-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2757,7 +2757,10 @@ do
                         end
                         local rise=surface.Position.Y-launch.Y
                         riseSeen=rise
-                        if rise<2 or rise>height-.25 or surface.Position.Y+lift>fixed.Y+3 then
+                        -- Rose has a climbable lip just above the free-jump estimate.
+                        -- Allow a contact attempt without changing the humanoid's jump power.
+                        local wallJump=rose and rise>=height-1 and math.abs(surface.Position.Y+lift-fixed.Y)<2
+                        if rise<2 or rise>(wallJump and height+2 or height-.25) or surface.Position.Y+lift>fixed.Y+3 then
                             reason="rise outside jump range";return
                         end
                         if not route_cache.side_support(surface,side,params,1.25,.8)
@@ -2766,14 +2769,15 @@ do
                         end
                         local body=Vector3.new(2.4,4.6,2.4)
                         local origin=launch+up*2.6
-                        local apex=origin+up*height
+                        local clearance=math.max(height,rise+.35)
+                        local apex=origin+up*clearance
                         local span=surface.Position-launch-up*rise
-                        if workspace:Blockcast(CFrame.new(origin),body,up*height,params)
+                        if workspace:Blockcast(CFrame.new(origin),body,up*clearance,params)
                             or workspace:Blockcast(CFrame.new(apex),body,span,params)
-                            or workspace:Blockcast(CFrame.new(apex+span),body,up*(rise-height),params) then
+                            or workspace:Blockcast(CFrame.new(apex+span),body,up*(rise-clearance),params) then
                             reason="blocked jump";return
                         end
-                        return surface.Position+up*lift
+                        return surface.Position+up*lift,wallJump and dir or nil
                     end
                     -- A single fixed sample can miss a shelf between two rises.
                     -- Keep both support checks and revalidate the chosen point at takeoff.
@@ -2864,18 +2868,56 @@ do
                     function() return not active() or not settings.ledge_jumps end,1,1,true)
             end
             if not active() or not settings.ledge_jumps then return end
-            local goalPoint=walked and landed() and landing()
+            local goalPoint,wallDir
+            if walked and landed() then goalPoint,wallDir=landing() end
             if not goalPoint then
                 session.diagnostics.record("navigation","jump_rejected",{field=name,height=height,
                     reason=not walked and "approach failed" or not landed() and "airborne at takeoff" or reason})
                 return
             end
             navigation_status="Jumping to "..name
-            humanoid.Jump=true
-            local ok=walk_segment(humanoid,root,goalPoint,current,2.5,function() return not active() end,1,1.5,false)
+            local ok
+            if wallDir then
+                -- Keep pressing into the wall before takeoff and throughout flight.
+                -- MoveTo would stop driving forward once close to the target X/Z.
+                local elapsed,held,airborne=0,0,false
+                local jumped=false
+                local launchY=root.Position.Y
+                while active() and settings.ledge_jumps and elapsed<2.5 do
+                    humanoid:Move(wallDir,false)
+                    local dt=RunService.Heartbeat:Wait()
+                    if not active() then return end
+                    elapsed+=dt
+                    if not jumped then
+                        local face=workspace:Raycast(root.Position,wallDir*2.2,params)
+                        if face and math.abs(face.Normal.Y)<.4 and landed() then
+                            held+=dt
+                            if held>=.12 then
+                                humanoid.Jump=true
+                                jumped=true
+                            end
+                        else
+                            held=0
+                        end
+                        if not jumped and elapsed>.7 then break end
+                    elseif not landed() then
+                        airborne=true
+                    elseif airborne or root.Position.Y>launchY+2 then
+                        ok=math.abs(root.Position.Y-goalPoint.Y)<2 and root.Position.Y>launchY+2
+                        break
+                    elseif elapsed>1 then break end
+                end
+                if not active() then return end
+                humanoid:Move(Vector3.new(0,0,0),false)
+                session.diagnostics.record("navigation","rose_wall",{contact=jumped,airborne=airborne,
+                    rise=riseSeen,gained=root.Position.Y-launchY,ok=ok==true})
+            else
+                humanoid.Jump=true
+                ok=walk_segment(humanoid,root,goalPoint,current,2.5,function() return not active() end,1,1.5,false)
+            end
             if not active() then return end
             settle()
-            local reached=ok and landed() and at_position(root,goalPoint,2) and root.Position.Y>start.Y+1
+            local reached=ok and landed() and (wallDir~=nil or at_position(root,goalPoint,2)) and root.Position.Y>start.Y+1
             session.diagnostics.record("navigation","ledge_jump",{field=name,ok=reached,height=height})
             return reached
         end
