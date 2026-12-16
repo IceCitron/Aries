@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-wall-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-wall-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2878,39 +2878,68 @@ do
             navigation_status="Jumping to "..name
             local ok
             if wallDir then
-                -- Keep pressing into the wall before takeoff and throughout flight.
-                -- MoveTo would stop driving forward once close to the target X/Z.
+                -- Lock the inward wall normal before takeoff. Keep that heading
+                -- above the lip, where a horizontal ray no longer hits the wall.
                 local elapsed,held,airborne=0,0,false
                 local jumped=false
                 local launchY=root.Position.Y
-                while active() and settings.ledge_jumps and elapsed<2.5 do
-                    humanoid:Move(wallDir,false)
-                    local dt=RunService.Heartbeat:Wait()
-                    if not active() then return end
-                    elapsed+=dt
-                    if not jumped then
-                        local face=workspace:Raycast(root.Position,wallDir*2.2,params)
-                        if face and math.abs(face.Normal.Y)<.4 and landed() then
-                            held+=dt
-                            if held>=.12 then
-                                humanoid.Jump=true
-                                jumped=true
+                local heading=wallDir
+                local originalRotate=humanoid.AutoRotate
+                local gyro,drive
+                local function press()
+                    if active() and settings.ledge_jumps then humanoid:Move(heading,false) end
+                end
+                local success,err=pcall(function()
+                    -- Reapply movement after player input and before each physics step.
+                    drive=RunService.PreSimulation:Connect(press)
+                    while active() and settings.ledge_jumps and elapsed<2.5 do
+                        press()
+                        local dt=RunService.Heartbeat:Wait()
+                        if not active() or not settings.ledge_jumps then break end
+                        elapsed+=dt
+                        if not jumped then
+                            local face=workspace:Raycast(root.Position,heading*2.2,params)
+                            if face and math.abs(face.Normal.Y)<.4 and landed() then
+                                if not gyro then
+                                    heading=Vector3.new(-face.Normal.X,0,-face.Normal.Z).Unit
+                                    gyro=Instance.new("BodyGyro")
+                                    gyro.Name="AriesWallFacing"
+                                    gyro.MaxTorque=Vector3.new(0,30000,0)
+                                    gyro.P=5000
+                                    gyro.D=450
+                                    gyro.CFrame=CFrame.lookAt(root.Position,root.Position+heading)
+                                    humanoid.AutoRotate=false
+                                    gyro.Parent=root
+                                end
+                                local aligned=root.CFrame.LookVector:Dot(heading)>.99
+                                held=aligned and held+dt or 0
+                                if held>=.12 then
+                                    press()
+                                    humanoid.Jump=true
+                                    jumped=true
+                                end
+                            else
+                                held=0
                             end
-                        else
-                            held=0
-                        end
-                        if not jumped and elapsed>.7 then break end
-                    elseif not landed() then
-                        airborne=true
-                    elseif airborne or root.Position.Y>launchY+2 then
-                        ok=math.abs(root.Position.Y-goalPoint.Y)<2 and root.Position.Y>launchY+2
-                        break
-                    elseif elapsed>1 then break end
+                            if not jumped and elapsed>1.2 then break end
+                        elseif not landed() then
+                            airborne=true
+                        elseif airborne or root.Position.Y>launchY+2 then
+                            ok=math.abs(root.Position.Y-goalPoint.Y)<2 and root.Position.Y>launchY+2
+                            break
+                        elseif elapsed>1.65 then break end
+                    end
+                end)
+                if drive then drive:Disconnect() end
+                if gyro then
+                    gyro:Destroy()
+                    if humanoid.Parent then humanoid.AutoRotate=originalRotate end
                 end
                 if not active() then return end
                 humanoid:Move(Vector3.new(0,0,0),false)
                 session.diagnostics.record("navigation","rose_wall",{contact=jumped,airborne=airborne,
-                    rise=riseSeen,gained=root.Position.Y-launchY,ok=ok==true})
+                    direction=session.diagnostics.vec(heading),rise=riseSeen,gained=root.Position.Y-launchY,
+                    ok=ok==true,error=not success and tostring(err) or nil})
             else
                 humanoid.Jump=true
                 ok=walk_segment(humanoid,root,goalPoint,current,2.5,function() return not active() end,1,1.5,false)
