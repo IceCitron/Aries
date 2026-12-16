@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-8",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-remote-9",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -333,7 +333,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -1381,8 +1381,8 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     return false,last_reason
 end
 
--- Red Cannon assistance uses the game's normal mobile interaction.
--- No remote is guessed and the server's unlock requirements remain in force.
+-- Red Cannon assistance uses a single ToyEvent activation after approach.
+-- Server-side unlock and eligibility requirements remain in force.
 local cannon_fields={["Mountain Top Field"]=true,["Coconut Field"]=true,["Pepper Patch"]=true}
 local function find_red_cannon()
     local toys=workspace:FindFirstChild("Toys")
@@ -1516,123 +1516,27 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     local function airborne()
         return root.Position.Y-origin.Y>10 and humanoid.FloorMaterial==Enum.Material.Air
     end
-    local held=false
-    if prompt and prompt.Parent and prompt.Enabled then
-        navigation_status="Using Red Cannon prompt"
-        held=pcall(function() prompt:InputHoldBegin() end)
-        if held then
-            local untilTime=os.clock()+prompt.HoldDuration+.1
-            while active() and not airborne() and os.clock()<untilTime do task.wait(.05) end
-            pcall(function() prompt:InputHoldEnd() end)
-        end
+    -- Request the toy's normal server action exactly once, only at its
+    -- activation point. The server remains responsible for eligibility.
+    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+    local remote=events and events:FindFirstChild("ToyEvent")
+    if not remote or not remote:IsA("RemoteEvent") then
+        session.diagnostics.record("cannon","activation_failed",{reason="ToyEvent unavailable"})
+        return result(false,"Red Cannon ToyEvent unavailable")
     end
-    if not active() then return result(false,"Cancelled") end
-    local firstButton
-    local function tap_visible_button(mouse)
-        local chosen
-        for _,label in ipairs(pg:GetDescendants()) do
-            if not (label:IsA("TextButton") or label:IsA("TextLabel")) or label:IsDescendantOf(gui) then continue end
-            local text=normalize_name(label.ContentText or label.Text):gsub("^tap","")
-            if text~="useredcannon" and text~="usetheredcannon" and text~="fireredcannon" and text~="firetheredcannon"
-                and text~="launchredcannon" and text~="activateredcannon" and text~="redcannon" then continue end
-            local button=label:IsA("TextButton") and label or label:FindFirstAncestorWhichIsA("GuiButton")
-            -- Mobile can render the action caption beside a separate Tap control.
-            if not button and text=="firetheredcannon" and label.Parent~=pg then
-                for _,item in ipairs(label.Parent:GetChildren()) do
-                    if item:IsA("TextButton") and item.Visible and item.Active and item.Interactable
-                        and normalize_name(item.ContentText or item.Text)=="tap" then
-                        if button then return false,"ambiguous" end
-                        button=item
-                    end
-                end
-            end
-            if not button or not button.Active or not button.Interactable then continue end
-            local node=label
-            while node and node~=pg do
-                if (node:IsA("GuiObject") and not node.Visible) or (node:IsA("ScreenGui") and not node.Enabled) then break end
-                node=node.Parent
-            end
-            if node~=pg or button.AbsoluteSize.X<8 or button.AbsoluteSize.Y<8 then continue end
-            if chosen and chosen~=button then return false,"ambiguous" end
-            chosen=button
-        end
-        if not chosen then return false,"no visible button" end
-        -- Test the exposed portion of the actual control, including the
-        -- upper strip when a menu overlaps the bottom of the banner.
-        local function exposed(x,y)
-            for _,hit in ipairs(pg:GetGuiObjectsAtPosition(x,y)) do
-                if hit==chosen then return true end
-                if hit:IsA("GuiButton") or hit:IsA("TextBox") then return false end
-                if hit:IsDescendantOf(chosen) then return true end
-                if hit.Active or hit.BackgroundTransparency~=1 then return false end
-                if hit:IsA("ImageLabel") and hit.ImageTransparency~=1 then return false end
-                if hit:IsA("TextLabel") and hit.Text~="" and hit.TextTransparency~=1 then return false end
-            end
-            return false
-        end
-        local corner,size=chosen.AbsolutePosition,chosen.AbsoluteSize
-        local pos
-        for _,fy in ipairs({.5,.22,.78}) do
-            for _,fx in ipairs({.5,.22,.78}) do
-                local x,y=math.floor(corner.X+size.X*fx),math.floor(corner.Y+size.Y*fy)
-                if exposed(x,y) then pos={X=x,Y=y};break end
-            end
-            if pos then break end
-        end
-        if not pos then return false,"covered" end
-        if not active() or not close() or airborne() then return false,"left platform" end
-        local vim=game:GetService("VirtualInputManager")
-        if mouse and chosen~=firstButton then return false,"button changed" end
-        firstButton=chosen
-        local activated=false
-        local connection=chosen.Activated:Connect(function() activated=true end)
-        local sent,err=pcall(function()
-            if mouse then
-                vim:SendMouseButtonEvent(pos.X,pos.Y,0,true,game,0)
-                task.wait(.08)
-                vim:SendMouseButtonEvent(pos.X,pos.Y,0,false,game,0)
-            else
-                vim:SendTouchEvent(3,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
-                task.wait(.12)
-                vim:SendTouchEvent(3,Enum.UserInputState.End.Value,pos.X,pos.Y)
-            end
-        end)
-        local untilTime=os.clock()+.8
-        while active() and not activated and not airborne() and os.clock()<untilTime do task.wait(.05) end
-        connection:Disconnect()
-        session.diagnostics.record("cannon","input_result",{method=mouse and "mouse" or "touch",
-            sent=sent,activated=activated,x=pos.X,y=pos.Y,error=not sent and tostring(err):sub(1,120) or nil})
-        if activated or airborne() then return true,"button activated" end
-        if not mouse and active() and close() and humanoid.FloorMaterial~=Enum.Material.Air then
-            return tap_visible_button(true)
-        end
-        return true,sent and "no button response" or "input unavailable"
-    end
-    local scanAt=os.clock()+(held and 1 or 0)
-    local deadline=scanAt+3
-    local detail="no visible button"
-    navigation_status="Checking Red Cannon activation"
-    while active() and not airborne() and os.clock()<deadline do
-        if os.clock()>=scanAt then
-            local ok,tapped,reason=pcall(tap_visible_button)
-            detail=ok and reason or "touch unavailable"
-            if not ok or tapped then
-                scanAt=math.huge
-                deadline=os.clock()+3
-                if ok then
-                    navigation_status="Checking Red Cannon launch"
-                    session.diagnostics.record("cannon","button_tap",{result=detail})
-                end
-            else
-                scanAt=os.clock()+.25
-            end
-        end
-        task.wait(.05)
-    end
+    if not active() or not close() then return result(false,"Cancelled or left platform") end
+    navigation_status="Activating Red Cannon"
+    navigation_detail="Waiting for server launch"
+    local sent,err=pcall(function() remote:FireServer("Red Cannon") end)
+    session.diagnostics.record("cannon","remote_request",{remote=remote.Name,toy="Red Cannon",sent=sent,
+        error=not sent and tostring(err):sub(1,160) or nil})
+    if not sent then return result(false,"ToyEvent request failed: "..tostring(err):sub(1,120)) end
+    local deadline=os.clock()+4
+    while active() and not airborne() and os.clock()<deadline do task.wait(.05) end
     if not active() then return result(false,"Cancelled") end
     if not airborne() then
-        session.diagnostics.record("cannon","activation_failed",{reason=detail})
-        return result(false,"No launch detected ("..detail..")")
+        session.diagnostics.record("cannon","activation_failed",{reason="No launch after ToyEvent"})
+        return result(false,"No launch detected after ToyEvent")
     end
     session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position)})
     navigation_status="Red Cannon flight"
