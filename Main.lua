@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-4",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-5",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -414,7 +414,7 @@ end
 local stop_hive_claim=function() end
 local generation=0
 local navigation_status="Idle"
-local navigation_detail="Select a field and tap Walk"
+local navigation_detail="Select a field to start walking"
 local route_cache={entries={},busy=false,epoch=0,warming=false,stats={hits=0,prepared=0,plans=0,replans=0,stalls=0}}
 function route_cache.restore_auto_jump()
     local h=route_cache.autoJumpOwner
@@ -1556,35 +1556,32 @@ local function use_red_cannon(humanoid,root,field_cf,current)
         vim:SendTouchEvent(3,Enum.UserInputState.End.Value,pos.X,pos.Y)
         return true,"tap sent"
     end
-    local deadline=os.clock()+12
     local scanAt=os.clock()+(held and 1 or 0)
-    local notifyAt=scanAt+3
-    local detail="waiting"
+    local deadline=scanAt+3
+    local detail="no visible button"
+    navigation_status="Checking Red Cannon activation"
     while active() and not airborne() and os.clock()<deadline do
-        if os.clock()>=scanAt and os.clock()<notifyAt then
+        if os.clock()>=scanAt then
             local ok,tapped,reason=pcall(tap_visible_button)
             detail=ok and reason or "touch unavailable"
-            scanAt=ok and not tapped and os.clock()+.25 or math.huge
-            if tapped and ok then
-                navigation_status="Red Cannon tapped"
-                notifyAt=os.clock()+2
-                session.diagnostics.record("cannon","button_tap",{result=detail})
+            if not ok or tapped then
+                scanAt=math.huge
+                deadline=os.clock()+3
+                if ok then
+                    navigation_status="Checking Red Cannon launch"
+                    session.diagnostics.record("cannon","button_tap",{result=detail})
+                end
+            else
+                scanAt=os.clock()+.25
             end
-            if not active() or airborne() then break end
-        end
-        if os.clock()>=notifyAt then
-            scanAt=math.huge
-            session.diagnostics.record("cannon","manual_fallback",{reason=detail})
-            notifyAt=math.huge
-            navigation_status="Tap the in-game Red Cannon button"
-            pcall(function()
-                game:GetService("StarterGui"):SetCore("SendNotification",{Title="Aries",Text=navigation_status,Duration=6})
-            end)
         end
         task.wait(.05)
     end
     if not active() then return result(false,"Cancelled") end
-    if not airborne() then return result(false,"Red Cannon launch not detected") end
+    if not airborne() then
+        session.diagnostics.record("cannon","activation_failed",{reason=detail})
+        return result(false,"No launch detected ("..detail..")")
+    end
     session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position)})
     navigation_status="Red Cannon flight"
     navigation_detail="Waiting for landing"
@@ -4828,14 +4825,14 @@ local function request_hive_claim(hive,current)
     end
     local id=hive:FindFirstChild("HiveID")
     if not id or not (id:IsA("IntValue") or id:IsA("NumberValue") or id:IsA("StringValue")) then
-        hive_status="HiveID unavailable; claim manually"
-        return
+        hive_status="HiveID unavailable"
+        return "retry"
     end
     local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
     local remote=events and events:FindFirstChild("ClaimHive")
     if not remote or not remote:IsA("RemoteEvent") then
-        hive_status="ClaimHive event unavailable; claim manually"
-        return
+        hive_status="ClaimHive event unavailable"
+        return "retry"
     end
     local existing=get_owned_hive()
     if existing then
@@ -4845,8 +4842,8 @@ local function request_hive_claim(hive,current)
     hive_status="Requesting hive "..tostring(id.Value)
     local ok=pcall(function() remote:FireServer(id.Value) end)
     if not ok then
-        hive_status="Claim request failed; use Claim Hive manually"
-        return
+        hive_status="Claim request failed"
+        return "retry"
     end
     local deadline=os.clock()+5
     while os.clock()<deadline and current==hive_generation and session.active do
@@ -4861,7 +4858,8 @@ local function request_hive_claim(hive,current)
         task.wait(.2)
     end
     if current==hive_generation and session.active then
-        hive_status="Claim not confirmed; tap Claim Hive manually"
+        hive_status="Claim not confirmed"
+        return "retry"
     end
 end
 
@@ -4908,14 +4906,14 @@ local function claim_hive(startup)
             end
             if not active() then return end
             if not stable_since or os.clock()>=deadline then
-                hive_status="Hive or character data unavailable; use manual claim"
+                hive_status="Hive or character data unavailable"
                 return
             end
             for attempt=1,6 do
                 if not active() then return end
                 if get_owned_hive() then hive_status="You already own a hive";return end
                 if player.Character~=character or not root.Parent or humanoid.Health<=0 then
-                    hive_status="Character changed; use manual claim"
+                    hive_status="Character changed"
                     return
                 end
                 hive_status="Finding available hive"
@@ -4946,18 +4944,24 @@ local function claim_hive(startup)
                     if get_owned_hive() then hive_status="You already own a hive";return end
                     if not target_changed() then
                         if not at_position(root,position,6) then
-                            hive_status="Cannot reach claim pad; use manual claim"
-                            return
+                            hive_status="Cannot reach claim pad"
+                            task.wait(.5)
+                            continue
                         end
                         hive_status="Standing on hive claim platform"
                         task.wait(.35)
                         if not active() then return end
                         if player.Character~=character or not root.Parent or humanoid.Health<=0 then
-                            hive_status="Character changed; use manual claim";return
+                            hive_status="Character changed";return
                         end
                         if not target_changed() then
-                            if not at_position(root,position,6) then hive_status="Moved away from claim pad";return end
-                            if request_hive_claim(target_hive,current)~="taken" then return end
+                            if not at_position(root,position,6) then hive_status="Returning to claim pad";continue end
+                            local outcome=request_hive_claim(target_hive,current)
+                            if outcome=="retry" then
+                                task.wait(math.min(attempt,3))
+                                continue
+                            end
+                            if outcome~="taken" then return end
                         end
                     end
                 end
@@ -4965,7 +4969,7 @@ local function claim_hive(startup)
                 hive_status="Hive no longer available; finding another"
                 task.wait(.25)
             end
-            if active() then hive_status="No hive claimed after six attempts; use manual claim" end
+            if active() and not get_owned_hive() then hive_status="Hive claim stopped after six attempts | "..hive_status end
         end)
         if current==hive_generation then
             if nav_id~=generation then hive_status="Stopped"
@@ -5819,7 +5823,7 @@ nav_live.TextWrapped=true
 local farm_state_card,farm_state_live=card(farming,"Farming: Idle",80)
 farm_state_card.LayoutOrder=91
 farm_state_live.TextWrapped=true
-local detail_card,nav_detail_live=card(farming,"Select a field and tap Walk",220)
+local detail_card,nav_detail_live=card(farming,"Select a field to start walking",220)
 detail_card.LayoutOrder=93
 detail_card.Visible=false
 nav_detail_live.TextWrapped=true
