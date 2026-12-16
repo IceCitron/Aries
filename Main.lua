@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-wall-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-wall-3",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2885,12 +2885,17 @@ do
                 local launchY=root.Position.Y
                 local heading=wallDir
                 local originalRotate=humanoid.AutoRotate
-                local gyro,drive
+                local drive,contact,jumpAt
                 local function press()
-                    if active() and settings.ledge_jumps then humanoid:Move(heading,false) end
+                    if not active() or not settings.ledge_jumps then return end
+                    humanoid:Move(heading,false)
+                    -- Some input controllers clear Jump before the next physics step.
+                    if jumpAt and not airborne and elapsed-jumpAt<.22 and landed() then
+                        humanoid.Jump=true
+                    end
                 end
                 local success,err=pcall(function()
-                    -- Reapply movement after player input and before each physics step.
+                    humanoid.AutoRotate=true
                     drive=RunService.PreSimulation:Connect(press)
                     while active() and settings.ledge_jumps and elapsed<2.5 do
                         press()
@@ -2900,25 +2905,18 @@ do
                         if not jumped then
                             local face=workspace:Raycast(root.Position,heading*2.2,params)
                             if face and math.abs(face.Normal.Y)<.4 and landed() then
-                                if not gyro then
+                                if not contact then
                                     heading=Vector3.new(-face.Normal.X,0,-face.Normal.Z).Unit
-                                    gyro=Instance.new("BodyGyro")
-                                    gyro.Name="AriesWallFacing"
-                                    gyro.MaxTorque=Vector3.new(0,30000,0)
-                                    gyro.P=5000
-                                    gyro.D=450
-                                    gyro.CFrame=CFrame.lookAt(root.Position,root.Position+heading)
-                                    humanoid.AutoRotate=false
-                                    gyro.Parent=root
+                                    contact=true
                                 end
-                                local aligned=root.CFrame.LookVector:Dot(heading)>.99
-                                held=aligned and held+dt or 0
+                                -- Wall contact starts the timer even if rotation lags.
+                                held+=dt
                                 if held>=.12 then
-                                    press()
-                                    humanoid.Jump=true
+                                    jumpAt=elapsed
                                     jumped=true
+                                    press()
                                 end
-                            else
+                            elseif not landed() then
                                 held=0
                             end
                             if not jumped and elapsed>1.2 then break end
@@ -2927,17 +2925,14 @@ do
                         elseif airborne or root.Position.Y>launchY+2 then
                             ok=math.abs(root.Position.Y-goalPoint.Y)<2 and root.Position.Y>launchY+2
                             break
-                        elseif elapsed>1.65 then break end
+                        elseif elapsed-jumpAt>.55 then break end
                     end
                 end)
                 if drive then drive:Disconnect() end
-                if gyro then
-                    gyro:Destroy()
-                    if humanoid.Parent then humanoid.AutoRotate=originalRotate end
-                end
+                if humanoid.Parent then humanoid.AutoRotate=originalRotate end
                 if not active() then return end
                 humanoid:Move(Vector3.new(0,0,0),false)
-                session.diagnostics.record("navigation","rose_wall",{contact=jumped,airborne=airborne,
+                session.diagnostics.record("navigation","rose_wall",{contact=contact==true,jump_requested=jumped,airborne=airborne,
                     direction=session.diagnostics.vec(heading),rise=riseSeen,gained=root.Position.Y-launchY,
                     ok=ok==true,error=not success and tostring(err) or nil})
             else
