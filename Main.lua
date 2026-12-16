@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smooth-ramps-3",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-recovery-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2805,7 +2805,8 @@ local function navigate(target_override,label_override)
                 if not active() or humanoid.FloorMaterial==Enum.Material.Air then return false end
                 if target_override then
                     local d=root.Position-cf.Position
-                    return Vector2.new(d.X,d.Z).Magnitude<=5 and math.abs(d.Y)<=math.max(7,size.Y*.5+5)
+                    local radius=label_override=="Owned hive" and 2.5 or 5
+                    return Vector2.new(d.X,d.Z).Magnitude<=radius and math.abs(d.Y)<=math.max(7,size.Y*.5+5)
                 end
                 local p=cf:PointToObjectSpace(root.Position)
                 if math.abs(p.X)>size.X*.49 or math.abs(p.Z)>size.Z*.49
@@ -4917,7 +4918,7 @@ function route_cache.warm(id,character,root,direction)
     end)
 end
 
--- Single conversion request, only at the player's confirmed owned hive.
+-- Recheck ownership and position before each conversion attempt.
 -- Pollen changes are observed rather than assuming that the request succeeded.
 convert_at_owned_hive=function(id)
     local hive=get_owned_hive()
@@ -4927,58 +4928,66 @@ convert_at_owned_hive=function(id)
     local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
     local remote=events and events:FindFirstChild("PlayerHiveCommand")
     if not remote or not remote:IsA("RemoteEvent") then return false,"Hive conversion event unavailable" end
-    farm_status="Returning to owned hive"
-    local reached,reason=wait_farm_navigation(id,navigate(pad,"Owned hive"),310)
-    if not farm_active(id) then return false,"Cancelled" end
-    if not reached then return false,"Hive route failed: "..reason end
     local character=player.Character
     local root=character and character:FindFirstChild("HumanoidRootPart")
-    if not settings.convert then return false,"Auto Convert disabled" end
-    if not root or not pad.Parent or not hive_owned_by_player(hive) then return false,"Hive ownership unavailable" end
-    local delta=root.Position-pad.Position
-    if Vector2.new(delta.X,delta.Z).Magnitude>7 or math.abs(delta.Y)>10 then
-        return false,"Not close enough to owned hive"
+    local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+    local function valid()
+        return farm_active(id) and settings.convert and root and root.Parent==character
+            and player.Character==character and humanoid and humanoid.Health>0
+            and pad.Parent and hive_owned_by_player(hive)
     end
-    route_cache.warm(id,character,root,"field")
-    local before=read_stat("Pollen")
-    if before==nil then return false,"Pollen stat unavailable" end
-    if before<=0 then return true,"Backpack empty" end
-    -- Avoid toggling an already active conversion if it is visibly progressing.
-    farm_status="Checking conversion"
-    task.wait(1.2)
-    if not farm_active(id) then return false,"Cancelled" end
-    local current_pollen=read_stat("Pollen")
-    if current_pollen==nil then return false,"Pollen stat unavailable" end
-    if current_pollen>=before then
-        if not settings.convert then return false,"Auto Convert disabled" end
-        if not root.Parent or player.Character~=character or not hive_owned_by_player(hive) then return false,"Hive ownership or character changed" end
-        local distance=root.Position-pad.Position
-        if Vector2.new(distance.X,distance.Z).Magnitude>7 or math.abs(distance.Y)>10 then return false,"Moved away from owned hive" end
-        local ok=pcall(function() remote:FireServer("ToggleHoneyMaking") end)
-        if not ok then return false,"Conversion request failed" end
+    local function on_pad(radius)
+        local d=root.Position-pad.Position
+        return Vector2.new(d.X,d.Z).Magnitude<=radius and math.abs(d.Y)<=7
+            and humanoid.FloorMaterial~=Enum.Material.Air
     end
-    farm_status="Making honey"
     local deadline=os.clock()+600
-    local last_progress=os.clock()
-    local last=current_pollen
-    local next_warm=os.clock()+12
-    while farm_active(id) and os.clock()<deadline do
-        if os.clock()>=next_warm then
-            next_warm=os.clock()+12
-            route_cache.warm(id,character,root,"field")
+    local attempts,returns=0,0
+    local last,progress,missing,away
+    local check_until
+    while valid() and os.clock()<deadline do
+        local t=os.clock()
+        local pollen=backpack_stats()
+        if pollen and pollen<=0 then return true,"Conversion complete" end
+        if not on_pad(check_until and 5 or 2.5) then
+            away=away or t
+            if not check_until or t-away>=.75 then
+                if returns>=3 then return false,"Could not stay on owned hive pad" end
+                returns+=1
+                farm_status="Returning to owned hive"
+                local reached,reason=wait_farm_navigation(id,navigate(pad,"Owned hive"),310)
+                if not reached then return false,"Hive route failed: "..tostring(reason) end
+                check_until,last,progress,away,missing=nil,nil,nil,nil,nil
+                continue
+            end
+        elseif pollen==nil then
+            missing=missing or t
+            if t-missing>=5 then return false,"Pollen stat unavailable" end
+        else
+            away,missing=nil,nil
+            check_until=check_until or t+1.2
+            if last and pollen<last then progress=t end
+            last=pollen
+            if progress and t-progress>=15 then
+                session.diagnostics.record("navigation","conversion_stall",{pollen=pollen,attempts=attempts,returns=returns})
+                if attempts>=2 then return false,"Conversion stalled at owned hive" end
+                -- Recenter if needed and observe again before retrying a toggle.
+                check_until,progress=nil,nil
+                continue
+            end
+            if not progress and t>=check_until then
+                if not on_pad(2.5) then check_until=nil;continue end
+                if attempts>=2 then return false,"Conversion did not resume" end
+                attempts+=1
+                local ok=pcall(function() remote:FireServer("ToggleHoneyMaking") end)
+                if not ok then return false,"Conversion request failed" end
+                progress=t
+            end
+            farm_status=progress and ("Making honey | "..string.format("%.0f",pollen).." pollen left") or "Checking conversion"
         end
-        if not settings.convert then return false,"Auto Convert disabled" end
-        if player.Character~=character or not hive_owned_by_player(hive) then return false,"Hive or character changed" end
-        local now=read_stat("Pollen")
-        if now==nil then return false,"Pollen stat unavailable" end
-        if now<=0 then return true,"Conversion complete" end
-        if now<last then last_progress=os.clock() end
-        if os.clock()-last_progress>35 then return false,"Conversion not progressing; check hive Make Honey action" end
-        last=now
-        farm_status="Making honey | "..string.format("%.0f",now).." pollen left"
-        task.wait(.5)
+        task.wait(.25)
     end
-    return false,"Conversion cancelled or timed out"
+    return false,"Conversion cancelled, hive changed or timed out"
 end
 
 local function request_hive_claim(hive,current)
