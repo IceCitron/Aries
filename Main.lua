@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="automatic-routing-14",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="automatic-routing-15",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1381,8 +1381,286 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
     return false,last_reason
 end
 
--- Cannon routing is temporarily unavailable until the complete activation contract is verified.
--- Field navigation continues using the existing autonomous walking planners.
+-- Red Cannon assistance uses the game's normal mobile interaction.
+-- No remote is guessed and the server's unlock requirements remain in force.
+local cannon_fields={["Mountain Top Field"]=true,["Coconut Field"]=true,["Pepper Patch"]=true}
+local function find_red_cannon()
+    local toys=workspace:FindFirstChild("Toys")
+    local exact=toys and toys:FindFirstChild("Red Cannon")
+    if exact and (exact:IsA("Model") or exact:IsA("BasePart")) then return exact end
+    for _,object in ipairs(workspace:GetDescendants()) do
+        if normalize_name(object.Name)=="redcannon" and (object:IsA("Model") or object:IsA("BasePart")) then
+            return object
+        end
+    end
+end
+local function use_red_cannon(humanoid,root,field_cf,current)
+    local function active()
+        return navigation_active(current,humanoid) and root.Parent==humanoid.Parent
+    end
+    local function result(ok,reason)
+        session.diagnostics.record("cannon","result",{ok=ok,reason=reason,position=session.diagnostics.vec(root.Position)})
+        return ok,reason
+    end
+    local cannon=find_red_cannon()
+    if not cannon then return result(false,"Red Cannon not found") end
+    if field_cf and field_cf.Position.Y-root.Position.Y<12 then return result(false,"Already near field elevation") end
+    local prompt,pad
+    for _,item in ipairs(cannon:GetDescendants()) do
+        if item:IsA("ProximityPrompt") and item.Enabled and not prompt then prompt=item end
+        if item:IsA("BasePart") then
+            local n=normalize_name(item.Name)
+            if n=="platform" then pad=item elseif not pad and (n=="pad" or n=="activationpad") then pad=item end
+        end
+    end
+    local function anchor()
+        local parent=prompt and prompt.Parent
+        if parent and parent:IsA("Attachment") then return parent.WorldPosition end
+        if parent and parent:IsA("BasePart") then return parent.Position end
+        if pad and pad.Parent then return pad.Position+Vector3.new(0,pad.Size.Y/2,0) end
+        return zone_bounds(cannon).Position
+    end
+    if not prompt and not pad then return result(false,"No Red Cannon prompt or platform found") end
+    local standing
+    if pad and not prompt then
+        local marker=anchor()
+        local ground=ground_params(humanoid.Parent,root)
+        ground.FilterDescendantsInstances={humanoid.Parent,cannon}
+        local hit=workspace:Raycast(marker+Vector3.new(0,1,0),Vector3.new(0,-23,0),ground)
+        if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
+            standing=hit.Position+Vector3.new(0,3,0)
+        end
+    end
+    local function close()
+        local d=root.Position-(standing or anchor())
+        if prompt then return d.Magnitude<=prompt.MaxActivationDistance end
+        return d.X*d.X+d.Z*d.Z<=9 and math.abs(d.Y)<=5
+    end
+    local params=ground_params(humanoid.Parent,root)
+    local candidates={}
+    local function candidate(goal)
+        local d=goal-(standing or anchor())
+        if prompt then
+            if d.Magnitude>prompt.MaxActivationDistance then return end
+        elseif d.X*d.X+d.Z*d.Z>9 or math.abs(d.Y)>5 then return end
+        for _,other in ipairs(candidates) do
+            if (other-goal).Magnitude<1 then return end
+        end
+        table.insert(candidates,goal)
+    end
+    local function add(p)
+        local hit=workspace:Raycast(p+Vector3.new(0,4,0),Vector3.new(0,-14,0),params)
+        if not hit or hit.Normal.Y<.5 or decorative_surface(hit.Instance) then return end
+        candidate(hit.Position+Vector3.new(0,3,0))
+    end
+    if pad then
+        local top=pad.Position+Vector3.new(0,pad.Size.Y/2,0)
+        if standing then candidate(standing) else add(top) end
+        -- Activation pads may be non-collidable. Keep the measured location
+        -- as a planning target even when the center ray misses.
+        if not standing then candidate(top+Vector3.new(0,3,0)) end
+        for i=0,7 do
+            local a=i*math.pi/4
+            add(top+Vector3.new(math.cos(a)*2.5,0,math.sin(a)*2.5))
+        end
+    end
+    if prompt then
+        local r=math.min(5,prompt.MaxActivationDistance*.6)
+        for i=0,7 do
+            local a=i*math.pi/4
+            add(anchor()+Vector3.new(math.cos(a)*r,0,math.sin(a)*r))
+        end
+        add(anchor())
+        if #candidates==0 then candidate(anchor()) end
+    end
+    table.sort(candidates,function(a,b) return (a-root.Position).Magnitude<(b-root.Position).Magnitude end)
+    session.diagnostics.record("cannon","approach",{prompt=prompt~=nil,pad=pad~=nil,goals=#candidates,position=session.diagnostics.vec(anchor())})
+    local graphTried=false
+    for i=1,math.min(3,#candidates) do
+        if not active() or close() then break end
+        navigation_status="Walking to Red Cannon"
+        local p=candidates[i]
+        route_cache.stats.plans+=1
+        local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=false,WaypointSpacing=4})
+        local ok=session.diagnostics.compute(path,root.Position,p,"cannon")
+        if ok and path.Status==Enum.PathStatus.Success and active() then
+            if pad and not prompt then
+                local points=path:GetWaypoints()
+                local last=points[#points]
+                local floor=last and route_cache.waypoint_floor(last.Position,params)
+                if floor and not decorative_surface(floor.Instance) then
+                    local d=floor.Position-anchor()
+                    if d.X*d.X+d.Z*d.Z<=9 and d.Y>=-22 and d.Y<=2 then
+                        p=floor.Position+Vector3.new(0,3,0)
+                        standing=p
+                    end
+                end
+            end
+            session.diagnostics.record("cannon","walk_target",{goal=session.diagnostics.vec(p)})
+            follow_field_path(path,humanoid,root,p,current,nil,close)
+        end
+        path:Destroy()
+        if active() and not close() and not graphTried and math.abs(root.Position.Y-p.Y)>7 then
+            graphTried=true
+            route_cache.cannon_graph(humanoid,root,cannon,p,current,params,active)
+        end
+        if active() and not close() then
+            local _,why=approach_field(humanoid,root,CFrame.new(p),Vector3.new(4,1,4),current,20,cannon,i>1)
+            session.diagnostics.record("cannon","walk",{goal=session.diagnostics.vec(p),reason=why,position=session.diagnostics.vec(root.Position)})
+        end
+    end
+    if not active() then return result(false,"Cancelled") end
+    if not close() then return result(false,"Cannot reach Red Cannon activation point") end
+    humanoid:MoveTo(root.Position)
+    local origin=root.Position
+    local function airborne()
+        return root.Position.Y-origin.Y>10 and humanoid.FloorMaterial==Enum.Material.Air
+    end
+    local held=false
+    if prompt and prompt.Parent and prompt.Enabled then
+        navigation_status="Using Red Cannon prompt"
+        held=pcall(function() prompt:InputHoldBegin() end)
+        if held then
+            local untilTime=os.clock()+prompt.HoldDuration+.1
+            while active() and not airborne() and os.clock()<untilTime do task.wait(.05) end
+            pcall(function() prompt:InputHoldEnd() end)
+        end
+    end
+    if not active() then return result(false,"Cancelled") end
+    local firstButton
+    local insetX,insetY=0,0
+    pcall(function()
+        local inset=game:GetService("GuiService"):GetGuiInset()
+        insetX,insetY=inset.X,inset.Y
+    end)
+    local function tap_visible_button(mouse)
+        local chosen
+        for _,label in ipairs(pg:GetDescendants()) do
+            if not (label:IsA("TextButton") or label:IsA("TextLabel")) or label:IsDescendantOf(gui) then continue end
+            local text=normalize_name(label.ContentText or label.Text):gsub("^tap","")
+            if text~="useredcannon" and text~="usetheredcannon" and text~="fireredcannon" and text~="firetheredcannon"
+                and text~="launchredcannon" and text~="activateredcannon" and text~="redcannon" then continue end
+            local button=label:IsA("TextButton") and label or label:FindFirstAncestorWhichIsA("GuiButton")
+            -- Mobile can render the action caption beside a separate Tap control.
+            if not button and text=="firetheredcannon" and label.Parent~=pg then
+                for _,item in ipairs(label.Parent:GetChildren()) do
+                    if item:IsA("TextButton") and item.Visible and item.Active and item.Interactable
+                        and normalize_name(item.ContentText or item.Text)=="tap" then
+                        if button then return false,"ambiguous" end
+                        button=item
+                    end
+                end
+            end
+            if not button or not button.Active or not button.Interactable then continue end
+            local node=label
+            while node and node~=pg do
+                if (node:IsA("GuiObject") and not node.Visible) or (node:IsA("ScreenGui") and not node.Enabled) then break end
+                node=node.Parent
+            end
+            if node~=pg or button.AbsoluteSize.X<8 or button.AbsoluteSize.Y<8 then continue end
+            if chosen and chosen~=button then return false,"ambiguous" end
+            chosen=button
+        end
+        if not chosen then return false,"no visible button" end
+        -- Test the exposed portion of the actual control, including the
+        -- upper strip when a menu overlaps the bottom of the banner.
+        local function exposed(x,y)
+            for _,hit in ipairs(pg:GetGuiObjectsAtPosition(x,y)) do
+                if hit==chosen then return true end
+                if hit:IsA("GuiButton") or hit:IsA("TextBox") then return false end
+                if hit:IsDescendantOf(chosen) then return true end
+                if hit.Active or hit.BackgroundTransparency~=1 then return false end
+                if hit:IsA("ImageLabel") and hit.ImageTransparency~=1 then return false end
+                if hit:IsA("TextLabel") and hit.Text~="" and hit.TextTransparency~=1 then return false end
+            end
+            return false
+        end
+        local corner,size=chosen.AbsolutePosition,chosen.AbsoluteSize
+        local pos
+        for _,fy in ipairs(mouse and {.25,.5,.75} or {.5,.22,.78}) do
+            for _,fx in ipairs({.5,.22,.78}) do
+                local x,y=math.floor(corner.X+size.X*fx),math.floor(corner.Y+size.Y*fy)
+                if exposed(x,y) then pos={X=x,Y=y};break end
+            end
+            if pos then break end
+        end
+        if not pos then return false,"covered" end
+        if not active() or not close() or airborne() then return false,"left platform" end
+        local vim=game:GetService("VirtualInputManager")
+        if mouse and chosen~=firstButton then return false,"button changed" end
+        firstButton=chosen
+        -- Hit testing uses GUI coordinates. The input service uses viewport pixels.
+        local x,y=pos.X+insetX,pos.Y+insetY
+        local activated,received=false,false
+        local inputConnection=chosen.InputBegan and chosen.InputBegan:Connect(function(input)
+            if input.UserInputType==Enum.UserInputType.Touch or input.UserInputType==Enum.UserInputType.MouseButton1 then
+                received=true
+            end
+        end)
+        local connection=chosen.Activated:Connect(function() activated=true end)
+        local sent,err=pcall(function()
+            if mouse then
+                vim:SendMouseButtonEvent(x,y,0,true,game,0)
+                task.wait(.08)
+                vim:SendMouseButtonEvent(x,y,0,false,game,0)
+            else
+                vim:SendTouchEvent(3,Enum.UserInputState.Begin.Value,x,y)
+                task.wait(.12)
+                vim:SendTouchEvent(3,Enum.UserInputState.End.Value,x,y)
+            end
+        end)
+        local untilTime=os.clock()+.8
+        while active() and not activated and not airborne() and os.clock()<untilTime do task.wait(.05) end
+        connection:Disconnect()
+        if inputConnection then inputConnection:Disconnect() end
+        session.diagnostics.record("cannon","input_result",{method=mouse and "mouse" or "touch",
+            sent=sent,received=received,activated=activated,x=x,y=y,insetY=insetY,guiY=pos.Y,error=not sent and tostring(err):sub(1,120) or nil})
+        if activated or airborne() then return true,"button activated" end
+        if not mouse and active() and close() and humanoid.FloorMaterial~=Enum.Material.Air then
+            return tap_visible_button(true)
+        end
+        return true,received and "input received without activation" or sent and "input missed button" or "input unavailable"
+    end
+    local scanAt=os.clock()+(held and 1 or 0)
+    local deadline=scanAt+3
+    local detail="no visible button"
+    navigation_status="Checking Red Cannon activation"
+    while active() and not airborne() and os.clock()<deadline do
+        if os.clock()>=scanAt then
+            local ok,tapped,reason=pcall(tap_visible_button)
+            detail=ok and reason or "touch unavailable"
+            if not ok or tapped then
+                scanAt=math.huge
+                deadline=os.clock()+3
+                if ok then
+                    navigation_status="Checking Red Cannon launch"
+                    session.diagnostics.record("cannon","button_tap",{result=detail})
+                end
+            else
+                scanAt=os.clock()+.25
+            end
+        end
+        task.wait(.05)
+    end
+    if not active() then return result(false,"Cancelled") end
+    if not airborne() then
+        session.diagnostics.record("cannon","activation_failed",{reason=detail})
+        return result(false,"No launch detected ("..detail..")")
+    end
+    session.diagnostics.record("cannon","launched",{position=session.diagnostics.vec(root.Position)})
+    navigation_status="Red Cannon flight"
+    navigation_detail="Waiting for landing"
+    local groundSince
+    deadline=os.clock()+22
+    while active() and os.clock()<deadline do
+        if humanoid.FloorMaterial~=Enum.Material.Air and math.abs(root.AssemblyLinearVelocity.Y)<8 then
+            groundSince=groundSince or os.clock()
+            if os.clock()-groundSince>.5 then return result(true,"Red Cannon landing confirmed") end
+        else groundSince=nil end
+        task.wait(.1)
+    end
+    return result(false,"Red Cannon landing not confirmed")
+end
 
 -- Multi-stage navigation: resolve live zone geometry and gate approaches.
 -- Never alter gate properties, unlocks, collisions, or character physics.
@@ -2301,6 +2579,15 @@ do
                 if (node.p-root.Position).Magnitude<=14 then nearby=true;break end
             end
         end
+        if not arrived() and settings.cannon_routes and cannon_fields[name] and fixed.Y-root.Position.Y>=12 then
+            local launched,why=use_red_cannon(humanoid,root,CFrame.new(fixed),current)
+            if not active() then return end
+            navigation_detail=why
+            settle()
+            if not active() then return end
+            if not landed() then navigation_status="No reachable path: waiting for landing";return end
+            nearby=false
+        end
         if not arrived() and not nearby then
             navigation_status="Planning to "..name
             local edge=probe({p=root.Position},goal)
@@ -2381,9 +2668,17 @@ local function navigate(target_override,label_override)
                 route_cache.autoJumpOwner=humanoid
             end
             if label_override=="Red Cannon" and not target_override then
-                navigation_status="Red Cannon unavailable"
-                navigation_detail="Automatic activation contract unverified"
-                main.Visible=true
+                local landed,why=use_red_cannon(humanoid,root,nil,current)
+                if current==generation then
+                    navigation_status=landed and "Destination reached" or "Red Cannon unavailable"
+                    navigation_detail=why
+                    if not landed then
+                        main.Visible=true
+                        pcall(function()
+                            game:GetService("StarterGui"):SetCore("SendNotification",{Title="Aries",Text=why,Duration=6})
+                        end)
+                    end
+                end
                 return
             end
             local target,target_error=target_override,nil
@@ -5660,7 +5955,20 @@ end
 toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
 toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
 toggle(farming,"Ledge drops","drop_routes")
-card(farming,"Red Cannon temporarily unavailable. Automatic walking routes remain enabled.",66)
+toggle(farming,"Red Cannon","cannon_routes")
+do
+    local test=make("TextButton",farming,{
+        Size=UDim2.new(1,-6,0,42),BackgroundColor3=colors.accent,TextColor3=colors.background,
+        Text="Test Red Cannon",Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0
+    })
+    rounded(test,9)
+    test.Activated:Connect(function()
+        stop_dig_test()
+        stop_farming()
+        main.Visible=false
+        navigate(nil,"Red Cannon")
+    end)
+end
 local hive_selector=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,50),
     BackgroundColor3=colors.card,
