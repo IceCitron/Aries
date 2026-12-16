@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="ledge-jumps-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-jumps-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2702,8 +2702,7 @@ do
         end
         settle()
         if not active() then return end
-        -- Try one ordinary jump on the line to a higher field. Keep the existing
-        -- walking planner available from the actual position after the attempt.
+        -- Probe the top surfaces instead of relying on a single vertical wall face.
         local function try_ledge()
             local gravity=workspace.Gravity
             if gravity<=0 then return end
@@ -2716,46 +2715,104 @@ do
             local offset=fixed-start
             local flat=Vector3.new(offset.X,0,offset.Z)
             if flat.Magnitude<5 then return end
-            local dir=flat.Unit
             local up=Vector3.new(0,1,0)
-            local wall=workspace:Raycast(base.Position+up*2,dir*math.min(flat.Magnitude-2,150),params)
-            if not wall or math.abs(wall.Normal.Y)>.25 or decorative_surface(wall.Instance) then return end
-            local toe=wall.Position-up*2
-            local launch=toe-dir*2.4
             local lift=start.Y-base.Position.Y
-            local function landing()
-                local hit=workspace:Raycast(toe+dir*3+up*(height+1),up*(-height),params)
-                if not hit or hit.Normal.Y<.85 or decorative_surface(hit.Instance) then return end
-                local rise=hit.Position.Y-toe.Y
-                if rise<2 or rise>height-.5 or hit.Position.Y+lift>fixed.Y+3 then return end
-                local side=Vector3.new(-dir.Z,0,dir.X)
-                if not route_cache.side_support(hit,side,params,1.4,.7)
-                    or not route_cache.side_support(hit,dir,params,1.4,.7) then return end
-                local body=Vector3.new(2.4,4.6,2.4)
-                local origin=launch+up*2.6
-                if workspace:Blockcast(CFrame.new(origin),body,up*height,params)
-                    or workspace:Blockcast(CFrame.new(origin+up*height),body,dir*5.4,params)
-                    or workspace:Blockcast(CFrame.new(origin+up*height+dir*5.4),body,up*(rise-height),params) then return end
-                return hit.Position+up*lift
+            local forward=flat.Unit
+            local across=Vector3.new(-forward.Z,0,forward.X)
+            local reason,lowest="no ledge",nil
+            local function top(pos,y)
+                local reach=math.min(80,math.max(height+2,fixed.Y-y+2))
+                return workspace:Raycast(Vector3.new(pos.X,y+reach,pos.Z),up*(-reach-4),params)
             end
-            if not landing() then return end
-            local approach=launch+up*lift
-            if not route_cache.clear_walk(humanoid,root,approach,params,155) then return end
+            local function scan(angle)
+                local dir=(forward+across*angle).Unit
+                local side=Vector3.new(-dir.Z,0,dir.X)
+                local prev=base.Position
+                for distance=2,math.min(flat.Magnitude,160),2 do
+                    local hit=top(base.Position+dir*distance,prev.Y)
+                    if not hit or decorative_surface(hit.Instance) then reason="gap or decoration";return end
+                    if hit.Position.Y-prev.Y<1.9 then
+                        if hit.Position.Y<prev.Y-2 then reason="gap";return end
+                        prev=hit.Position
+                        continue
+                    end
+                    -- Refine the edge, then sample the actual launch and landing floors.
+                    local lo,hi=prev,hit.Position
+                    for _=1,4 do
+                        local mid=lo:Lerp(hi,.5)
+                        local floor=top(mid,prev.Y)
+                        if not floor then return end
+                        if floor.Position.Y>prev.Y+1.5 then hi=floor.Position else lo=floor.Position end
+                    end
+                    local launchHit=top(lo-dir*2.2,prev.Y)
+                    if not launchHit or launchHit.Normal.Y<.8 or decorative_surface(launchHit.Instance) then return end
+                    local launch=launchHit.Position
+                    local function landing()
+                        local surface=top(hi+dir*3,launch.Y)
+                        if not surface or surface.Normal.Y<.8 or decorative_surface(surface.Instance) then
+                            reason="no solid landing";return
+                        end
+                        local rise=surface.Position.Y-launch.Y
+                        if rise>=2 then lowest=math.min(lowest or rise,rise) end
+                        if rise<2 or rise>height-.25 or surface.Position.Y+lift>fixed.Y+3 then
+                            reason="rise outside jump range";return
+                        end
+                        if not route_cache.side_support(surface,side,params,1.25,.8)
+                            or not route_cache.side_support(surface,dir,params,1.25,.8) then
+                            reason="narrow landing";return
+                        end
+                        local body=Vector3.new(2.4,4.6,2.4)
+                        local origin=launch+up*2.6
+                        local apex=origin+up*height
+                        local span=surface.Position-launch-up*rise
+                        if workspace:Blockcast(CFrame.new(origin),body,up*height,params)
+                            or workspace:Blockcast(CFrame.new(apex),body,span,params)
+                            or workspace:Blockcast(CFrame.new(apex+span),body,up*(rise-height),params) then
+                            reason="blocked jump";return
+                        end
+                        return surface.Position+up*lift
+                    end
+                    if not landing() then return end
+                    local approach=launch+up*lift
+                    if not route_cache.clear_walk(humanoid,root,approach,params,165) then
+                        reason="blocked approach";return
+                    end
+                    return approach,landing
+                end
+            end
+            local approach,landing
+            local angles=name=="Rose Field" and {0,.12,-.12,.25,-.25,.45,-.45,.7,-.7} or {0,.2,-.2}
+            for _,angle in ipairs(angles) do
+                approach,landing=scan(angle)
+                if approach then break end
+            end
+            if not approach then
+                session.diagnostics.record("navigation","jump_rejected",{field=name,reason=reason,rise=lowest,height=height})
+                return
+            end
             navigation_status="Approaching ledge to "..name
-            if not walk_segment(humanoid,root,approach,current,flat.Magnitude/math.max(1,humanoid.WalkSpeed)+3,
-                function() return not active() or not settings.ledge_jumps end,1,1,true) then return end
-            if not active() or not settings.ledge_jumps or not landed() then return end
-            local goalPoint=landing()
-            if not goalPoint then return end
+            local walked=walk_segment(humanoid,root,approach,current,flat.Magnitude/math.max(1,humanoid.WalkSpeed)+3,
+                function() return not active() or not settings.ledge_jumps end,1,1,true)
+            if not active() or not settings.ledge_jumps then return end
+            local goalPoint=walked and landed() and landing()
+            if not goalPoint then
+                session.diagnostics.record("navigation","jump_rejected",{field=name,height=height,
+                    reason=not walked and "approach failed" or not landed() and "airborne at takeoff" or reason})
+                return
+            end
             navigation_status="Jumping to "..name
             humanoid.Jump=true
             local ok=walk_segment(humanoid,root,goalPoint,current,2.5,function() return not active() end,1,1.5,false)
             if not active() then return end
             settle()
-            session.diagnostics.record("navigation","ledge_jump",{field=name,ok=ok and landed() and at_position(root,goalPoint,2)})
+            local reached=ok and landed() and at_position(root,goalPoint,2) and root.Position.Y>start.Y+1
+            session.diagnostics.record("navigation","ledge_jump",{field=name,ok=reached,height=height})
+            return reached
         end
         if settings.ledge_jumps and not returning and landed() and fixed.Y>root.Position.Y+2 then
-            try_ledge()
+            for _=1,(name=="Rose Field" and 3 or 1) do
+                if not try_ledge() or not active() or not settings.ledge_jumps or fixed.Y<=root.Position.Y+2 then break end
+            end
             if not active() then return end
         end
         if settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
