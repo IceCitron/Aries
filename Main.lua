@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="pine-hive-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="all-fields-hive-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2724,11 +2724,10 @@ do
                 else
                     aim=fixed
                 end
-            elseif returning and within("Strawberry Field") then
-                -- Trace the downhill line toward the owned pad, stopping at the first landing.
-                aim,event=fixed,"strawberry_drop"
-            elseif returning and within("Pine Tree Forest") then
-                aim,event=fixed,"pine_drop"
+            elseif returning then
+                -- Use the live position so a field change or a start just outside
+                -- a zone cannot disable the downhill exit toward the owned pad.
+                aim,event=fixed,"hive_drop"
             end
             if aim then
                 -- A partial exit must never be cached as a complete field or hive trail.
