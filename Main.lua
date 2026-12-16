@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-drops-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-drop-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1247,6 +1247,36 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             passes=far and {{8,1100,2.5},{4,1800,3.5}} or {{5,900,2},{3.5,1500,3}}
         else
             passes=far and {{8,2200,4.5},{4,6500,12}} or {{5,1600,3.5},{3.5,4800,9}}
+        end
+        -- Trace the Rose exit independently of the terrain grid. Try progressively
+        -- farther landing points when the first sample is right on the lip.
+        if dropShortcut=="rose" then
+            local pos=floor.Position
+            local direct={resolution=4}
+            local dropped=false
+            for i=1,80 do
+                local offset=Vector3.new(center.X-pos.X,0,center.Z-pos.Z)
+                if offset.Magnitude<.1 then break end
+                local point=pos+offset.Unit*math.min(4,offset.Magnitude)
+                local nextFloor=floor_at(point.X,point.Z,pos.Y)
+                local drop=false
+                if not nextFloor or not clear_edge(pos,nextFloor) then
+                    nextFloor=nil
+                    for distance=4,9 do
+                        local candidate=pos+offset.Unit*math.min(distance,offset.Magnitude)
+                        nextFloor=drop_floor(pos,candidate.X,candidate.Z)
+                        if nextFloor then break end
+                    end
+                    if not nextFloor then return false,"Rose crossing blocked" end
+                    drop=true
+                    dropped=true
+                end
+                table.insert(direct,{p=nextFloor,drop=drop,edge=world_key(pos)..">"..world_key(nextFloor)})
+                pos=nextFloor
+            end
+            if not dropped or not inside(pos+Vector3.new(0,root_height,0)) then return false,"No direct landing" end
+            direct.complete=true
+            samples=direct
         end
         local route,partial=samples,nil
         if samples then last_reason="Sampled ramp" end
@@ -2666,6 +2696,21 @@ do
         end
         settle()
         if not active() then return end
+        if name=="Sunflower Field" and settings.drop_routes and landed() and root.Position.Y>fixed.Y+2 then
+            local rose=selected_field_target(root,"Rose Field")
+            if rose then
+                local cf,size=zone_bounds(rose)
+                local p=cf:PointToObjectSpace(root.Position)
+                if math.abs(p.X)<=size.X*.5+3 and math.abs(p.Z)<=size.Z*.5+3 and math.abs(p.Y)<=size.Y*.5+7 then
+                    local ok,why=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),
+                        current,5,target,true,nil,nil,nil,nil,"rose")
+                    session.diagnostics.record("navigation","rose_drop",{ok=ok,reason=why})
+                    if not active() then return end
+                    settle()
+                    if not active() then return end
+                end
+            end
+        end
         local reason
         local saved=route_cache.trails[target]
         local nearby=false
