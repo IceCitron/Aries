@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-recovery-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="hive-path-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -2552,9 +2552,9 @@ do
         return travel_graph(humanoid,root,pad,goal,current,params,active,true)
     end
 
-    function route_cache.walk_center(humanoid,root,target,name,current)
+    function route_cache.walk_center(humanoid,root,target,name,current,returning)
         local params=ground_params(humanoid.Parent,root)
-        local raw=center(target)
+        local raw=returning and target.Position or center(target)
         local fixed=raw+Vector3.new(0,3,0)
         local hit=surface_at(raw,params)
         if hit and hit.Normal.Y>=.5 and not decorative_surface(hit.Instance) then
@@ -2677,7 +2677,7 @@ do
             -- A field selection acts as a single virtual tap on the field center.
             navigation_status="Planning to "..name
             local edge=probe({p=root.Position},goal)
-            if not edge and not nearby and active() and settings.cannon_routes and cannon_fields[name] and fixed.Y-root.Position.Y>=12 then
+            if not returning and not edge and not nearby and active() and settings.cannon_routes and cannon_fields[name] and fixed.Y-root.Position.Y>=12 then
                 local launched,why=use_red_cannon(humanoid,root,CFrame.new(fixed),current)
                 if not active() then return end
                 navigation_detail=why
@@ -2720,7 +2720,9 @@ do
             humanoid:MoveTo(root.Position)
             settle()
             if not active() then return end
-            if not nearby and math.abs(fixed.Y-root.Position.Y)>7 then
+            if returning and root.Position.Y>fixed.Y+4 then
+                if route_cache.return_graph(humanoid,root,target,current,params,active) then reason="Hive ramp route" end
+            elseif not returning and not nearby and math.abs(fixed.Y-root.Position.Y)>7 then
                 local reached=travel_graph(humanoid,root,target,fixed,current,params,active)
                 if reached then reason="Field graph" end
             end
@@ -2787,8 +2789,9 @@ local function navigate(target_override,label_override)
             local target,target_error=target_override,nil
             if not target then target,target_error=selected_field_target(root,field_name) end
             if not target or not target.Parent then navigation_status=target_error or "Field target unavailable";return end
-            if not target_override and not label_override then
-                route_cache.walk_center(humanoid,root,target,field_name,current)
+            local returning=target_override~=nil and label_override=="Owned hive"
+            if returning or (not target_override and not label_override) then
+                route_cache.walk_center(humanoid,root,target,returning and label_override or field_name,current,returning)
                 return
             end
             local is_rose=not target_override and field_name=="Rose Field"
@@ -2805,8 +2808,7 @@ local function navigate(target_override,label_override)
                 if not active() or humanoid.FloorMaterial==Enum.Material.Air then return false end
                 if target_override then
                     local d=root.Position-cf.Position
-                    local radius=label_override=="Owned hive" and 2.5 or 5
-                    return Vector2.new(d.X,d.Z).Magnitude<=radius and math.abs(d.Y)<=math.max(7,size.Y*.5+5)
+                    return Vector2.new(d.X,d.Z).Magnitude<=5 and math.abs(d.Y)<=math.max(7,size.Y*.5+5)
                 end
                 local p=cf:PointToObjectSpace(root.Position)
                 if math.abs(p.X)>size.X*.49 or math.abs(p.Z)>size.Z*.49
@@ -2879,11 +2881,6 @@ local function navigate(target_override,label_override)
             while active() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<ground_deadline do task.wait(.1) end
             if not active() then return end
 
-            if target_override and label_override=="Owned hive" and root.Position.Y>cf.Position.Y+6 then
-                route_cache.return_graph(humanoid,root,target,current,params,active)
-                if not active() or done("Hive ramp route") then return end
-                refresh()
-            end
             local native_origin=root.Position
             if native_pass(math.min(#points,6)) then return end
             if not active() then return end
