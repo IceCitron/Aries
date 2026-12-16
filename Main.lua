@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-6",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="red-cannon-7",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -1556,9 +1556,29 @@ local function use_red_cannon(humanoid,root,field_cf,current)
             chosen=button
         end
         if not chosen then return false,"no visible button" end
-        local pos=chosen.AbsolutePosition+chosen.AbsoluteSize*.5
-        local top=pg:GetGuiObjectsAtPosition(pos.X,pos.Y)[1]
-        if not top or (top~=chosen and not top:IsDescendantOf(chosen)) then return false,"covered" end
+        -- Test the exposed portion of the actual control, including the
+        -- upper strip when a menu overlaps the bottom of the banner.
+        local function exposed(x,y)
+            for _,hit in ipairs(pg:GetGuiObjectsAtPosition(x,y)) do
+                if hit==chosen then return true end
+                if hit:IsA("GuiButton") or hit:IsA("TextBox") then return false end
+                if hit:IsDescendantOf(chosen) then return true end
+                if hit.Active or hit.BackgroundTransparency~=1 then return false end
+                if hit:IsA("ImageLabel") and hit.ImageTransparency~=1 then return false end
+                if hit:IsA("TextLabel") and hit.Text~="" and hit.TextTransparency~=1 then return false end
+            end
+            return false
+        end
+        local corner,size=chosen.AbsolutePosition,chosen.AbsoluteSize
+        local pos
+        for _,fy in ipairs({.5,.22,.78}) do
+            for _,fx in ipairs({.5,.22,.78}) do
+                local x,y=math.floor(corner.X+size.X*fx),math.floor(corner.Y+size.Y*fy)
+                if exposed(x,y) then pos={X=x,Y=y};break end
+            end
+            if pos then break end
+        end
+        if not pos then return false,"covered" end
         if not active() or not close() or airborne() then return false,"left platform" end
         local vim=game:GetService("VirtualInputManager")
         vim:SendTouchEvent(3,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
