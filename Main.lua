@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smooth-ramps-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smooth-ramps-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -639,7 +639,9 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         end
         -- Refresh an interrupted MoveTo once per short interval, not every
         -- frame. Generation checks still prevent stale movement commands.
-        if now-last_command>=1.15 and now-progress_time>1 and not refreshed then
+        local ramp=guard_ground and math.abs(point.Y-start_position.Y)>1.5
+        local retryDelay=ramp and .28 or 1.15
+        if now-last_command>=retryDelay and now-progress_time>=retryDelay and not refreshed then
             humanoid:MoveTo(point);last_command=now;refreshed=true
             session.diagnostics.record("movement","command_refresh",{generation=current,goal=session.diagnostics.vec(point)})
         elseif now-last_command>=3.5 then
@@ -941,7 +943,7 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost)
+local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
@@ -1198,8 +1200,11 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                     end
                 end
                 if os.clock()-slice>=.004 then
-                    navigation_status="Mapping terrain ("..spacing.." stud grid)"
-                    navigation_detail=expanded.."/"..node_limit.." nodes | "..#open.." open"
+                    if preview and not preview.active then floor_cache=nil;return nil,"Cancelled" end
+                    if not preview then
+                        navigation_status="Mapping terrain ("..spacing.." stud grid)"
+                        navigation_detail=expanded.."/"..node_limit.." nodes | "..#open.." open"
+                    end
                     task.wait()
                     slice=os.clock()
                 end
@@ -1278,6 +1283,13 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                 if not zone and heuristic(floor.Position)-heuristic(candidate[#candidate].p)>=28 then break end
             end
         end
+        -- Preview never issues movement or publishes a partially explored route.
+        if preview then
+            if preview.active and route and route.complete and navigation_active(current,humanoid) then
+                preview.route=route
+            end
+            return false,"Preview complete"
+        end
         if not localLeg then route=route or partial end
         if zone then
             local rampSteps=0
@@ -1342,7 +1354,9 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
             local timeout=math.clamp((root.Position-target).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,8)
             local supported=node.drop or next_index~=index or route_cache.walk_corridor(humanoid,root.Position,target,params,root_height,20,false,zone~=nil)
             local radius=node.drop and 2.2 or 1.25
-            if node.ramp and next_index<#route and route[next_index+1].ramp==node.ramp then
+            if transition and next_index==#route and not node.drop then
+                radius=1.95
+            elseif node.ramp and next_index<#route and route[next_index+1].ramp==node.ramp then
                 radius=math.clamp(humanoid.WalkSpeed*.18,2.4,4.5)
             elseif zone and (next_index==#route or (route[next_index+1] and route[next_index+1].drop)) then
                 radius=1
@@ -2381,8 +2395,9 @@ do
                 end
                 if not a then return nil end
                 if a==finish then
-                    while prev[a]~=source do a=prev[a] end
-                    return a
+                    local after
+                    while prev[a]~=source do after,a=a,prev[a] end
+                    return a,after
                 end
                 done[a]=true
                 for _,b in ipairs(nodes) do
@@ -2405,7 +2420,8 @@ do
                 end
             end
         end
-        local function walk(a,b,back)
+        local prepared
+        local function walk(a,b,back,after)
             local id=link_id(a,b)
             if not links[id] then
                 if #linkOrder>=96 then links[table.remove(linkOrder,1)]=nil end
@@ -2437,12 +2453,38 @@ do
                 samples.complete=true
                 samples.resolution=4
             end
+            local preplanned=prepared and prepared.id==id and prepared.route and not samples
+            if preplanned then
+                route_cache.trails[token]={route=prepared.route,group=root.CollisionGroup,jump=settings.drop_routes}
+            end
+            prepared=nil
+            local pending
+            if samples and after and b.other~=after and not back then
+                local nextId=link_id(b,after)
+                local existing=links[nextId] and route_cache.trails[links[nextId]]
+                if not existing then
+                    pending={id=nextId,active=true}
+                    local proxy={Position=b.p,CollisionGroup=root.CollisionGroup}
+                    task.defer(function()
+                        if not pending.active or not active() then return end
+                        local ok,err=pcall(approach_field,humanoid,proxy,CFrame.new(after.p),
+                            Vector3.new(4,1,4),current,5,{},true,nil,nil,pending)
+                        if not ok then session.diagnostics.record("navigation","preview_error",{reason=tostring(err)}) end
+                    end)
+                end
+            end
             navigation_detail=a.id.." to "..b.id
-            local ok,reason=approach_field(humanoid,root,CFrame.new(b.p),Vector3.new(4,1,4),current,15,token,true,samples)
+            local transition=after and samples~=nil
+            local started=os.clock()
+            local ok,reason=approach_field(humanoid,root,CFrame.new(b.p),Vector3.new(4,1,4),current,15,token,true,samples,nil,nil,transition)
+            if pending then
+                pending.active=false
+                if ok and pending.route then prepared=pending end
+            end
             if not active() then return false end
             ok=ok and at_position(root,b.p,2) and humanoid.FloorMaterial~=Enum.Material.Air
             session.diagnostics.record("navigation","graph_leg",{from=a.id,to=b.id,goal=session.diagnostics.vec(b.p),
-                ramp=samples~=nil,descending=samples~=nil and a.reverse==true,hive=returning==true,backtrack=back,ok=ok,reason=reason})
+                elapsed_ms=math.floor((os.clock()-started)*1000),preplanned=preplanned==true,ramp=samples~=nil,descending=samples~=nil and a.reverse==true,hive=returning==true,backtrack=back,ok=ok,reason=reason})
             if not ok then route_cache.trails[token]=nil end
             return ok
         end
@@ -2452,13 +2494,13 @@ do
             if not active() or os.clock()>=deadline then break end
             local a=stack[#stack]
             if a==finish then return true end
-            local b=next_leg(a)
+            local b,after=next_leg(a)
             if not b then
                 if #stack==1 then break end
                 visited[a]=true
                 table.remove(stack)
                 if not walk(a,stack[#stack],true) then break end
-            elseif walk(a,b,false) then
+            elseif walk(a,b,false,after) then
                 visited[a]=true
                 table.insert(stack,b)
             else
