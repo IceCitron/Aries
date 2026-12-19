@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="combo-catch-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="debug-copy-3",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -6365,13 +6365,6 @@ do
         end
         result.Text="Saved "..filename.." ("..#raw.." bytes). Upload this file to the chat."
     end)
-    button("Copy JSON report",function()
-        local copy=type(setclipboard)=="function" and setclipboard or (type(toclipboard)=="function" and toclipboard or nil)
-        if not copy then result.Text="Clipboard API unavailable. Use Save JSON or Prepare text export.";return end
-        local raw=D.report()
-        copy(raw)
-        result.Text="Copied JSON report ("..#raw.." bytes). Paste it into the chat or save it as a .json file."
-    end)
     local function show_chunk()
         local raw=ui.raw
         if not raw then return end
@@ -6380,14 +6373,63 @@ do
         ui.text.Text=raw:sub((ui.chunk-1)*5000+1,ui.chunk*5000)
         result.Text="Text export chunk "..ui.chunk.."/"..total..". Copy each chunk in order without adding characters."
     end
-    button("Prepare text export (manual fallback)",function()
-        ui.raw=D.report()
+    local function prepare(raw)
+        ui.raw=raw
         ui.chunk=1
         ui.text.Visible=true
-        ui.next.Visible=true
-        ui.previous.Visible=true
+        ui.next.Visible=#raw>5000
+        ui.previous.Visible=ui.next.Visible
         show_chunk()
+    end
+    local function copyReport(raw)
+        prepare(raw)
+        local read=type(getclipboard)=="function" and getclipboard or fromclipboard
+        local attempted={}
+        local status="Clipboard unavailable"
+        for _,write in ipairs({setclipboard or false,toclipboard or false}) do
+            if type(write)=="function" and not attempted[write] then
+                attempted[write]=true
+                local ok,value=pcall(write,raw)
+                status="Copy failed"
+                if ok and value~=false then
+                    status="Copy unverified"
+                    if type(read)~="function" then break end
+                    task.wait(.15)
+                    if ui.raw~=raw then return end
+                    local got,check=pcall(read)
+                    if not got or type(check)~="string" then break end
+                    if check==raw then
+                        result.Text="Verified JSON on device clipboard ("..#raw.." bytes)."
+                        return
+                    end
+                    status="Clipboard mismatch"
+                end
+            end
+        end
+        result.Text=status..". Select the report below or save the JSON file."
+    end
+    button("Copy JSON report",function() copyReport(D.report()) end)
+    button("Copy coconut report",function()
+        local events=D.events()
+        local recent={}
+        for i=#events,1,-1 do
+            local e=events[i]
+            if e.category=="farm" and (e.event:find("coconut",1,true) or e.event=="pickup_end") then
+                table.insert(recent,1,e)
+                if #recent==15 then break end
+            end
+        end
+        local report={build=D.build,field=settings.field,combo=settings.combo_coconuts,
+            recording=D.enabled,running=farm_running,events=recent}
+        local http=game:GetService("HttpService")
+        local raw=http:JSONEncode(report)
+        while #raw>5000 and #recent>1 do
+            table.remove(recent,1)
+            raw=http:JSONEncode(report)
+        end
+        copyReport(raw)
     end)
+    button("Prepare text export (manual fallback)",function() prepare(D.report()) end)
     ui.previous=button("Previous text chunk",function()
         if ui.raw then ui.chunk-=1;show_chunk() end
     end)
