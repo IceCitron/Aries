@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="click-actions-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="blue-farming-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,farm_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +158,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","farm_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -198,13 +198,17 @@ do
             field_index=table.find(field_names,saved.field)
             settings.field=saved.field
         end
+        for key,limit in pairs({field_position=9,smiley_wait=10}) do
+            local n=saved[key]
+            if type(n)=="number" and n%1==0 and n>=(key=="field_position" and 1 or 0) and n<=limit then settings[key]=n end
+        end
         if type(saved.quadrant)=="number" and saved.quadrant>=0 and saved.quadrant<=4 and saved.quadrant%1==0 then
             settings.quadrant=saved.quadrant
         end
         if table.find(sprinkler_types,saved.sprinkler_type) then settings.sprinkler_type=saved.sprinkler_type end
     end
     function C.settings_snapshot()
-        local out={field=settings.field,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
+        local out={field=settings.field,field_position=settings.field_position,smiley_wait=settings.smiley_wait,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
         for _,key in ipairs(allowed) do out[key]=settings[key] end
         return out
     end
@@ -3573,6 +3577,7 @@ do
         end
         return false
     end
+    F.own_balloon=own_balloon
     local function eligible(part,root,cf,size,kind)
         if not part or not part.Parent or not part:IsA("BasePart") then return nil end
         local delta=part.Position-root.Position
@@ -3864,7 +3869,12 @@ local function make_farm_pattern(cf,size,params,root_height,ground_y)
 end
 -- Farm region and sprinkler lifecycle. Coordinates are local to the
 -- actual FlowerZone, so rotated fields and unequal sides work naturally.
-local farm_region={}
+local farm_region={positions={"Center","North","Northeast","East","Southeast","South","Southwest","West","Northwest"}}
+function farm_region.near(cf,size,index)
+    local axis=({{0,0},{0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1}})[index]
+    local w,d=math.min(size.X,36),math.min(size.Z,36)
+    return cf*CFrame.new(axis[1]*(size.X-w)*.5,0,axis[2]*(size.Z-d)*.5),Vector3.new(w,size.Y,d)
+end
 do
     local names={"NW","NE","SW","SE"}
     local offsets={{-1,-1},{1,-1},{-1,1},{1,1}}
@@ -3984,7 +3994,7 @@ do
     function farm_region.prepare(state,id,character,humanoid,root,full_cf,full_size,params,root_height,ground_y)
         local q=state.quadrant
         if q==nil then
-            if not settings.anchor then q=0
+            if settings.near_position or not settings.anchor then q=0
             elseif settings.quadrant~=0 then q=settings.quadrant
             else
                 local best_distance
@@ -3999,12 +4009,16 @@ do
         end
         local cf,size=bounds(full_cf,full_size,q)
         state.label=q==0 and (state.anchor_fallback and "Whole field (anchor unavailable)" or "Whole field") or names[q]
+        if settings.near_position then
+            cf,size=farm_region.near(full_cf,full_size,settings.field_position)
+            state.label="Near "..farm_region.positions[settings.field_position]
+        end
         if not inside_farm(cf,size,root.Position,2.5) then
             local point=center_point(cf,size,root,params,root_height,ground_y)
             farm_status="Walking to "..state.label.." anchor"
             if not point or not walk(id,character,humanoid,root,point,full_cf,full_size,params)
                 or not inside_farm(cf,size,root.Position,0) then
-                if settings.quadrant~=0 then return nil,nil,"Could not reach "..state.label.." anchor" end
+                if settings.near_position or settings.quadrant~=0 then return nil,nil,"Could not reach "..state.label.." anchor" end
                 if not active(id,character,humanoid,root) then return nil,nil,"Stopped" end
                 if not inside_farm(full_cf,full_size,root.Position,0) then return nil,nil,"Outside field" end
                 state.quadrant=0;state.anchor_fallback=true;state.label="Whole field (anchor unavailable)"
@@ -4169,6 +4183,10 @@ for _,entry in ipairs(token_entries) do
     token_priority[id]=type(weight)=="number" and weight==weight and math.abs(weight)<math.huge
         and math.clamp(math.floor(weight+.5),1,200) or entry[4]
     token_enabled[id]=not (type(saved)=="table" and saved.enabled==false)
+    entry.blue=not (entry[2]:match("^Red ") or entry[2]:match("^White ") or entry[2]:find("Precise")
+        or entry[2]=="Flame Fuel" or entry[2]=="Inferno")
+    entry.dupe=entry.blue and not (type(saved)=="table" and saved.dupe==false)
+    entry.priority=type(saved)=="table" and saved.priority==true
     for _,alias in ipairs(entry[5] or {}) do token_catalog[alias]=entry end
 end
 local function token_decal(item)
@@ -4198,48 +4216,139 @@ local function bee_gift_source(item)
     end
     return false
 end
-local function token_rank(item,decal)
-    local asset=decal and token_asset(decal.Texture)
-    local entry=asset and token_catalog[asset]
-    if not entry or not token_enabled[entry[1]] or (entry[6] and not bee_gift_source(item)) then
-        return 0,"Not an enabled bee token",asset
+-- All farm targets compete in one scan. Elevated effects are projected onto the
+-- selected patch before any movement is issued by the gather worker.
+do
+    local boosts={["1442863423"]=true,["1442859163"]=true,["3877732821"]=true}
+    local effects={
+        bubble={"farm_bubbles","Bubble",143},fuzzbomb={"farm_fuzz","Fuzz bomb",118},
+        dustbunny={"farm_fuzz","Fuzz bomb",118},pollenmark={"farm_marks","Pollen mark",74},
+        honeymark={"farm_marks","Honey mark",74},mark={"farm_marks","Mark",74},
+        shower={"farm_showers","Shower",165},showermark={"farm_showers","Shower",165},
+        coconut={"farm_coconuts","Coconut",166},coconutwarning={"farm_coconuts","Coconut",166}
+    }
+    local function part(obj)
+        if obj:IsA("BasePart") or obj:IsA("Attachment") then return obj end
+        if obj:IsA("Model") then return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true) end
+        return obj:FindFirstChildWhichIsA("BasePart",true)
     end
-    return settings.token_priorities and token_priority[entry[1]] or 100,entry[2],asset
-end
-local function nearest_farm_token(cf,size,root,params,root_height,ignored,ground_y,current_token)
-    local folder=workspace:FindFirstChild("Collectibles")
-    if not folder then return nil,nil,"Collectibles unavailable" end
-    local best,best_position,best_score,best_name,best_level
-    local now=os.clock()
-    for _,item in ipairs(folder:GetChildren()) do
-        if item:IsA("BasePart") and (ignored[item] or 0)<=now
-            and inside_farm(cf,size,item.Position,3) then
-            -- Restrict candidates to visible, plausibly local/public tokens.
-            local owner=item:FindFirstChild("Owner")
-            local other=owner and owner:IsA("ObjectValue") and owner.Value~=nil and owner.Value~=player
-            local named_for_other=false
-            if item.Name~="C" and item.Name~=player.Name then
-                named_for_other=Players:FindFirstChild(item.Name)~=nil
+    local function public(obj)
+        local owner=obj:FindFirstChild("Owner")
+        local who=owner and owner:IsA("ValueBase") and owner.Value or obj:GetAttribute("Owner") or obj:GetAttribute("OwnerUserId")
+        if who and who~=0 and who~="" and who~=player and who~=player.Name and tostring(who)~=tostring(player.UserId) then return false end
+        return obj.Name=="C" or obj.Name==player.Name or not Players:FindFirstChild(obj.Name)
+    end
+    local function identify(obj,dupe)
+        local decal=token_decal(obj)
+        local asset=decal and decal.Transparency<.75 and token_asset(decal.Texture)
+        if dupe and not asset then
+            local image=obj:FindFirstChildWhichIsA("ImageLabel",true)
+            if image and image.Visible then asset=token_asset(image.Image) end
+        end
+        if dupe and (obj.Name=="☺" or normalize_name(obj.Name)=="smiley") then asset="5877939956" end
+        return asset and token_catalog[asset]
+    end
+    function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
+        local now=os.clock()
+        local best,score
+        local particles=workspace:FindFirstChild("Particles")
+        local popping=settings.auto_pop and (player:GetAttribute("PopStarActive")==true
+            or (particles and (particles:FindFirstChild("PopStar") or particles:FindFirstChild("Pop Star"))))
+        local function consider(obj,body,key,title,weight,hold,high)
+            if not body or not body.Parent or (ignored[obj] or 0)>now then return end
+            local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
+            local delta=pos-root.Position
+            local distance=Vector2.new(delta.X,delta.Z).Magnitude
+            if distance>32 or delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
+            local projected=Vector3.new(pos.X,groundY+rootHeight,pos.Z)
+            if not inside_farm(cf,size,projected,3) then return end
+            local rank=(weight-1)*.30-distance+(obj==current and 5 or 0)
+            if score and score>=rank then return end
+            local point=farm_floor(cf,size,projected,params,rootHeight,groundY)
+            if not point or not clear_farm_walk(root,point,params) then return end
+            best={obj=obj,body=body,key=key,title=title,weight=weight,point=point,hold=hold}
+            score=rank
+        end
+        local function token(obj,dupe)
+            if (ignored[obj] or 0)>now or not public(obj) then return end
+            local entry=identify(obj,dupe)
+            if not entry then return end
+            local id=entry[1]
+            if not token_enabled[id] or (dupe and not entry.dupe) then return end
+            if id=="1472135114" then
+                if settings.ignore_honey then return end
+            elseif entry[6] and not bee_gift_source(obj) then return end
+            local weight=settings.token_priorities and token_priority[id] or 100
+            if weight<=0 then return end
+            if settings.token_priorities and entry.priority then weight=math.max(weight,215) end
+            if settings.auto_pop and not popping and boosts[id] then weight=math.max(weight,190) end
+            local title=entry[2]
+            if dupe then
+                local smile=id=="5877939956"
+                if not smile then
+                    seen[obj]=seen[obj] or now
+                    if token_catalog["5877939956"].dupe and token_enabled["5877939956"]
+                        and now-seen[obj]<settings.smiley_wait then return end
+                end
+                title=smile and "Smiley" or "Duped "..title
+                weight=smile and 250 or math.max(155,weight)
             end
-            local decal=token_decal(item)
-            local visible=decal and decal.Transparency<.75
-            local distance=(item.Position-root.Position).Magnitude
-            if visible and not other and not named_for_other and distance<=32 then
-                local level,name=token_rank(item,decal)
-                -- Continuous weights: 1..200 contribute up to 59.7 studs
-                -- of preference. A five-stud current-target bonus limits churn.
-                local bonus=settings.token_priorities and (level-1)*.30 or 0
-                local score=bonus-distance+(item==current_token and 5 or 0)
-                if level>0 and (not best_score or score>best_score) then
-                    local p=farm_floor(cf,size,item.Position,params,root_height,ground_y)
-                    if p and clear_farm_walk(root,p,params) then
-                        best,best_position,best_score,best_name,best_level=item,p,score,name,level
+            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe)
+        end
+        local collectibles=workspace:FindFirstChild("Collectibles")
+        if collectibles and (settings.tokens or settings.farm_dupes) then
+            for _,item in ipairs(collectibles:GetChildren()) do
+                if item:IsA("BasePart") and (item.Position-root.Position).Magnitude<40 then
+                    local dupe=item:GetAttribute("Duped")==true or item.Name=="DupedToken"
+                    if (dupe and settings.farm_dupes) or (not dupe and settings.tokens) then token(item,dupe) end
+                end
+            end
+        end
+        if settings.farm_dupes then
+            local function duplicates(parent)
+                local folder=parent and parent:FindFirstChild("DupedTokens")
+                if folder then for _,item in ipairs(folder:GetChildren()) do token(item,true) end end
+            end
+            duplicates(workspace.CurrentCamera)
+            duplicates(workspace)
+            duplicates(particles)
+        end
+        if particles then
+            for _,obj in ipairs(particles:GetChildren()) do
+                local effect=effects[normalize_name(obj.Name)]
+                if not effect and (obj.Name=="WarningDisk" or obj.Name=="Mark") then
+                    local kind=obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source")
+                    if type(kind)=="string" then effect=effects[normalize_name(kind)] end
+                end
+                if effect and settings[effect[1]] and public(obj) then
+                    local bubble=effect[1]=="farm_bubbles"
+                    local weight=bubble and settings.auto_pop and (popping and 225 or 165) or effect[3]
+                    consider(obj,part(obj),effect[1],effect[2],weight,effect[1]=="farm_marks" and 1.5 or nil,false)
+                end
+            end
+        end
+        if settings.under_balloons then
+            local folder=workspace:FindFirstChild("Balloons")
+            local field=folder and folder:FindFirstChild("FieldBalloons")
+            if field then
+                for _,obj in ipairs(field:GetChildren()) do
+                    if facing.own_balloon(obj) then
+                        local body=obj:FindFirstChild("BalloonBody") or obj:FindFirstChild("BalloonRoot") or part(obj)
+                        consider(obj,body and part(body),"under_balloons","Under balloon",84,2,true)
                     end
                 end
             end
         end
+        if settings.under_clouds then
+            local clouds=workspace:FindFirstChild("Clouds")
+            if clouds then
+                for _,obj in ipairs(clouds:GetChildren()) do
+                    consider(obj,part(obj:FindFirstChild("Plane") or obj),"under_clouds","Under cloud",77,2,true)
+                end
+            end
+        end
+        return best
     end
-    return best,best_position,best and (best_name.." | Weight "..best_level) or "Scanning field",best_level
 end
 -- Planter jobs are executed by the existing farm worker, never a second
 -- movement loop. Only visible/local planter state and the local inventory
@@ -4723,7 +4832,7 @@ function config_store.snapshot()
     local tokens={}
     for _,entry in ipairs(token_entries) do
         local id=entry[1]
-        tokens[id]={weight=token_priority[id],enabled=token_enabled[id]}
+        tokens[id]={weight=token_priority[id],enabled=token_enabled[id],dupe=entry.dupe,priority=entry.priority}
     end
     local P=planter_service
     local wanted={}
@@ -4773,8 +4882,8 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         local distance=(p-root.Position).Magnitude
         if distance<closest then closest=distance;pattern_index=index end
     end
-    local target_point,target_token
-    local target_level=0
+    local target_point,focus,holdUntil
+    local seen=setmetatable({},{__mode="k"})
     local target_deadline=0
     local next_token_scan=0
     local next_swing=0
@@ -4874,25 +4983,34 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             end
         end
 
-        if target_token and (not target_token.Parent or not settings.tokens) then
-            if not target_token.Parent then farm_token_visits+=1 end
-            target_point,target_token=nil,nil
+        if focus and (not focus.obj.Parent or not focus.body.Parent or not settings[focus.key]) then
+            target_point,focus,holdUntil=nil,nil,nil
+            next_token_scan=0
         end
         if target_point then
             local delta=root.Position-target_point
-            if Vector2.new(delta.X,delta.Z).Magnitude<(target_token and 1.8 or 2.7) and math.abs(delta.Y)<3.5 then
-                if target_token then
-                    ignored[target_token]=now+5
-                    farm_token_visits+=1
+            local close=Vector2.new(delta.X,delta.Z).Magnitude<(focus and 1.8 or 2.7) and math.abs(delta.Y)<3.5
+            if close then
+                if focus and focus.hold and not holdUntil then
+                    holdUntil=now+focus.hold
+                    humanoid:MoveTo(root.Position)
                 end
-                target_point,target_token=nil,nil
-                consecutive_blocked=0
+                if not holdUntil or now>=holdUntil then
+                    if focus then
+                        ignored[focus.obj]=now+(focus.hold and 1 or 5)
+                        if focus.key=="tokens" or focus.key=="farm_dupes" then farm_token_visits+=1 end
+                    end
+                    target_point,focus,holdUntil=nil,nil,nil
+                    next_token_scan=0
+                    consecutive_blocked=0
+                end
             elseif now>=target_deadline or (now-target_progress_at>2.5 and not main.Visible) then
-                session.diagnostics.record("farm","target_timeout",{kind=target_token and "token" or "roam",position=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(target_point),distance=delta.Magnitude})
-                if target_token then ignored[target_token]=now+8 else blocked_points[target_point]=now+15 end
-                target_point,target_token=nil,nil
+                session.diagnostics.record("farm","target_timeout",{kind=focus and focus.key or "roam",position=session.diagnostics.vec(root.Position),target=session.diagnostics.vec(target_point),distance=delta.Magnitude})
+                if focus then ignored[focus.obj]=now+8 else blocked_points[target_point]=now+15 end
+                target_point,focus,holdUntil=nil,nil,nil
                 consecutive_blocked+=1
             else
+                holdUntil=nil
                 if delta.Magnitude<target_best-.45 then target_best=delta.Magnitude;target_progress_at=now end
                 if now-last_move_refresh>=1.4 and now-target_progress_at>1.15 and not main.Visible then
                     humanoid:MoveTo(target_point);last_move_refresh=now
@@ -4900,40 +5018,30 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             end
         end
         if consecutive_blocked>=6 then
-            target_point,target_token=nil,nil
+            target_point,focus,holdUntil=nil,nil,nil
             consecutive_blocked=0
             next_roam_retry=now+2
             humanoid:MoveTo(root.Position)
         end
-        if settings.tokens and now>=next_token_scan then
-            next_token_scan=now+.5
-            if target_token then
-                local decal=token_decal(target_token)
-                if decal then
-                    target_level=token_rank(target_token,decal)
-                else
-                    target_level=0
-                end
-                if target_level==0 then
-                    target_token,target_point=nil,nil
-                end
+        if now>=next_token_scan and not (holdUntil and focus and focus.key=="farm_dupes") then
+            next_token_scan=now+.3
+            local pick=farm_region.pick(cf,size,root,params,root_height,ignored,ground_y,focus and focus.obj,seen)
+            local same=pick and focus and pick.obj==focus.obj
+            if focus and not same and not pick then
+                -- Drop a missing or filtered target so the roaming pattern can resume.
+                focus,target_point,holdUntil=nil,nil,nil
             end
-            local token,point,detail,level=nearest_farm_token(cf,size,root,params,root_height,ignored,ground_y,target_token)
-            -- Keep a committed target until arrival unless the replacement
-            -- has materially higher priority. Do not turn every scan.
-            if token and (not target_token or (token~=target_token and settings.token_priorities
-                and level>=target_level+20 and now-last_move_refresh>=.85)) then
-                target_token,target_point,target_level=token,point,level
-                token_status=detail
-                session.diagnostics.record("farm","move_target",{kind="token",target=session.diagnostics.vec(point),priority=level})
+            if pick and (not focus or (same and (pick.point-target_point).Magnitude>2)
+                or (not same and (holdUntil or now-last_move_refresh>=.45))) then
+                focus,target_point,holdUntil=pick,pick.point,nil
+                token_status=pick.title.." | Weight "..pick.weight
+                session.diagnostics.record("farm","move_target",{kind=pick.key,name=pick.title,target=session.diagnostics.vec(pick.point),priority=pick.weight})
                 target_deadline=now+5
-                target_best=(root.Position-point).Magnitude;target_progress_at=now;last_move_refresh=now
+                target_best=(root.Position-pick.point).Magnitude;target_progress_at=now;last_move_refresh=now
                 if facing.gyro then facing.release() end
-                humanoid:MoveTo(point)
-            elseif not target_token then
-                token_status=detail
-            end
-        elseif not settings.tokens then token_status="Disabled" end
+                humanoid:MoveTo(pick.point)
+            elseif not focus then token_status="Scanning field" end
+        end
         if not target_point and now>=next_roam_retry then
             for _=1,#pattern do
                 local p=pattern[pattern_index]
@@ -4966,7 +5074,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
         if now>=next_status then
             next_status=now+.5
-            local prefix=target_token and "Walking to token" or (target_point and "Digging + roaming" or "Digging in place")
+            local prefix=focus and focus.title or (target_point and "Digging + roaming" or "Digging in place")
             farm_status=prefix.." | "..field_name.." / "..(region_state.label or "Field").." | "..(region_state.sprinkler_status or "").." | "..farm_attempts.." activations | "..dig_method
             if facing.status~="Idle" then farm_status=farm_status.." | "..facing.status end
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
@@ -6473,7 +6581,115 @@ do
     local function changed()
         if farm_running then start_farming() end
     end
-    toggle(farming,"Anchor to one quadrant","anchor",changed)
+    local function action(parent,text)
+        local button=make("TextButton",parent,{
+            Size=UDim2.new(1,-6,0,40),BackgroundColor3=colors.card,TextColor3=colors.text,
+            Font=Enum.Font.GothamMedium,TextSize=12,Text=text,TextWrapped=true,AutoButtonColor=false})
+        rounded(button,8)
+        return button
+    end
+    local header=action(farming,"")
+    local panel=make("Frame",farming,{Size=UDim2.new(1,0,0,0),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=1})
+    panel:SetAttribute("AriesPage",true)
+    make("UIListLayout",panel,{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder})
+    local function display()
+        header.Text="Blue hive farm settings  "..(panel.Visible and "−" or "+")
+        header.BackgroundColor3=colors.accent
+        header.TextColor3=colors.background
+    end
+    header.Activated:Connect(function() panel.Visible=not panel.Visible;display() end)
+    display()
+    local function note(text)
+        local line=label(panel,text,UDim2.new(1,-10,0,34))
+        line.TextSize=11;line.TextWrapped=true;line.TextColor3=colors.muted
+    end
+    toggle(panel,"Auto Pop Star","auto_pop")
+    note("Prioritizes boost tokens and bubbles. Requires the Pop Star passive.")
+    toggle(panel,"Farm bubbles","farm_bubbles")
+    toggle(panel,"Farm under balloons","under_balloons")
+    toggle(panel,"Farm under clouds","under_clouds")
+    toggle(panel,"Farm fuzz bombs","farm_fuzz")
+    toggle(panel,"Farm marks","farm_marks")
+    toggle(panel,"Farm showers","farm_showers")
+    toggle(panel,"Farm coconuts","farm_coconuts")
+    toggle(panel,"Ignore honey tokens","ignore_honey")
+    toggle(panel,"Farm duped tokens","farm_dupes")
+    local row,text=card(panel,"",46)
+    text.Size=UDim2.new(1,-108,1,0);text.TextSize=12
+    local function refreshWait()
+        text.Text="Smiley token wait  ·  "..settings.smiley_wait.." s"
+    end
+    for _,delta in ipairs({-1,1}) do
+        local button=action(row,delta<0 and "−" or "+")
+        button.Size=UDim2.fromOffset(36,34)
+        button.Position=UDim2.new(1,delta<0 and -86 or -44,.5,-17)
+        button.BackgroundColor3=colors.sidebar
+        button.TextSize=18
+        button.Activated:Connect(function()
+            settings.smiley_wait=math.clamp(settings.smiley_wait+delta,0,10)
+            config_store.changed(true)
+            refreshWait()
+        end)
+    end
+    refreshWait()
+    note("Wait for a Smiley before chasing other duplicates. Set to 0 for immediate collection.")
+    toggle(panel,"Farm near position","near_position",function(on)
+        if on then settings.anchor=false;config_store.changed(true) end
+        changed()
+    end)
+    local function picker(title,labels,read,write,multi)
+        local headerButton=action(panel,"")
+        local rows={}
+        local open=false
+        local function refresh()
+            local count=0
+            for index,button in ipairs(rows) do
+                local selected=read(index)
+                if selected then count+=1 end
+                button.Text=(selected and "✓  " or "")..labels[index]
+                button.BackgroundColor3=selected and colors.accent or colors.card
+                button.TextColor3=selected and colors.background or colors.text
+                button.Visible=open
+            end
+            local summary=multi and (count.." / "..#labels) or farm_region.positions[settings.field_position]
+            headerButton.Text=title.."  ·  "..summary.."  "..(open and "−" or "+")
+        end
+        for i,titleText in ipairs(labels) do
+            local button=action(panel,titleText)
+            rows[i]=button
+            button.Activated:Connect(function()
+                write(i,not read(i))
+                if not multi then open=false end
+                config_store.changed(true)
+                refresh()
+            end)
+        end
+        headerButton.Activated:Connect(function() open=not open;refresh() end)
+        refresh()
+    end
+    picker("Field position",farm_region.positions,function(i)return settings.field_position==i end,function(i)
+        settings.field_position=i
+        if settings.near_position then changed() end
+    end,false)
+    local labels,entries={},{}
+    for _,entry in ipairs(token_entries) do
+        if entry.blue then
+            table.insert(entries,entry)
+            table.insert(labels,entry[1]=="5877939956" and "Smiley / Glitch" or entry[2])
+        end
+    end
+    picker("Priority tokens",labels,function(i)return entries[i].priority end,function(i,on)
+        entries[i].priority=on
+        if on then settings.token_priorities=true;settings.tokens=true;token_enabled[entries[i][1]]=true end
+    end,true)
+    picker("Allowed duped tokens",labels,function(i)return entries[i].dupe end,function(i,on)
+        entries[i].dupe=on
+    end,true)
+    note("Search controls individual token weights and exclusions. Near position replaces quadrant anchoring.")
+    toggle(farming,"Anchor to one quadrant","anchor",function(on)
+        if on then settings.near_position=false;config_store.changed(true) end
+        changed()
+    end)
     local quadrant=make("TextButton",farming,{
         Size=UDim2.new(1,-6,0,40),BackgroundColor3=colors.card,
         TextColor3=colors.text,Font=Enum.Font.GothamMedium,TextSize=12,
@@ -6730,7 +6946,7 @@ do
             refresh()
         end)
         refresh()
-        rows[index]={entry=entry,frame=frame}
+        rows[index]={entry=entry,frame=frame,refresh=refresh}
     end
     local function build_rows()
         if built then return end
@@ -6745,7 +6961,7 @@ do
     end)
     search:GetPropertyChangedSignal("Text"):Connect(refresh_visibility)
     tokens:GetPropertyChangedSignal("Visible"):Connect(function()
-        if tokens.Visible then build_rows() else end_drag() end
+        if tokens.Visible then build_rows();for _,row in ipairs(rows) do row.refresh() end else end_drag() end
     end)
     main:GetPropertyChangedSignal("Visible"):Connect(function()
         if not main.Visible then end_drag() end
