@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="petals-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="combo-catch-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -4485,49 +4485,105 @@ do
         end
         return best
     end
-    -- Falling objects are caught on the flower floor. Prefer a landing disk over
-    -- a moving mesh, and never classify a red hazard disk by size alone.
+    -- Index nested effects once, then track new instances without walking the
+    -- entire scene every frame. Inspect properties live as effects are animated.
+    local tracked=setmetatable({},{__mode="k"})
+    local reported=setmetatable({},{__mode="k"})
+    local function markerName(obj)
+        local name=normalize_name(obj.Name)
+        if name=="coconuts" or name=="warningdisks" then return end
+        if name:find("coconut",1,true) or name:find("warningdisk",1,true)
+            or name:find("warningdisc",1,true) or name=="warningcircle" or name=="combocircle" then return name end
+    end
+    function farm_region.trackCoconuts(ui)
+        local function track(obj)
+            if (obj:IsA("BasePart") or obj:IsA("Model") or obj:IsA("Attachment"))
+                and markerName(obj) then tracked[obj]=true end
+        end
+        local connection=workspace.DescendantAdded:Connect(track)
+        local removal=workspace.DescendantRemoving:Connect(function(obj)
+            tracked[obj]=nil;reported[obj]=nil
+        end)
+        ui.Destroying:Connect(function() connection:Disconnect();removal:Disconnect() end)
+        for _,parent in pairs({workspace:FindFirstChild("Particles"),workspace.CurrentCamera,
+            workspace:FindFirstChild("Coconuts"),workspace:FindFirstChild("WarningDisks")}) do
+            for _,obj in ipairs(parent:GetDescendants()) do track(obj) end
+        end
+    end
+    local function blue(c)
+        return c and c.B>c.R+.18 and c.B>=c.G-.08
+    end
+    local function blueRing(obj)
+        if obj:IsA("Decal") then return blue(obj.Color3) end
+        if obj:IsA("ImageLabel") then return blue(obj.ImageColor3) end
+        if obj:IsA("BasePart") then return blue(obj.Color) end
+        if obj:IsA("CylinderHandleAdornment") or obj:IsA("SphereHandleAdornment") then return blue(obj.Color3) end
+        return false
+    end
     function farm_region.catch(cf,size,root,params,height,y,ignored,current)
         if not settings.combo_coconuts then return end
         local best,bestCost
+        local now=os.clock()
         local function inspect(obj)
-            if ignored[obj] and ignored[obj]>os.clock() then return end
-            local name=normalize_name(obj.Name)
-            local disk=name=="warningdisk" or name=="warningdisc" or name=="coconutwarning"
-                or name=="coconutdisk" or name=="combococonutdisk"
-            if name=="coconuts" or (not disk and not name:find("coconut",1,true)) then return end
+            if (ignored[obj] or 0)>now then return end
+            local name=markerName(obj)
+            if not obj.Parent then return end
+            if not name then return end
+            local disk=name:find("disk",1,true) or name:find("disc",1,true)
+                or name:find("circle",1,true) or name:find("warning",1,true)
             local body=part(obj)
-            if not body or not body:IsA("BasePart") then return end
-            local pos=body.Position
-            if pos.Y<y-3 or pos.Y>y+150 then return end
-            local tag=normalize_name(tostring(obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source") or ""))
-            local flag=obj:GetAttribute("Combo")
-            if flag==false then return end
-            local combo=name:find("combo",1,true) or tag:find("combo",1,true) or flag==true
-            if disk then
-                local c=body.Color
-                if body.Transparency>=1 or (c.R>c.G+.2 and c.R>c.B+.2) then return end
-                if tag~="" and not tag:find("coconut",1,true) and not combo then return end
-                -- Only the blue landing circle can stand in for missing combo metadata.
-                if c.B>c.R+.24 and c.B>=c.G-.02 then combo=true end
-            end
-            if not combo then return end
+            if not body then return end
+            local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
+            if pos.Y<y-4 or pos.Y>y+180 then return end
             local ground=Vector3.new(pos.X,y+height,pos.Z)
-            if not inside_farm(cf,size,ground,1) then return end
-            local cost=(ground-root.Position).Magnitude+(disk and 0 or 20)-(current==obj and 6 or 0)
+            if not inside_farm(cf,size,ground,0) then return end
+            local flag=obj:GetAttribute("Combo")
+            if flag==nil then flag=obj:GetAttribute("IsCombo") end
+            local tag=normalize_name(tostring(obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source") or ""))
+            local combo=flag==true or name:find("combo",1,true) or tag:find("combo",1,true)
+            local color=body:IsA("BasePart") and body.Color
+            local function reject(why)
+                if reported[obj]==why or not session.diagnostics then return end
+                reported[obj]=why
+                session.diagnostics.record("farm","coconut_skip",{marker=obj.Name,parent=typeof(obj.Parent)=="Instance" and obj.Parent.Name or nil,
+                    reason=why,tag=tag,color=color and tostring(color),height=pos.Y-y})
+            end
+            if flag==false then return end
+            if disk then
+                if color and color.R>color.G+.2 and color.R>color.B+.2 then return end
+                if not combo and tag~="" and not tag:find("coconut",1,true) then return reject("other effect") end
+                if not combo and blue(color) and body.Transparency<1 then combo=true end
+                if not combo and obj.GetDescendants then
+                    for _,child in ipairs(obj:GetDescendants()) do
+                        if blueRing(child) or normalize_name(child.Name):find("combococonut",1,true) then
+                            combo=true;break
+                        end
+                    end
+                end
+            end
+            if not combo then return reject("no combo marker") end
+            local distance=(ground-root.Position).Magnitude
+            local cost=distance+(disk and 0 or 1000)-(current==obj and 6 or 0)
             if bestCost and cost>=bestCost then return end
             local point=farm_floor(cf,size,ground,params,height,y)
-            if point and clear_farm_walk(root,point,params) then
-                bestCost=cost
-                best={obj=obj,point=point,combo=true,title="Combo coconut"}
+            if not point then
+                local q=cf:PointToObjectSpace(ground)
+                local x,z=math.max(0,size.X*.5-2.6),math.max(0,size.Z*.5-2.6)
+                local inset=cf:PointToWorldSpace(Vector3.new(math.clamp(q.X,-x,x),q.Y,math.clamp(q.Z,-z,z)))
+                point=farm_floor(cf,size,inset,params,height,y)
             end
+            if not point then return reject("no floor") end
+            if not clear_farm_walk(root,point,params) then return reject("blocked") end
+            bestCost=cost
+            best={obj=obj,point=point,combo=true,disk=not not disk,title="Combo coconut"}
         end
+        for obj in pairs(tracked) do inspect(obj) end
         local particles=workspace:FindFirstChild("Particles")
         if particles then
             for _,obj in ipairs(particles:GetChildren()) do
-                inspect(obj)
+                if not tracked[obj] then inspect(obj) end
                 if obj.Name=="Coconuts" or obj.Name=="WarningDisks" then
-                    for _,child in ipairs(obj:GetChildren()) do inspect(child) end
+                    for _,child in ipairs(obj:GetChildren()) do if not tracked[child] then inspect(child) end end
                 end
             end
         end
@@ -5156,6 +5212,7 @@ function config_store.snapshot()
         planters={kind=P.kind,limit=P.limit,target=P.target,harvest_at=P.harvest_at,wanted=wanted}}
 end
 
+
 local function gather_field(id,field_name,character,humanoid,root,target,region_state)
     local full_cf,full_size=zone_bounds(target)
     local cf,size=full_cf,full_size
@@ -5218,13 +5275,20 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local target_progress_at=os.clock()
     local target_best=math.huge
     local last_move_refresh=0
-    local catching,catchUntil,catchGoal
+    local catching,catchUntil,catchGoal,landingUntil
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
         local now=os.clock()
         if settings.field~=field_name then return "failed","Field changed" end
         if catching and now>=catchUntil then ignored[catching]=now+5 end
         local catch=farm_region.catch(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
-            or farm_region.sticker(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
+        if catch then landingUntil=catch.disk and now+.22 or nil end
+        if not catch and landingUntil and now<landingUntil and catchGoal and settings.combo_coconuts then
+            catch={obj=catching,point=catchGoal,combo=true,title="Combo coconut"}
+        end
+        if not catch then
+            landingUntil=nil
+            catch=farm_region.sticker(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
+        end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
         if not catch and not inside_farm(cf,size,root.Position,0) then
@@ -5232,6 +5296,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             return "reenter","Left "..(region_state.label or "field").." boundary"
         end
         if not catch and catching then
+            if catchGoal then session.diagnostics.record("farm","pickup_end",{distance=(root.Position-catchGoal).Magnitude}) end
             catching,catchGoal=nil,nil
             next_token_scan=0
         end
@@ -5313,12 +5378,12 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
 
         if catch then
             -- Keep digging, but preempt tokens, Smiley holds and roaming until impact.
-            if catching~=catch.obj then
+            if catching~=catch.obj or (catch.disk and catchGoal and (catchGoal-catch.point).Magnitude>3) then
                 catching,catchUntil,catchGoal=catch.obj,now+(catch.sticker and 10 or 6),nil
                 target_point,focus,holdUntil=nil,nil,nil
                 session.diagnostics.record("farm",catch.sticker and "sticker_target" or "coconut_target",{combo=catch.combo,marker=catch.obj.Name,point=session.diagnostics.vec(catch.point)})
             end
-            if not catchGoal or (catchGoal-catch.point).Magnitude>1 or now-last_move_refresh>.5 then
+            if not catchGoal or (catchGoal-catch.point).Magnitude>.6 or now-last_move_refresh>.25 then
                 catchGoal=catch.point
                 humanoid:MoveTo(catchGoal)
                 last_move_refresh=now
@@ -7681,6 +7746,7 @@ gui.Destroying:Connect(function()
 end)
 local started=os.clock()
 select_page("Home")
+farm_region.trackCoconuts(gui)
 claim_hive(true)
 task.spawn(function()
     while gui.Parent and session.active do
