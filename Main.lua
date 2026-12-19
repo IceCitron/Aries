@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="rose-wall-3",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="click-actions-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -436,6 +436,188 @@ end
 
 local function normalize_name(value)
     return string.lower(value):gsub("[^%a%d]","")
+end
+
+-- Game actions use visible controls only. Never guess a hotbar slot or click a generic confirmation.
+do
+    local busy=false
+    local function visible(node)
+        while node and node~=pg do
+            if node==gui or (node:IsA("GuiObject") and not node.Visible)
+                or (node:IsA("LayerCollector") and not node.Enabled) then return false end
+            node=node.Parent
+        end
+        return node==pg
+    end
+    local function caption(node)
+        if node:IsA("TextLabel") or node:IsA("TextButton") then
+            return normalize_name(node.ContentText or node.Text)
+        end
+        return ""
+    end
+    local function control(node)
+        return node:IsA("GuiButton") and node or node:FindFirstAncestorWhichIsA("GuiButton")
+    end
+    local function available(button)
+        return button and button.Active and button.Interactable and button.AbsoluteSize.X>=8
+            and button.AbsoluteSize.Y>=8 and visible(button)
+    end
+    local function actionText(kind,key,text)
+        if kind=="claim" then return text=="claimhive" or text=="claimthishive" or text=="claimahive" end
+        if kind=="convert" then return text=="makehoney" or text=="startmakinghoney" end
+        if kind=="harvest" then
+            return text=="harvestplanter" or text=="collectplanter" or text=="harvest"
+                or text=="collect"..key or text=="harvest"..key
+        end
+        return text==key or text=="use"..key or text=="plant"..key
+    end
+    local function itemMatch(node,key)
+        if normalize_name(node.Name)==key then return true end
+        for _,attr in ipairs({"ItemName","Item","ActiveName","ItemType"}) do
+            local value=node:GetAttribute(attr)
+            if type(value)=="string" and normalize_name(value)==key then return true end
+        end
+        return false
+    end
+    -- Icon-only quickbar buttons need both the live assignment and an explicit slot number.
+    local function slotButton(node,slots,key)
+        if not slots or not node:IsA("GuiButton") then return false end
+        local id=node:GetAttribute("SlotIndex") or node:GetAttribute("Slot") or node.Name:match("(%d+)$")
+        local index=tonumber(id)
+        if not index then return false end
+        local entry=slots[index] or slots[tostring(index)]
+        if type(entry)=="table" then entry=entry.Name or entry.Item end
+        if type(entry)~="string" or normalize_name(entry)~=key then return false end
+        while node and node~=pg do
+            local n=normalize_name(node.Name)
+            if n:find("quickbar",1,true) or n:find("hotbar",1,true) then return true end
+            node=node.Parent
+        end
+        return false
+    end
+    local function resolve(kind,key,slots)
+        local chosen,duplicate
+        local function add(button)
+            if not available(button) then return end
+            if chosen and chosen~=button then duplicate=true end
+            chosen=button
+        end
+        for _,obj in ipairs(pg:GetDescendants()) do
+            if not obj:IsA("GuiObject") or obj:IsDescendantOf(gui) then continue end
+            local text=caption(obj):gsub("^tap","")
+            local matches=actionText(kind,key,text) or actionText(kind,key,text:gsub("^e",""))
+            if kind=="item" and not matches then matches=itemMatch(obj,key) or slotButton(obj,slots,key) end
+            local stopping=kind=="convert" and (text=="stopmakinghoney" or text=="stopconverting")
+            if not (matches or stopping) or not visible(obj) then continue end
+            if stopping then return nil,"already converting" end
+            local button=control(obj)
+            if button then
+                add(button)
+            else
+                -- The mobile Tap button may be a sibling of the action caption.
+                local group=obj:IsA("Frame") and obj or obj.Parent
+                if not group or not group:IsA("GuiObject") then continue end
+                for _,child in ipairs(group:GetChildren()) do
+                    local label=caption(child)
+                    if kind=="item" then
+                        if label=="use" or label=="plant" then add(control(child)) end
+                    elseif label=="tap" or label=="e" or normalize_name(child.Name)=="tapbutton" then
+                        add(control(child))
+                    end
+                end
+            end
+        end
+        if duplicate then return nil,"multiple matching controls" end
+        return chosen,chosen and "ready" or "no visible control"
+    end
+    local function point(button)
+        local corner,size=button.AbsolutePosition,button.AbsoluteSize
+        for _,fy in ipairs({.5,.22,.78}) do
+            for _,fx in ipairs({.5,.25,.75}) do
+                local x,y=math.floor(corner.X+fx*size.X),math.floor(corner.Y+fy*size.Y)
+                for _,hit in ipairs(pg:GetGuiObjectsAtPosition(x,y)) do
+                    if hit==button or (hit:IsDescendantOf(button) and not hit:IsA("GuiButton")) then
+                        local inset=game:GetService("GuiService"):GetGuiInset()
+                        return x+inset.X,y+inset.Y
+                    end
+                    if hit.Active or hit:IsA("GuiButton") or hit:IsA("TextBox") or hit.BackgroundTransparency<1 then break end
+                end
+            end
+        end
+    end
+    local function click(kind,name,valid)
+        local key=normalize_name(name)
+        local deadline=os.clock()+2
+        local button,why,x,y,slots,requested
+        repeat
+            if not session.active or not valid() then return false,"Cancelled" end
+            button,why=resolve(kind,key,slots)
+            if kind=="item" and not button and not requested then
+                requested=true
+                local cache=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
+                if cache and cache:IsA("ModuleScript") then
+                    task.spawn(function()
+                        local ok,stats=pcall(function() return require(cache):Get() end)
+                        if ok and type(stats)=="table" then
+                            local bar=stats.Quickbar or stats.QuickBar or stats.Hotbar
+                            if type(bar)=="table" then slots=bar end
+                        end
+                    end)
+                end
+            end
+            if why=="already converting" then return false,why end
+            if button then
+                x,y=point(button)
+                if x then break end
+                why="control covered"
+            end
+            task.wait(.15)
+        until os.clock()>=deadline
+        if not x then return false,name.." | "..why end
+        local vim=game:GetService("VirtualInputManager")
+        local received=false
+        local connection=button.InputBegan:Connect(function(input)
+            if input.UserInputType==Enum.UserInputType.Touch or input.UserInputType==Enum.UserInputType.MouseButton1 then
+                received=true
+            end
+        end)
+        local function send(mouse)
+            if not session.active or not valid() or not available(button) then return false,"Cancelled" end
+            if mouse then
+                if resolve(kind,key,slots)~=button then return false,"Control changed" end
+                x,y=point(button)
+                if not x then return false,"Control covered" end
+                vim:SendMouseButtonEvent(x,y,0,true,game,0)
+                task.wait(.09)
+                vim:SendMouseButtonEvent(x,y,0,false,game,0)
+            else
+                vim:SendTouchEvent(4,Enum.UserInputState.Begin.Value,x,y)
+                task.wait(.1)
+                vim:SendTouchEvent(4,Enum.UserInputState.End.Value,x,y)
+            end
+            task.wait(.18)
+            return received,received and (mouse and "Mouse click" or "Touch click") or "Input missed "..name
+        end
+        local ok,sent,detail=pcall(send,false)
+        if not received and (not ok or (not sent and detail~="Cancelled")) then
+            ok,sent,detail=pcall(send,true)
+        end
+        connection:Disconnect()
+        if not ok then return false,"Click unavailable: "..tostring(sent):sub(1,120) end
+        return sent,detail
+    end
+    function session.clickAction(kind,name,valid)
+        if busy then return false,"Another click is in progress" end
+        busy=true
+        local restore=main.Visible
+        if restore then main.Visible=false end
+        local ok,sent,detail=pcall(click,kind,name,valid)
+        if restore and session.active and main.Parent then main.Visible=true end
+        busy=false
+        if not ok then detail=tostring(sent):sub(1,140);sent=false end
+        session.diagnostics.record("input","action_click",{action=kind,item=name,sent=sent,detail=detail})
+        return sent,detail
+    end
 end
 
 -- Resolve named field zones first, rather than matching arbitrary map decorations.
@@ -3852,13 +4034,6 @@ do
         -- Do not repeatedly send requests when the server does not confirm
         -- placement. Retry only after a later field entry and a cooldown.
         if os.clock()<(state.retry_after or 0) then return cf,size end
-        local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-        local remote=events and events:FindFirstChild("PlayerActivesCommand")
-        if not remote or not remote:IsA("RemoteEvent") then
-            state.sprinkler_status="Sprinkler action unavailable"
-            state.retry_after=os.clock()+60
-            return cf,size
-        end
         release_collector()
         local attempted=0
         while observed<count and attempted<4 and active(id,character,humanoid,root) do
@@ -3887,8 +4062,11 @@ do
             local before=gadgets()
             local at=root.Position
             attempted+=1
-            local sent=pcall(function() remote:FireServer({Name="Sprinkler Builder"}) end)
-            if not sent then state.sprinkler_status="Sprinkler request failed";break end
+            local sent,why=session.clickAction("item","Sprinkler Builder",function()
+                return settings.sprinklers and active(id,character,humanoid,root) and (root.Position-at).Magnitude<3
+                    and humanoid.FloorMaterial~=Enum.Material.Air
+            end)
+            if not sent then state.sprinkler_status=why;break end
             local deadline=os.clock()+3.5
             local found,found_kind
             repeat
@@ -4262,8 +4440,6 @@ do
                 m.bulb=bulb and bulb.obj
                 m.field=find_field(m.pos)
                 m.nectar=m.field and by_field[m.field]
-                m.actor=value(m.model,"ActorID") or value(m.model,"ActorId") or (m.bulb and (value(m.bulb,"ActorID") or value(m.bulb,"ActorId")))
-                if type(m.actor)~="number" and type(m.actor)~="string" then m.actor=nil end
                 result[#result+1]=m
             end
         end
@@ -4419,81 +4595,10 @@ do
         return false
     end
     local function interact(m,root,active)
-        local function visible(obj)
-            local node=obj
-            while node and node~=pg do
-                if node:IsA("GuiObject") and not node.Visible then return false end
-                if node:IsA("LayerCollector") and not node.Enabled then return false end
-                node=node.Parent
-            end
-            return node==pg
-        end
-        local function harvest_text(text)
-            local n=normalize_name(text or "")
-            return n=="harvestplanter" or n=="collectplanter" or n=="harvest" or n=="collect"..normalize_name(m.kind)
-                or n=="harvest"..normalize_name(m.kind)
-        end
-        -- Prefer the actual planter's interaction, including hold prompts.
-        local prompt=m.model:FindFirstChildWhichIsA("ProximityPrompt",true)
-        if not prompt and m.bulb then prompt=m.bulb:FindFirstChildWhichIsA("ProximityPrompt",true) end
-        if prompt and prompt.Enabled and harvest_text(prompt.ActionText) then
-            local parent=prompt.Parent
-            local pos=parent:IsA("Attachment") and parent.WorldPosition or (parent:IsA("BasePart") and parent.Position or m.pos)
-            if (root.Position-pos).Magnitude<=prompt.MaxActivationDistance and prompt.HoldDuration<=4 then
-                local began=pcall(function() prompt:InputHoldBegin() end)
-                if began then
-                    local until_time=os.clock()+prompt.HoldDuration+.1
-                    while active() and os.clock()<until_time do task.wait(.05) end
-                    pcall(function() prompt:InputHoldEnd() end)
-                    return active(),"Planter prompt"
-                end
-            end
-        end
-        -- A harvest button can contain a nested label rather than its own Text.
-        -- Allow only a unique visible harvest control; never generic Yes/Collect.
-        if not main.Visible then
-            local chosen
-            local until_time=os.clock()+2
-            repeat
-                chosen=nil
-                local ambiguous=false
-                for _,obj in ipairs(pg:GetDescendants()) do
-                    if obj:IsA("GuiButton") and obj.Active and visible(obj) and obj.AbsoluteSize.X>10 and obj.AbsoluteSize.Y>10 then
-                        local match=obj:IsA("TextButton") and harvest_text(obj.Text)
-                        if not match then
-                            for _,child in ipairs(obj:GetDescendants()) do
-                                if child:IsA("TextLabel") and visible(child) and harvest_text(child.Text) then match=true;break end
-                            end
-                        end
-                        if match then
-                            if chosen then ambiguous=true;break end
-                            chosen=obj
-                        end
-                    end
-                end
-                if ambiguous then chosen=nil;break end
-                if chosen or not active() then break end
-                task.wait(.15)
-            until os.clock()>=until_time
-            if chosen and active() then
-                local pos=chosen.AbsolutePosition+chosen.AbsoluteSize*.5
-                local ok=pcall(function()
-                    local vim=game:GetService("VirtualInputManager")
-                    vim:SendTouchEvent(2,Enum.UserInputState.Begin.Value,pos.X,pos.Y)
-                    task.wait(.08)
-                    vim:SendTouchEvent(2,Enum.UserInputState.End.Value,pos.X,pos.Y)
-                end)
-                if ok then return true,"Harvest button" end
-            end
-        end
-        if not active() then return false,"Cancelled" end
-        local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-        local collect=events and events:FindFirstChild("PlanterModelCollect")
-        if m.actor~=nil and collect and collect:IsA("RemoteEvent") then
-            local sent=pcall(function() collect:FireServer(m.actor) end)
-            return sent,"Existing actor ID request"
-        end
-        return false,"No harvest prompt/button or replicated actor ID"
+        return session.clickAction("harvest",m.kind,function()
+            return active() and m.model.Parent and flat(root.Position,m.pos)<=6
+                and math.abs(root.Position.Y-m.pos.Y)<=7
+        end)
     end
     function P.perform(id,job,character,humanoid,root)
         local deadline=os.clock()+(job.field==settings.field and 30 or 75)
@@ -4557,7 +4662,7 @@ do
             if not m or not m.growth or m.growth<P.harvest_at or flat(root.Position,m.pos)>6
                 or math.abs(root.Position.Y-m.pos.Y)>7 then fail("Harvest proximity/state unconfirmed");return end
             local sent,method=interact(m,root,active)
-            session.diagnostics.record("planter","harvest_interaction",{sent=sent,method=method,kind=m.kind,growth=m.growth,field=m.field,actor_available=m.actor~=nil})
+            session.diagnostics.record("planter","harvest_interaction",{sent=sent,method=method,kind=m.kind,growth=m.growth,field=m.field})
             if not sent then fail(method or "Harvest action unavailable");return end
             P.status="Verifying harvest | "..method
             local verify_until=os.clock()+8
@@ -4588,12 +4693,12 @@ do
             if not inside_farm(cf,size,root.Position,2) or humanoid.FloorMaterial==Enum.Material.Air then
                 fail("No grounded planting spot");return
             end
-            local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-            local remote=events and events:FindFirstChild("PlayerActivesCommand")
-            if not remote or not remote:IsA("RemoteEvent") then fail("Planting action unavailable");return end
             humanoid:MoveTo(root.Position)
-            local sent=pcall(function() remote:FireServer({Name=job.kind}) end)
-            if not sent then fail("Planting request failed");return end
+            local sent,why=session.clickAction("item",job.kind,function()
+                return active() and P.wanted[job.nectar] and inside_farm(cf,size,root.Position,2)
+                    and humanoid.FloorMaterial~=Enum.Material.Air
+            end)
+            if not sent then fail(why);return end
             local deadline=os.clock()+8
             local confirmed=false
             repeat
@@ -5252,9 +5357,6 @@ convert_at_owned_hive=function(id)
     if not hive then return false,"Claim a hive before Auto Convert" end
     local pad=hive_claim_pad(hive)
     if not pad then return false,"Owned hive platform unavailable" end
-    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-    local remote=events and events:FindFirstChild("PlayerHiveCommand")
-    if not remote or not remote:IsA("RemoteEvent") then return false,"Hive conversion event unavailable" end
     local character=player.Character
     local root=character and character:FindFirstChild("HumanoidRootPart")
     local humanoid=character and character:FindFirstChildOfClass("Humanoid")
@@ -5306,8 +5408,15 @@ convert_at_owned_hive=function(id)
                 if not on_pad(2.5) then check_until=nil;continue end
                 if attempts>=2 then return false,"Conversion did not resume" end
                 attempts+=1
-                local ok=pcall(function() remote:FireServer("ToggleHoneyMaking") end)
-                if not ok then return false,"Conversion request failed" end
+                local ok,why=session.clickAction("convert","Make Honey",function()
+                    local remaining=backpack_stats()
+                    return valid() and on_pad(2.5) and remaining and remaining>=pollen
+                end)
+                if not ok and why~="already converting" then
+                    if not valid() then return false,"Conversion cancelled" end
+                    local remaining=backpack_stats()
+                    if not remaining or remaining>=pollen then return false,why end
+                end
                 progress=t
             end
             farm_status=progress and ("Making honey | "..string.format("%.0f",pollen).." pollen left") or "Checking conversion"
@@ -5317,7 +5426,7 @@ convert_at_owned_hive=function(id)
     return false,"Conversion cancelled, hive changed or timed out"
 end
 
-local function request_hive_claim(hive,current)
+local function request_hive_claim(hive,current,stillAtPad)
     if current~=hive_generation or not session.active then return end
     if hive_owned_by_player(hive) then
         hive_status="Hive claimed successfully"
@@ -5328,31 +5437,26 @@ local function request_hive_claim(hive,current)
         return "taken"
     end
     local id=hive:FindFirstChild("HiveID")
-    if not id or not (id:IsA("IntValue") or id:IsA("NumberValue") or id:IsA("StringValue")) then
-        hive_status="HiveID unavailable"
-        return "retry"
-    end
-    local events=game:GetService("ReplicatedStorage"):FindFirstChild("Events")
-    local remote=events and events:FindFirstChild("ClaimHive")
-    if not remote or not remote:IsA("RemoteEvent") then
-        hive_status="ClaimHive event unavailable"
-        return "retry"
-    end
+    local label=id and id:IsA("ValueBase") and tostring(id.Value) or hive.Name
     local existing=get_owned_hive()
     if existing then
         hive_status="You already own a hive"
         return
     end
-    hive_status="Requesting hive "..tostring(id.Value)
-    local ok=pcall(function() remote:FireServer(id.Value) end)
+    hive_status="Claiming hive "..label
+    local ok,why=session.clickAction("claim","Claim Hive",function()
+        return session.active and current==hive_generation and stillAtPad()
+            and read_hive_ownership(hive)==false and not get_owned_hive()
+    end)
     if not ok then
-        hive_status="Claim request failed"
+        if hive_owned_by_player(hive) then hive_status="Hive claimed successfully";return end
+        hive_status=why
         return "retry"
     end
     local deadline=os.clock()+5
     while os.clock()<deadline and current==hive_generation and session.active do
         if hive_owned_by_player(hive) then
-            hive_status="Hive "..tostring(id.Value).." claimed successfully"
+            hive_status="Hive "..label.." claimed successfully"
             return
         end
         if read_hive_ownership(hive)==true then
@@ -5460,7 +5564,10 @@ local function claim_hive(startup)
                         end
                         if not target_changed() then
                             if not at_position(root,position,6) then hive_status="Returning to claim pad";continue end
-                            local outcome=request_hive_claim(target_hive,current)
+                            local outcome=request_hive_claim(target_hive,current,function()
+                                return active() and player.Character==character and root.Parent and humanoid.Health>0
+                                    and at_position(root,position,6)
+                            end)
                             if outcome=="retry" then
                                 task.wait(math.min(attempt,3))
                                 continue
@@ -5672,7 +5779,7 @@ do
         local plants={}
         for i,m in ipairs(P.rows or {}) do
             if i>20 then break end
-            plants[#plants+1]={kind=m.kind,field=m.field,growth=m.growth,actor_available=m.actor~=nil,position=D.vec(m.pos)}
+            plants[#plants+1]={kind=m.kind,field=m.field,growth=m.growth,position=D.vec(m.pos)}
         end
         local options=config_store.settings_snapshot()
         options.farming=settings.farming
@@ -6435,52 +6542,6 @@ local function update_auto_hive()
 end
 hive_selector.Activated:Connect(update_auto_hive)
 update_auto_hive()
--- Passive RemoteEvent inventory. No remotes are fired or invoked.
-local remote_status_label
-local function inspect_hive_remotes()
-    if not session.active then return end
-    local names={}
-    local scanned=0
-    for _,remote in ipairs(game:GetDescendants()) do
-        if remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction") then
-            scanned+=1
-            local path=remote:GetFullName()
-            local normalized=path:lower()
-            if normalized:find("hive") or normalized:find("claim") then
-                table.insert(names,path)
-            end
-        end
-    end
-    table.sort(names)
-    if #names==0 then
-        remote_status_label.Text="Remote scan: "..scanned.." remotes, no hive/claim match"
-        hive_status="No matching remote names; claiming method unknown"
-    else
-        local first=names[1]
-        remote_status_label.Text="Remote matches: "..#names.." (tap to inspect)"
-        hive_status="Hive remote candidate: "..first:sub(1,95)
-    end
-    shared_env.AriesHiveRemoteDiagnostics={
-        scanned=scanned,
-        matches=names,
-        note="Inventory only. Remote names do not reveal required arguments."
-    }
-    print("[ARIES] Passive hive remote inventory, "..#names.." matches")
-    for _,path in ipairs(names) do print("[ARIES]",path) end
-end
-local scan_remote_button=make("TextButton",hives,{
-    Size=UDim2.new(1,-6,0,39),
-    BackgroundColor3=colors.disabled,
-    TextColor3=colors.text,
-    Text="INSPECT HIVE REMOTES (READ ONLY)",
-    Font=Enum.Font.GothamMedium,
-    TextSize=11
-})
-rounded(scan_remote_button,8)
-scan_remote_button.Activated:Connect(inspect_hive_remotes)
-local _,remote_label=card(hives,"Remote scan: not started")
-remote_status_label=remote_label
-
 local claim_button=make("TextButton",hives,{
     Size=UDim2.new(1,-6,0,42),
     BackgroundColor3=colors.accent,
