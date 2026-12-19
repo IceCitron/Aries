@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="buff-priority-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="sticker-link-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],buff_priority=true,auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],farm_stickers=true,buff_priority=true,auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +158,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -4205,7 +4205,7 @@ end
 -- Distinct appearances get distinct settings. When variants share an image,
 -- group them until the client exposes a reliable distinction.
 local token_entries={
-    {"1629547638","Token Link","Boosts",200},
+    {"1629547638","Token Link","Boosts",500,locked=true},
     {"1472256444","Baby Love","Boosts",150},
     {"253828517","Melody","Boosts",150},
     {"1629649299","Focus","Boosts",100},
@@ -4267,11 +4267,12 @@ for _,entry in ipairs(token_entries) do
     local weight=type(saved)=="table" and saved.weight
     token_priority[id]=type(weight)=="number" and weight==weight and math.abs(weight)<math.huge
         and math.clamp(math.floor(weight+.5),1,200) or entry[4]
+    if entry.locked then token_priority[id]=entry[4] end
     token_enabled[id]=not (type(saved)=="table" and saved.enabled==false)
     entry.blue=not (entry[2]:match("^Red ") or entry[2]:match("^White ") or entry[2]:find("Precise")
         or entry[2]=="Flame Fuel" or entry[2]=="Inferno")
     entry.dupe=entry.blue and not (type(saved)=="table" and saved.dupe==false)
-    entry.priority=type(saved)=="table" and saved.priority==true
+    entry.priority=entry.locked or type(saved)=="table" and saved.priority==true
     for _,alias in ipairs(entry[5] or {}) do token_catalog[alias]=entry end
 end
 local function token_decal(item)
@@ -4389,6 +4390,57 @@ do
         if dupe and (obj.Name=="☺" or normalize_name(obj.Name)=="smiley") then asset="5877939956" end
         return asset and token_catalog[asset]
     end
+    -- Sticker drops can be named pickups or anonymous rotating rainbow tokens.
+    local hues=setmetatable({},{__mode="k"})
+    local function sticker(obj,body,named)
+        local decal=token_decal(obj)
+        if decal and decal.Transparency>=.75 then return false end
+        if named or obj:GetAttribute("StickerID") or obj:GetAttribute("StickerName")
+            or obj:GetAttribute("IsSticker")==true or obj:FindFirstChild("Sticker") then return true end
+        for _,tag in ipairs({obj.Name,obj:GetAttribute("TokenType") or "",obj:GetAttribute("Type") or "",
+            obj:GetAttribute("Item") or "",decal and decal.Name or ""}) do
+            local n=normalize_name(tostring(tag))
+            if n=="sticker" or n=="stickertoken" or n=="rainbowstickertoken" or n=="rainbowsticker" then return true end
+        end
+        if not decal or token_catalog[token_asset(decal.Texture)] then return false end
+        -- Require several distinct saturated hues on the same unknown pickup.
+        local color=decal.Color3
+        if not color then return false end
+        local hue,sat,val=color:ToHSV()
+        if sat<.55 and body.Color then hue,sat,val=body.Color:ToHSV() end
+        if sat<.55 or val<.4 then return false end
+        local state=hues[obj]
+        if not state then state={count=0};hues[obj]=state end
+        local bin=math.floor(hue*8)
+        if not state[bin] then state[bin]=true;state.count+=1 end
+        return state.count>=4
+    end
+    function farm_region.sticker(cf,size,root,params,height,y,ignored,current)
+        if not settings.farm_stickers then return end
+        local best,cost
+        local function inspect(obj,named)
+            if (ignored[obj] or 0)>os.clock() then return end
+            local body=part(obj)
+            if not body then return end
+            local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
+            if math.abs(pos.Y-y)>9 or not inside_farm(cf,size,Vector3.new(pos.X,y+height,pos.Z),1) then return end
+            local distance=(root.Position-pos).Magnitude-(current==obj and 5 or 0)
+            if cost and cost<=distance then return end
+            if not sticker(obj,body,named) or not public(obj) then return end
+            local point=farm_floor(cf,size,pos,params,height,y)
+            if point and clear_farm_walk(root,point,params) then
+                cost=distance
+                best={obj=obj,point=point,sticker=true,title="Field sticker"}
+            end
+        end
+        for _,folderName in ipairs({"Collectibles","StickerTokens","StickerCollectibles"}) do
+            local folder=workspace:FindFirstChild(folderName)
+            if folder then
+                for _,obj in ipairs(folder:GetChildren()) do inspect(obj,folderName~="Collectibles") end
+            end
+        end
+        return best
+    end
     -- Falling objects are caught on the flower floor. Prefer a landing disk over
     -- a moving mesh, and never classify a red hazard disk by size alone.
     function farm_region.catch(cf,size,root,params,height,y,ignored,current)
@@ -4475,7 +4527,7 @@ do
             local title=entry[2]
             if dupe then
                 local smile=id=="5877939956"
-                if not smile then
+                if not smile and not entry.locked then
                     seen[obj]=seen[obj] or now
                     if token_catalog["5877939956"].dupe and token_enabled["5877939956"]
                         and now-seen[obj]<settings.smiley_wait then return end
@@ -4489,6 +4541,7 @@ do
                 weight+=bonus
                 title=title.." | Buff +"..bonus
             end
+            if entry.locked then weight=entry[4] end
             consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe)
         end
         local collectibles=workspace:FindFirstChild("Collectibles")
@@ -5104,6 +5157,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if settings.field~=field_name then return "failed","Field changed" end
         if catching and now>=catchUntil then ignored[catching]=now+5 end
         local catch=farm_region.catch(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
+            or farm_region.sticker(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
         if not catch and not inside_farm(cf,size,root.Position,0) then
@@ -5193,16 +5247,16 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if catch then
             -- Keep digging, but preempt tokens, Smiley holds and roaming until impact.
             if catching~=catch.obj then
-                catching,catchUntil,catchGoal=catch.obj,now+6,nil
+                catching,catchUntil,catchGoal=catch.obj,now+(catch.sticker and 10 or 6),nil
                 target_point,focus,holdUntil=nil,nil,nil
-                session.diagnostics.record("farm","coconut_target",{combo=catch.combo,marker=catch.obj.Name,point=session.diagnostics.vec(catch.point)})
+                session.diagnostics.record("farm",catch.sticker and "sticker_target" or "coconut_target",{combo=catch.combo,marker=catch.obj.Name,point=session.diagnostics.vec(catch.point)})
             end
             if not catchGoal or (catchGoal-catch.point).Magnitude>1 or now-last_move_refresh>.5 then
                 catchGoal=catch.point
                 humanoid:MoveTo(catchGoal)
                 last_move_refresh=now
             end
-            farm_status="Catching "..catch.title.." | "..field_name
+            farm_status=(catch.sticker and "Collecting " or "Catching ")..catch.title.." | "..field_name
             token_status=catch.title
             task.wait(.05)
             continue
@@ -6839,6 +6893,7 @@ do
     toggle(panel,"Farm marks","farm_marks")
     toggle(panel,"Farm showers","farm_showers")
     toggle(panel,"Catch combo coconuts only","combo_coconuts")
+    toggle(panel,"Collect field stickers","farm_stickers")
     toggle(panel,"Ignore honey tokens","ignore_honey")
     toggle(panel,"Farm duped tokens","farm_dupes")
     local row,text=card(panel,"",46)
@@ -6877,6 +6932,7 @@ do
                 button.BackgroundColor3=selected and colors.accent or colors.card
                 button.TextColor3=selected and colors.background or colors.text
                 button.Visible=open
+                if weighted and weighted[index].locked then button.Text=labels[index].."  ·  500 (locked)" end
                 if weighted then
                     local value=button:FindFirstChild("Weight")
                     if value and not value:IsFocused() then value.Text=tostring(token_priority[weighted[index][1]]) end
@@ -6888,7 +6944,8 @@ do
         for i,titleText in ipairs(labels) do
             local button=action(panel,titleText)
             rows[i]=button
-            if weighted then
+            if weighted and weighted[i].locked then button.Interactable=false end
+            if weighted and not weighted[i].locked then
                 button.TextXAlignment=Enum.TextXAlignment.Left
                 make("UIPadding",button,{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,72)})
                 local id=weighted[i][1]
@@ -6930,6 +6987,7 @@ do
         end
     end
     picker("Priority tokens (1–200)",labels,function(i)return entries[i].priority end,function(i,on)
+        if entries[i].locked then return end
         entries[i].priority=on
         if on then settings.token_priorities=true;settings.tokens=true;token_enabled[entries[i][1]]=true end
     end,true,entries)
@@ -7156,7 +7214,7 @@ do
         rounded(enabled,6)
         local function refresh()
             local weight=token_priority[id]
-            local fraction=(weight-1)/199
+            local fraction=math.clamp((weight-1)/199,0,1)
             if not value:IsFocused() then value.Text=tostring(weight) end
             fill.Size=UDim2.fromScale(fraction,1)
             knob.Position=UDim2.fromScale(fraction,.5)
@@ -7169,7 +7227,14 @@ do
             fill.BackgroundColor3=active and colors.accent or colors.muted
             knob.BackgroundColor3=fill.BackgroundColor3
         end
+        if entry.locked then
+            value.TextEditable=false
+            value.ClearTextOnFocus=false
+            hit.Visible=false
+            text.Text=name.." (locked)"
+        end
         local function set_weight(weight)
+            if entry.locked then return end
             local next_weight=math.clamp(math.floor(weight+.5),1,200)
             if token_priority[id]~=next_weight then
                 token_priority[id]=next_weight
