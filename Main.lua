@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="anti-lag-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="fps-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -159,6 +159,7 @@ session.visualOptions={
     {"Hide other players","hide_players",false},{"Hide BSS UI","hide_bss",false}
 }
 settings.anti_lag=true
+settings.show_fps=true
 for _,option in ipairs(session.visualOptions) do settings[option[2]]=option[3] end
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
@@ -169,7 +170,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"anti_lag","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"anti_lag","show_fps","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     for _,option in ipairs(session.visualOptions) do
         if option[2]~="disable_3d" then table.insert(allowed,option[2]) end
     end
@@ -5120,6 +5121,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     cf,size,why=farm_region.prepare(region_state,id,character,humanoid,root,full_cf,full_size,params,root_height,ground_y)
     if not cf then return "reenter",why or "Anchor unavailable" end
     if not farm_active(id) then return "failed","Stopped" end
+    session.gathering=id
     local pattern=make_farm_pattern(cf,size,params,root_height,ground_y)
     session.diagnostics.record("farm","gather_ready",{id=id,field=field_name,region=region_state.label,pattern_points=#pattern,position=session.diagnostics.vec(root.Position),ground_y=ground_y,sprinkler=region_state.sprinkler_status})
     -- A missing roaming grid must not prevent collector activation.
@@ -5442,6 +5444,7 @@ local function start_farming()
                     farm_status="Arrived | Starting collector"
                     if player.Character~=character or not root.Parent then farm_status="Character changed during travel";break end
                     local result,detail=gather_field(id,field_name,character,humanoid,root,target,region_state)
+                    if session.gathering==id then session.gathering=nil end
                     session.diagnostics.record("farm","gather_end",{id=id,result=result,detail=result~="planter" and detail or nil})
                     if not farm_active(id) then return end
                     release_collector()
@@ -6484,6 +6487,86 @@ do
         if not skipWorld then queue=workspace:GetDescendants();head=1 end
     end
     toggle(panel,"Anti Lag","anti_lag",function() update() end)
+    -- Count rendered frames per elapsed second. Keep the meter independent of
+    -- the visual filters so the same measurement runs with Anti Lag off.
+    do
+        local meter=make("TextLabel",gui,{
+            Name="AriesFPS",Position=UDim2.fromOffset(14,106),Size=UDim2.fromOffset(100,42),
+            BackgroundColor3=colors.accent,BackgroundTransparency=.12,TextColor3=colors.background,
+            Font=Enum.Font.GothamMedium,TextSize=12,Text="",BorderSizePixel=0,Active=false,ZIndex=19})
+        rounded(meter,9)
+        local frames,seconds=0,0
+        local totals,mode,sampling,field
+        local connection
+        local readout
+        local function average(key)
+            local bucket=totals[key]
+            if bucket.time==0 then return "—" end
+            return string.format("%.1f (%ds)",bucket.frames/bucket.time,math.floor(bucket.time+.5))
+        end
+        local function display(rate)
+            local current=rate and string.format("%.0f FPS",rate) or "— FPS"
+            meter.Text=current.."\nAnti Lag "..(settings.anti_lag and "ON" or "OFF")
+            meter.Visible=settings.show_fps and not main.Visible
+            if readout then
+                readout.Text=current.."  ·  Gathering averages\nON  "..average(true).."    OFF  "..average(false)
+            end
+        end
+        local function reset()
+            totals={[true]={time=0,frames=0},[false]={time=0,frames=0}}
+            frames,seconds,field=0,0,settings.field
+            display()
+        end
+        local function sample(dt)
+            if dt<=0 then return end
+            if field~=settings.field then reset() end
+            local collecting=session.gathering~=nil and session.gathering==farm_generation
+                and settings.farming and not main.Visible
+            if mode~=settings.anti_lag or sampling~=collecting then
+                mode,sampling=settings.anti_lag,collecting
+                frames,seconds=0,0
+                display()
+                return
+            end
+            frames+=1
+            seconds+=dt
+            if seconds<.5 then return end
+            if sampling then
+                local bucket=totals[mode]
+                bucket.time+=seconds
+                bucket.frames+=frames
+            end
+            display(frames/seconds)
+            frames,seconds=0,0
+        end
+        local function disconnectMeter()
+            if connection then connection:Disconnect();connection=nil end
+            meter.Visible=false
+        end
+        local function syncMeter()
+            disconnectMeter()
+            readout.Parent.Visible=settings.show_fps
+            if settings.show_fps then
+                frames,seconds=0,0
+                display()
+                connection=RunService.RenderStepped:Connect(sample)
+            end
+        end
+        toggle(panel,"Show FPS counter","show_fps",syncMeter)
+        local _,stats=card(panel,"",58)
+        readout=stats
+        readout.TextSize=12
+        local clear=make("TextButton",panel,{Size=UDim2.new(1,-6,0,36),Text="Reset FPS averages",
+            Font=Enum.Font.GothamMedium,TextSize=12,BackgroundColor3=colors.card,TextColor3=colors.text})
+        rounded(clear,8)
+        clear.Activated:Connect(reset)
+        main:GetPropertyChangedSignal("Visible"):Connect(function()
+            meter.Visible=settings.show_fps and not main.Visible
+        end)
+        gui.Destroying:Connect(disconnectMeter)
+        reset()
+        syncMeter()
+    end
     local _,info=card(panel,"",44)
     status=info
     status.TextSize=11
