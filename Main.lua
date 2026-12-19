@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="debug-copy-3",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="combo-warning-4",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -4524,7 +4524,8 @@ do
         if not settings.combo_coconuts then return end
         local best,bestCost
         local now=os.clock()
-        local function inspect(obj)
+        local bright,dark={},{}
+        local function inspect(obj,paired)
             if (ignored[obj] or 0)>now then return end
             local name=markerName(obj)
             if not obj.Parent then return end
@@ -4534,24 +4535,38 @@ do
             local body=part(obj)
             if not body then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
-            if pos.Y<y-4 or pos.Y>y+180 then return end
+            if pos.Y<y-4 or (pos.Y>y+180 and not name:find("combococonut",1,true)) then return end
             local ground=Vector3.new(pos.X,y+height,pos.Z)
             if not inside_farm(cf,size,ground,0) then return end
             local flag=obj:GetAttribute("Combo")
             if flag==nil then flag=obj:GetAttribute("IsCombo") end
             local tag=normalize_name(tostring(obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source") or ""))
-            local combo=flag==true or name:find("combo",1,true) or tag:find("combo",1,true)
+            local combo=paired or flag==true or name:find("combo",1,true) or tag:find("combo",1,true)
             local color=body:IsA("BasePart") and body.Color
             local function reject(why)
                 if reported[obj]==why or not session.diagnostics then return end
                 reported[obj]=why
                 session.diagnostics.record("farm","coconut_skip",{marker=obj.Name,parent=typeof(obj.Parent)=="Instance" and obj.Parent.Name or nil,
-                    reason=why,tag=tag,color=color and tostring(color),height=pos.Y-y})
+                    point=session.diagnostics.vec(pos),reason=why,tag=tag,color=color and tostring(color),height=pos.Y-y})
             end
             if flag==false then return end
             if disk then
                 if color and color.R>color.G+.2 and color.R>color.B+.2 then return end
                 if not combo and tag~="" and not tag:find("coconut",1,true) then return reject("other effect") end
+                -- Observed warning layers: lime at +3, deep green at +3.5.
+                -- Never chase a single green disk or combine unrelated locations.
+                if not combo and name=="warningdisk" and color then
+                    local layer
+                    if math.abs(color.R-.529)<.025 and color.G>.975 and math.abs(color.B-.388)<.025 then
+                        layer=bright
+                    elseif math.abs(color.R-.043)<.025 and math.abs(color.G-.239)<.025 and color.B<.025 then
+                        layer=dark
+                    end
+                    if layer then
+                        layer[#layer+1]={obj=obj,pos=pos}
+                        return
+                    end
+                end
                 if not combo and blue(color) and body.Transparency<1 then combo=true end
                 if not combo and obj.GetDescendants then
                     for _,child in ipairs(obj:GetDescendants()) do
@@ -4575,7 +4590,7 @@ do
             if not point then return reject("no floor") end
             if not clear_farm_walk(root,point,params) then return reject("blocked") end
             bestCost=cost
-            best={obj=obj,point=point,combo=true,disk=not not disk,title="Combo coconut"}
+            best={obj=obj,point=point,combo=true,paired=paired,disk=not not disk,title="Combo coconut"}
         end
         for obj in pairs(tracked) do inspect(obj) end
         local particles=workspace:FindFirstChild("Particles")
@@ -4584,6 +4599,28 @@ do
                 if not tracked[obj] then inspect(obj) end
                 if obj.Name=="Coconuts" or obj.Name=="WarningDisks" then
                     for _,child in ipairs(obj:GetChildren()) do if not tracked[child] then inspect(child) end end
+                end
+            end
+        end
+        for _,lower in ipairs(bright) do
+            for _,upper in ipairs(dark) do
+                local delta=upper.pos-lower.pos
+                if math.abs(delta.Y-.5)<.15 and delta.X^2+delta.Z^2<1 then
+                    lower.matched=true
+                    upper.matched=true
+                    inspect(lower.obj,true)
+                    break
+                end
+            end
+        end
+        if session.diagnostics then
+            for _,layer in ipairs({bright,dark}) do
+                for _,item in ipairs(layer) do
+                    if not item.matched and not reported[item.obj] then
+                        reported[item.obj]="unpaired"
+                        session.diagnostics.record("farm","coconut_skip",{reason="unpaired",marker=item.obj.Name,
+                            point=session.diagnostics.vec(item.pos),layer=layer==bright and "lime" or "dark"})
+                    end
                 end
             end
         end
@@ -5291,12 +5328,14 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
+        if not catch and catching and catchGoal then
+            session.diagnostics.record("farm","pickup_end",{distance=(root.Position-catchGoal).Magnitude,point=session.diagnostics.vec(catchGoal)})
+        end
         if not catch and not inside_farm(cf,size,root.Position,0) then
-            if catching and inside_farm(full_cf,full_size,root.Position,0) then return "caught","Returning to anchor" end
+            if catching and inside_farm(full_cf,full_size,root.Position,0) then return "return_anchor","Pickup ended outside farming region" end
             return "reenter","Left "..(region_state.label or "field").." boundary"
         end
         if not catch and catching then
-            if catchGoal then session.diagnostics.record("farm","pickup_end",{distance=(root.Position-catchGoal).Magnitude}) end
             catching,catchGoal=nil,nil
             next_token_scan=0
         end
@@ -5381,7 +5420,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             if catching~=catch.obj or (catch.disk and catchGoal and (catchGoal-catch.point).Magnitude>3) then
                 catching,catchUntil,catchGoal=catch.obj,now+(catch.sticker and 10 or 6),nil
                 target_point,focus,holdUntil=nil,nil,nil
-                session.diagnostics.record("farm",catch.sticker and "sticker_target" or "coconut_target",{combo=catch.combo,marker=catch.obj.Name,point=session.diagnostics.vec(catch.point)})
+                session.diagnostics.record("farm",catch.sticker and "sticker_target" or "coconut_target",{combo=catch.combo,paired=catch.paired,distance=(root.Position-catch.point).Magnitude,marker=catch.obj.Name,point=session.diagnostics.vec(catch.point)})
             end
             if not catchGoal or (catchGoal-catch.point).Magnitude>.6 or now-last_move_refresh>.25 then
                 catchGoal=catch.point
@@ -5561,7 +5600,7 @@ local function start_farming()
                     if not farm_active(id) then return end
                     release_collector()
                     humanoid:MoveTo(root.Position)
-                    if result=="full" or result=="caught" then recovery=0
+                    if result=="full" or result=="return_anchor" then recovery=0
                     elseif result=="planter" then
                         local P=planter_service
                         P.running=id
