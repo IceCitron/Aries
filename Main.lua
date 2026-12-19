@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-facing-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="combo-only-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,farm_coconuts=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +158,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","farm_coconuts","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -4335,7 +4335,7 @@ do
     -- Falling objects are caught on the flower floor. Prefer a landing disk over
     -- a moving mesh, and never classify a red hazard disk by size alone.
     function farm_region.catch(cf,size,root,params,height,y,ignored,current)
-        if not (settings.combo_coconuts or settings.farm_coconuts) then return end
+        if not settings.combo_coconuts then return end
         local best,bestCost
         local function inspect(obj)
             if ignored[obj] and ignored[obj]>os.clock() then return end
@@ -4348,24 +4348,25 @@ do
             local pos=body.Position
             if pos.Y<y-3 or pos.Y>y+150 then return end
             local tag=normalize_name(tostring(obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source") or ""))
-            local combo=name:find("combo",1,true) or tag:find("combo",1,true) or obj:GetAttribute("Combo")==true
-            local coconut=name:find("coconut",1,true) or tag:find("coconut",1,true)
+            local flag=obj:GetAttribute("Combo")
+            if flag==false then return end
+            local combo=name:find("combo",1,true) or tag:find("combo",1,true) or flag==true
             if disk then
                 local c=body.Color
                 if body.Transparency>=1 or (c.R>c.G+.2 and c.R>c.B+.2) then return end
-                if not coconut and tag~="" then return end
+                if tag~="" and not tag:find("coconut",1,true) and not combo then return end
+                -- Only the blue landing circle can stand in for missing combo metadata.
                 if c.B>c.R+.24 and c.B>=c.G-.02 then combo=true end
-                if not combo and not coconut and not (c.G>c.R+.17 and c.G>c.B+.12) then return end
-            elseif not coconut or (pos.Y<y+3 and not combo) then return end
-            if combo and not settings.combo_coconuts or not combo and not settings.farm_coconuts then return end
+            end
+            if not combo then return end
             local ground=Vector3.new(pos.X,y+height,pos.Z)
             if not inside_farm(cf,size,ground,1) then return end
-            local cost=(ground-root.Position).Magnitude+(combo and 0 or 1000)+(disk and 0 or 20)-(current==obj and 6 or 0)
+            local cost=(ground-root.Position).Magnitude+(disk and 0 or 20)-(current==obj and 6 or 0)
             if bestCost and cost>=bestCost then return end
             local point=farm_floor(cf,size,ground,params,height,y)
             if point and clear_farm_walk(root,point,params) then
                 bestCost=cost
-                best={obj=obj,point=point,combo=not not combo,title=combo and "Combo coconut" or "Falling coconut"}
+                best={obj=obj,point=point,combo=true,title="Combo coconut"}
             end
         end
         local particles=workspace:FindFirstChild("Particles")
@@ -6767,8 +6768,7 @@ do
     toggle(panel,"Farm fuzz bombs","farm_fuzz")
     toggle(panel,"Farm marks","farm_marks")
     toggle(panel,"Farm showers","farm_showers")
-    toggle(panel,"Catch falling coconuts","farm_coconuts")
-    toggle(panel,"Catch combo coconuts first","combo_coconuts")
+    toggle(panel,"Catch combo coconuts only","combo_coconuts")
     toggle(panel,"Ignore honey tokens","ignore_honey")
     toggle(panel,"Farm duped tokens","farm_dupes")
     local row,text=card(panel,"",46)
