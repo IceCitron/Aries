@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="fps-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="petals-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],farm_stickers=true,buff_priority=true,auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],farm_petals=true,farm_stickers=true,buff_priority=true,auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 session.visualOptions={
     {"Hide tokens","hide_tokens",true},{"Hide particles","hide_particles",true},
     {"Hide precise targets","hide_precise",true},{"Hide duped tokens","hide_dupes",false},
@@ -170,7 +170,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"anti_lag","show_fps","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     for _,option in ipairs(session.visualOptions) do
         if option[2]~="disable_3d" then table.insert(allowed,option[2]) end
     end
@@ -4350,7 +4350,30 @@ do
             for name in entry[2]:gmatch("[^/]+") do buffNames[normalize_name(name)]=entry[1] end
         end
     end
-    local function timer(tile)
+    local petalNames={petal="petal",petals="petal",bloompetal="petal",petaltoken="petal",petalbuff="petal"}
+    for _,color in ipairs({"red","blue","white","scarlet","cyan","grey","gray","black","yellow","green",
+        "pink","violet","merigold","marigold","periwinkle","orange","purple"}) do
+        local id=(color=="gray" and "grey" or color=="merigold" and "marigold" or color).."petal"
+        for _,name in ipairs({color.."petal",color.."petals","petal"..color,"bloompetal"..color,
+            color.."bloompetal",color.."petalbuff",color.."petaltoken"}) do petalNames[name]=id end
+    end
+    local function petalId(obj,namedFolder)
+        local name=normalize_name(obj.Name)
+        local id=petalNames[name]
+        if not id and not namedFolder and not obj:GetAttribute("PetalColor") then
+            local tag=obj:GetAttribute("TokenType") or obj:GetAttribute("Type")
+            if type(tag)=="string" then id=petalNames[normalize_name(tag)] end
+            if not id then return end
+        end
+        if name=="petalshuriken" or name=="petalplanter" then return end
+        local color=obj:GetAttribute("PetalColor") or obj:GetAttribute("ColorName") or (namedFolder and obj.Name)
+        if type(color)=="string" then
+            local n=normalize_name(color)
+            return petalNames[n.."petal"] or petalNames[n] or id or "petal"
+        end
+        return id or "petal"
+    end
+    local function timer(tile,secondsMax)
         local remaining=tile:GetAttribute("TimeLeft") or tile:GetAttribute("Remaining")
         local duration=tile:GetAttribute("Duration")
         if type(remaining)=="number" and type(duration)=="number" and duration>0 then
@@ -4370,7 +4393,7 @@ do
                 if seconds then remaining=seconds;break end
             end
         end
-        if type(remaining)=="number" then return math.clamp(remaining/30,0,1) end
+        if type(remaining)=="number" then return math.clamp(remaining/(secondsMax or 30),0,1) end
     end
     function farm_region.buffLevels()
         local levels={}
@@ -4382,7 +4405,9 @@ do
             for _,tile in ipairs(grid:GetChildren()) do
                 if not tile:IsA("GuiObject") or not tile.Visible then continue end
                 local name=normalize_name(tostring(tile:GetAttribute("BuffName") or tile.Name))
-                local id=buffNames[name]
+                local petal=petalId(tile,false) or petalNames[name]
+                if petalNames[name] and petalNames[name]~="petal" then petal=petalNames[name] end
+                local id=petal or buffNames[name]
                 if not id then
                     local icon=tile:FindFirstChild("Icon",true)
                     local asset=icon and (icon:IsA("ImageLabel") or icon:IsA("ImageButton")) and token_asset(icon.Image)
@@ -4390,7 +4415,7 @@ do
                     if entry and entry[3]=="Boosts" and entry[2]~="Token Link" then id=entry[1] end
                 end
                 if id then
-                    local fraction=timer(tile)
+                    local fraction=timer(tile,petal and 10 or 30)
                     if fraction and fraction>0 and fraction<1 then
                         levels[id]=math.min(levels[id] or 1,fraction)
                     end
@@ -4530,6 +4555,26 @@ do
             best={obj=obj,body=body,key=key,title=title,weight=weight,point=point,hold=hold}
             score=rank
         end
+        local function petal(obj,namedFolder)
+            if not settings.farm_petals then return end
+            local id=petalId(obj,namedFolder)
+            if not id or not public(obj) then return end
+            local body=part(obj)
+            if not body then return end
+            local fraction=levels[id] or levels.petal
+            local bonus=fraction and math.floor(330*(1-fraction)^2+.5) or 0
+            local title=id=="petal" and "Petal" or id:sub(1,1):upper()..id:sub(2,-6).." petal"
+            if bonus>0 then title=title.." | Buff +"..bonus end
+            consider(obj,body,"farm_petals",title,160+bonus,nil,false)
+        end
+        if settings.farm_petals then
+            for _,parent in pairs({workspace,particles,workspace.CurrentCamera}) do
+                for _,name in ipairs({"Petals","BloomPetals","PetalTokens"}) do
+                    local folder=parent:FindFirstChild(name)
+                    if folder then for _,obj in ipairs(folder:GetChildren()) do petal(obj,true) end end
+                end
+            end
+        end
         local function token(obj,dupe)
             if (ignored[obj] or 0)>now or not public(obj) then return end
             local entry=identify(obj,dupe)
@@ -4564,9 +4609,10 @@ do
             consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe)
         end
         local collectibles=workspace:FindFirstChild("Collectibles")
-        if collectibles and (settings.tokens or settings.farm_dupes) then
+        if collectibles and (settings.tokens or settings.farm_dupes or settings.farm_petals) then
             for _,item in ipairs(collectibles:GetChildren()) do
                 if item:IsA("BasePart") and (item.Position-root.Position).Magnitude<40 then
+                    petal(item,false)
                     local dupe=item:GetAttribute("Duped")==true or item.Name=="DupedToken"
                     if (dupe and settings.farm_dupes) or (not dupe and settings.tokens) then token(item,dupe) end
                 end
@@ -4583,6 +4629,7 @@ do
         end
         if particles then
             for _,obj in ipairs(particles:GetChildren()) do
+                if obj.Name~="Petals" and obj.Name~="BloomPetals" and obj.Name~="PetalTokens" then petal(obj,false) end
                 local effect=effects[normalize_name(obj.Name)]
                 if not effect and (obj.Name=="WarningDisk" or obj.Name=="Mark") then
                     local kind=obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source")
@@ -7145,6 +7192,7 @@ do
     toggle(panel,"Auto Pop Star","auto_pop")
     note("Prioritizes boost tokens and bubbles. Requires the Pop Star passive.")
     toggle(panel,"Farm bubbles","farm_bubbles")
+    toggle(panel,"Collect bloom petals (+10% expiry bonus)","farm_petals")
     toggle(panel,"Farm under balloons","under_balloons")
     toggle(panel,"Farm under clouds","under_clouds")
     toggle(panel,"Farm fuzz bombs","farm_fuzz")
