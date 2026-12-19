@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="blue-farming-2",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-facing-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -508,7 +508,7 @@ do
                 local n=normalize_name(parent.Name)
                 index=index or parent:GetAttribute("SlotIndex") or parent:GetAttribute("Slot")
                     or n:match("^slot(%d+)$") or n:match("^button(%d+)$") or n:match("^quickbar(%d+)$")
-                    or n:match("^(%d+)$")
+                    or n:match("^hotbar(%d+)$") or n:match("^itemslot(%d+)$") or n:match("^(%d+)$")
                 if n:find("quickbar",1,true) or n:find("hotbar",1,true) then
                     if tonumber(index) then numbered=true end
                     if tonumber(index)==1 then
@@ -577,7 +577,7 @@ do
     end
     local function click(kind,name,valid,beforeClick)
         local key=normalize_name(name)
-        local deadline=os.clock()+2
+        local deadline=os.clock()+(kind=="sprinkler" and .5 or 2)
         local button,why,x,y,slots,requested
         repeat
             if not session.active or not valid() then return false,"Cancelled" end
@@ -3614,8 +3614,8 @@ do
         if not part or not part.Parent or not part:IsA("BasePart") then return nil end
         local delta=part.Position-root.Position
         local distance=Vector2.new(delta.X,delta.Z).Magnitude
-        if distance<1.5 or distance>(kind=="Bubble" and 22 or 35) then return nil end
-        if math.abs(delta.Y)>(kind=="Bubble" and 8 or 65) then return nil end
+        if distance<1.5 then return nil end
+        if (kind=="Bubble" and math.abs(delta.Y)>8) or delta.Y< -8 then return nil end
         local q=cf:PointToObjectSpace(Vector3.new(part.Position.X,root.Position.Y,part.Position.Z))
         if math.abs(q.X)>size.X*.5 or math.abs(q.Z)>size.Z*.5 then return nil end
         return distance
@@ -3999,13 +3999,19 @@ do
         local folder=workspace:FindFirstChild("Gadgets")
         if not folder then return results end
         for _,obj in ipairs(folder:GetChildren()) do
-            if sprinkler_counts[obj.Name] then
+            local kind=obj:GetAttribute("SprinklerType") or obj.Name
+            if not sprinkler_counts[kind] and type(kind)=="string" then
+                for known in pairs(sprinkler_counts) do
+                    if normalize_name(kind):gsub("s$","")==normalize_name(known):gsub("s$","") then kind=known;break end
+                end
+            end
+            if sprinkler_counts[kind] then
                 local base=obj:FindFirstChild("Base",true)
                 local point
                 if base and base:IsA("BasePart") then point=base.Position
                 elseif obj:IsA("Model") then point=obj:GetPivot().Position
                 elseif obj:IsA("BasePart") then point=obj.Position end
-                if point then results[obj]={pos=point,kind=obj.Name,owner=owner_state(obj)} end
+                if point then results[obj]={pos=point,kind=kind,owner=owner_state(obj)} end
             end
         end
         return results
@@ -4095,7 +4101,7 @@ do
                     end
                 end
                 local score=math.min(nearest,30)-horizontal(root.Position,point)*.2
-                if nearest>=7 and clear_farm_walk(root,point,params)
+                if nearest>=7
                     and (not best_score or score>best_score) then best,best_score=point,score end
             end
             if not best then state.sprinkler_status="No clear sprinkler spot";break end
@@ -4113,9 +4119,9 @@ do
                 return settings.sprinklers and active(id,character,humanoid,root) and horizontal(root.Position,at)<3
                     and inside_farm(cf,size,Vector3.new(root.Position.X,at.Y,root.Position.Z),1)
             end
-            local sent,why=session.clickAction("sprinkler","Sprinkler Builder",ready,function()
+            local function jump()
                 if not ready() or humanoid.FloorMaterial==Enum.Material.Air then return false end
-                local untilTime=os.clock()+.55
+                local untilTime=os.clock()+.65
                 repeat
                     humanoid.Jump=true
                     RunService.Heartbeat:Wait()
@@ -4123,23 +4129,58 @@ do
                     if root.Position.Y>at.Y+.45 then return true end
                 until os.clock()>=untilTime
                 return false
-            end)
-            if not sent then state.sprinkler_status=why;break end
-            local deadline=os.clock()+3.5
-            local found,found_kind
-            repeat
+            end
+            local function placement()
                 for obj,data in pairs(gadgets()) do
-                    if not before[obj] and data.owner~=false and (not kind or kind==data.kind)
-                        and horizontal(at,data.pos)<=8 and inside_farm(cf,size,data.pos,0) then
-                        found,found_kind=obj,data.kind;break
+                    local old=before[obj]
+                    local fresh=not old or horizontal(old.pos,data.pos)>1
+                    if fresh and data.owner~=false and horizontal(at,data.pos)<=9
+                        and inside_farm(full_cf,full_size,Vector3.new(data.pos.X,at.Y,data.pos.Z),0) then
+                        return obj,data.kind
                     end
                 end
-                if found or not active(id,character,humanoid,root) then break end
-                task.wait(.15)
-            until os.clock()>=deadline
+            end
+            local function keyOne()
+                local input=game:GetService("UserInputService")
+                if input:GetFocusedTextBox() or main.Visible or not ready() then return false,"Input unavailable" end
+                local vim=game:GetService("VirtualInputManager")
+                if not jump() then return false,"Sprinkler jump unavailable" end
+                if input:GetFocusedTextBox() or main.Visible or not ready() then return false,"Cancelled" end
+                vim:SendKeyEvent(true,Enum.KeyCode.One,false,game)
+                task.wait(.09)
+                vim:SendKeyEvent(false,Enum.KeyCode.One,false,game)
+                return true,"Slot 1 key"
+            end
+            local found,found_kind,why
+            for pass=1,2 do
+                local sent
+                if pass==1 then
+                    sent,why=session.clickAction("sprinkler","Sprinkler Builder",ready,jump)
+                else
+                    local deadline=os.clock()+2
+                    while ready() and humanoid.FloorMaterial==Enum.Material.Air and os.clock()<deadline do task.wait(.05) end
+                    if not ready() then break end
+                    found,found_kind=placement()
+                    if found then break end
+                    local ok
+                    ok,sent,why=pcall(keyOne)
+                    if not ok then why=tostring(sent):sub(1,100);sent=false end
+                end
+                -- InputBegan can be missed on mobile. Check the field even if the UI
+                -- never acknowledged the tap, before sending another slot action.
+                local deadline=os.clock()+((sent or (why and why:find("Input missed"))) and 3.5 or .35)
+                repeat
+                    found,found_kind=placement()
+                    if found or not active(id,character,humanoid,root) or not settings.sprinklers then break end
+                    task.wait(.12)
+                until os.clock()>=deadline
+                session.diagnostics.record("farm","sprinkler_attempt",{method=pass==1 and "tap" or "key1",
+                    sent=sent,detail=why,confirmed=found~=nil,kind=found_kind,slot=1})
+                if found or not ready() then break end
+            end
             if not active(id,character,humanoid,root) then return nil,nil,"Stopped" end
             if not found then
-                state.sprinkler_status="Placement unconfirmed ("..observed.."/"..count..")"
+                state.sprinkler_status="Slot 1 unconfirmed | "..tostring(why)
                 break
             end
             state.placed[found]=true
@@ -6861,8 +6902,8 @@ do
         changed()
     end)
 end
-toggle(farming,"Face nearby bubbles","face_bubbles",function() facing.release() end)
-toggle(farming,"Face own field balloons","face_balloons",function() facing.release() end)
+toggle(farming,"Face bubbles across field","face_bubbles",function() facing.release() end)
+toggle(farming,"Face own balloons across field","face_balloons",function() facing.release() end)
 toggle(farming,"Ledge drops","drop_routes")
 toggle(farming,"Ledge jumps","ledge_jumps")
 toggle(farming,"Red Cannon","cannon_routes")
