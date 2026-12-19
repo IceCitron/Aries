@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="combo-only-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="buff-priority-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],buff_priority=true,auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +158,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -4322,6 +4322,63 @@ do
         if who and who~=0 and who~="" and who~=player and who~=player.Name and tostring(who)~=tostring(player.UserId) then return false end
         return obj.Name=="C" or obj.Name==player.Name or not Players:FindFirstChild(obj.Name)
     end
+    -- Read the same live TileGrid as nectar tracking. Rebuild each scan so a
+    -- refreshed or removed buff cannot leave a stale bonus on future tokens.
+    local buffNames={}
+    for _,entry in ipairs(token_entries) do
+        if entry[3]=="Boosts" and entry[2]~="Token Link" then
+            for name in entry[2]:gmatch("[^/]+") do buffNames[normalize_name(name)]=entry[1] end
+        end
+    end
+    local function timer(tile)
+        local remaining=tile:GetAttribute("TimeLeft") or tile:GetAttribute("Remaining")
+        local duration=tile:GetAttribute("Duration")
+        if type(remaining)=="number" and type(duration)=="number" and duration>0 then
+            return math.clamp(remaining/duration,0,1)
+        end
+        local bar=tile:FindFirstChild("Bar",true)
+        if bar and bar:IsA("GuiObject") and bar.Visible then
+            local y,x=bar.Size.Y,bar.Size.X
+            if y.Offset==0 and y.Scale>=0 and y.Scale<1 then return y.Scale end
+            if x.Offset==0 and x.Scale>0 and x.Scale<1 then return x.Scale end
+        end
+        for _,label in ipairs(tile:GetDescendants()) do
+            if label:IsA("TextLabel") and label.Visible then
+                local t=label.Text:lower()
+                local m,sec=t:match("^%s*(%d+):(%d%d)%s*$")
+                local seconds=m and tonumber(m)*60+tonumber(sec) or tonumber(t:match("^%s*(%d+%.?%d*)%s*s%s*$") or "")
+                if seconds then remaining=seconds;break end
+            end
+        end
+        if type(remaining)=="number" then return math.clamp(remaining/30,0,1) end
+    end
+    function farm_region.buffLevels()
+        local levels={}
+        if not settings.buff_priority then return levels end
+        local screen=pg:FindFirstChild("ScreenGui")
+        if not screen or not screen.Enabled then return levels end
+        for _,grid in ipairs(screen:GetChildren()) do
+            if grid.Name~="TileGrid" or not grid:IsA("GuiObject") or not grid.Visible then continue end
+            for _,tile in ipairs(grid:GetChildren()) do
+                if not tile:IsA("GuiObject") or not tile.Visible then continue end
+                local name=normalize_name(tostring(tile:GetAttribute("BuffName") or tile.Name))
+                local id=buffNames[name]
+                if not id then
+                    local icon=tile:FindFirstChild("Icon",true)
+                    local asset=icon and (icon:IsA("ImageLabel") or icon:IsA("ImageButton")) and token_asset(icon.Image)
+                    local entry=asset and token_catalog[asset]
+                    if entry and entry[3]=="Boosts" and entry[2]~="Token Link" then id=entry[1] end
+                end
+                if id then
+                    local fraction=timer(tile)
+                    if fraction and fraction>0 and fraction<1 then
+                        levels[id]=math.min(levels[id] or 1,fraction)
+                    end
+                end
+            end
+        end
+        return levels
+    end
     local function identify(obj,dupe)
         local decal=token_decal(obj)
         local asset=decal and decal.Transparency<.75 and token_asset(decal.Texture)
@@ -4383,6 +4440,7 @@ do
     function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
         local now=os.clock()
         local best,score
+        local levels=farm_region.buffLevels()
         local particles=workspace:FindFirstChild("Particles")
         local popping=settings.auto_pop and (player:GetAttribute("PopStarActive")==true
             or (particles and (particles:FindFirstChild("PopStar") or particles:FindFirstChild("Pop Star"))))
@@ -4424,6 +4482,12 @@ do
                 end
                 title=smile and "Smiley" or "Duped "..title
                 weight=smile and 250 or math.max(155,weight)
+            end
+            local fraction=levels[id]
+            if fraction then
+                local bonus=math.floor(300*(1-fraction)^2+.5)
+                weight+=bonus
+                title=title.." | Buff +"..bonus
             end
             consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe)
         end
@@ -5187,6 +5251,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             next_token_scan=now+.3
             local pick=farm_region.pick(cf,size,root,params,root_height,ignored,ground_y,focus and focus.obj,seen)
             local same=pick and focus and pick.obj==focus.obj
+            if same and pick.weight~=focus.weight then
+                focus.weight,focus.title=pick.weight,pick.title
+                token_status=pick.title.." | Weight "..pick.weight
+            end
             if focus and not same and not pick then
                 -- Drop a missing or filtered target so the roaming pattern can resume.
                 focus,target_point,holdUntil=nil,nil,nil
@@ -6760,6 +6828,8 @@ do
         local line=label(panel,text,UDim2.new(1,-10,0,34))
         line.TextSize=11;line.TextWrapped=true;line.TextColor3=colors.muted
     end
+    toggle(panel,"Auto buff token priority","buff_priority")
+    note("Boosts matching tokens by up to 300 as active buffs expire. Saved weights stay unchanged.")
     toggle(panel,"Auto Pop Star","auto_pop")
     note("Prioritizes boost tokens and bubbles. Requires the Pop Star passive.")
     toggle(panel,"Farm bubbles","farm_bubbles")
