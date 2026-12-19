@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="blue-farming-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="blue-farming-2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -148,7 +148,7 @@ local field_names={
     "Coconut Field","Pepper Patch"
 }
 local field_index=1
-local settings={farming=false,dig_test=false,field=field_names[field_index],auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,farm_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+local settings={farming=false,dig_test=false,field=field_names[field_index],auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,farm_coconuts=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +158,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","farm_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","farm_coconuts","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -499,7 +499,33 @@ do
         end
         return false
     end
+    local function firstSlot()
+        local first,left,numbered
+        for _,node in ipairs(pg:GetDescendants()) do
+            if not node:IsA("GuiButton") or not available(node) then continue end
+            local parent,index=node,nil
+            while parent and parent~=pg do
+                local n=normalize_name(parent.Name)
+                index=index or parent:GetAttribute("SlotIndex") or parent:GetAttribute("Slot")
+                    or n:match("^slot(%d+)$") or n:match("^button(%d+)$") or n:match("^quickbar(%d+)$")
+                    or n:match("^(%d+)$")
+                if n:find("quickbar",1,true) or n:find("hotbar",1,true) then
+                    if tonumber(index) then numbered=true end
+                    if tonumber(index)==1 then
+                        if first and first~=node then return nil,"ambiguous first slot" end
+                        first=node
+                    elseif not index and (node:IsA("ImageButton") or n:find("slot",1,true))
+                        and (not left or node.AbsolutePosition.X<left.AbsolutePosition.X) then left=node end
+                    break
+                end
+                parent=parent.Parent
+            end
+        end
+        local button=first or (not numbered and left)
+        return button,button and "ready" or "slot 1 not visible"
+    end
     local function resolve(kind,key,slots)
+        if kind=="sprinkler" then return firstSlot() end
         local chosen,duplicate
         local function add(button)
             if not available(button) then return end
@@ -549,7 +575,7 @@ do
             end
         end
     end
-    local function click(kind,name,valid)
+    local function click(kind,name,valid,beforeClick)
         local key=normalize_name(name)
         local deadline=os.clock()+2
         local button,why,x,y,slots,requested
@@ -578,6 +604,12 @@ do
             task.wait(.15)
         until os.clock()>=deadline
         if not x then return false,name.." | "..why end
+        if beforeClick then
+            if not beforeClick() then return false,"Sprinkler jump unavailable" end
+            if not valid() or not available(button) then return false,"Cancelled" end
+            x,y=point(button)
+            if not x then return false,"Control covered" end
+        end
         local vim=game:GetService("VirtualInputManager")
         local received=false
         local connection=button.InputBegan:Connect(function(input)
@@ -610,12 +642,12 @@ do
         if not ok then return false,"Click unavailable: "..tostring(sent):sub(1,120) end
         return sent,detail
     end
-    function session.clickAction(kind,name,valid)
+    function session.clickAction(kind,name,valid,beforeClick)
         if busy then return false,"Another click is in progress" end
         busy=true
         local restore=main.Visible
         if restore then main.Visible=false end
-        local ok,sent,detail=pcall(click,kind,name,valid)
+        local ok,sent,detail=pcall(click,kind,name,valid,beforeClick)
         if restore and session.active and main.Parent then main.Visible=true end
         busy=false
         if not ok then detail=tostring(sent):sub(1,140);sent=false end
@@ -3616,6 +3648,7 @@ do
                 for _,model in ipairs(field_balloons:GetChildren()) do
                     if own_balloon(model) then
                         local body=model:FindFirstChild("BalloonBody") or model:FindFirstChild("BalloonRoot")
+                        if not body or not body:IsA("BasePart") then body=model:FindFirstChildWhichIsA("BasePart",true) end
                         consider(body,"Balloon")
                     end
                 end
@@ -4076,9 +4109,20 @@ do
             local before=gadgets()
             local at=root.Position
             attempted+=1
-            local sent,why=session.clickAction("item","Sprinkler Builder",function()
-                return settings.sprinklers and active(id,character,humanoid,root) and (root.Position-at).Magnitude<3
-                    and humanoid.FloorMaterial~=Enum.Material.Air
+            local function ready()
+                return settings.sprinklers and active(id,character,humanoid,root) and horizontal(root.Position,at)<3
+                    and inside_farm(cf,size,Vector3.new(root.Position.X,at.Y,root.Position.Z),1)
+            end
+            local sent,why=session.clickAction("sprinkler","Sprinkler Builder",ready,function()
+                if not ready() or humanoid.FloorMaterial==Enum.Material.Air then return false end
+                local untilTime=os.clock()+.55
+                repeat
+                    humanoid.Jump=true
+                    RunService.Heartbeat:Wait()
+                    if not ready() then return false end
+                    if root.Position.Y>at.Y+.45 then return true end
+                until os.clock()>=untilTime
+                return false
             end)
             if not sent then state.sprinkler_status=why;break end
             local deadline=os.clock()+3.5
@@ -4225,7 +4269,6 @@ do
         dustbunny={"farm_fuzz","Fuzz bomb",118},pollenmark={"farm_marks","Pollen mark",74},
         honeymark={"farm_marks","Honey mark",74},mark={"farm_marks","Mark",74},
         shower={"farm_showers","Shower",165},showermark={"farm_showers","Shower",165},
-        coconut={"farm_coconuts","Coconut",166},coconutwarning={"farm_coconuts","Coconut",166}
     }
     local function part(obj)
         if obj:IsA("BasePart") or obj:IsA("Attachment") then return obj end
@@ -4247,6 +4290,53 @@ do
         end
         if dupe and (obj.Name=="☺" or normalize_name(obj.Name)=="smiley") then asset="5877939956" end
         return asset and token_catalog[asset]
+    end
+    -- Falling objects are caught on the flower floor. Prefer a landing disk over
+    -- a moving mesh, and never classify a red hazard disk by size alone.
+    function farm_region.catch(cf,size,root,params,height,y,ignored,current)
+        if not (settings.combo_coconuts or settings.farm_coconuts) then return end
+        local best,bestCost
+        local function inspect(obj)
+            if ignored[obj] and ignored[obj]>os.clock() then return end
+            local name=normalize_name(obj.Name)
+            local disk=name=="warningdisk" or name=="warningdisc" or name=="coconutwarning"
+                or name=="coconutdisk" or name=="combococonutdisk"
+            if name=="coconuts" or (not disk and not name:find("coconut",1,true)) then return end
+            local body=part(obj)
+            if not body or not body:IsA("BasePart") then return end
+            local pos=body.Position
+            if pos.Y<y-3 or pos.Y>y+150 then return end
+            local tag=normalize_name(tostring(obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source") or ""))
+            local combo=name:find("combo",1,true) or tag:find("combo",1,true) or obj:GetAttribute("Combo")==true
+            local coconut=name:find("coconut",1,true) or tag:find("coconut",1,true)
+            if disk then
+                local c=body.Color
+                if body.Transparency>=1 or (c.R>c.G+.2 and c.R>c.B+.2) then return end
+                if not coconut and tag~="" then return end
+                if c.B>c.R+.24 and c.B>=c.G-.02 then combo=true end
+                if not combo and not coconut and not (c.G>c.R+.17 and c.G>c.B+.12) then return end
+            elseif not coconut or (pos.Y<y+3 and not combo) then return end
+            if combo and not settings.combo_coconuts or not combo and not settings.farm_coconuts then return end
+            local ground=Vector3.new(pos.X,y+height,pos.Z)
+            if not inside_farm(cf,size,ground,1) then return end
+            local cost=(ground-root.Position).Magnitude+(combo and 0 or 1000)+(disk and 0 or 20)-(current==obj and 6 or 0)
+            if bestCost and cost>=bestCost then return end
+            local point=farm_floor(cf,size,ground,params,height,y)
+            if point and clear_farm_walk(root,point,params) then
+                bestCost=cost
+                best={obj=obj,point=point,combo=not not combo,title=combo and "Combo coconut" or "Falling coconut"}
+            end
+        end
+        local particles=workspace:FindFirstChild("Particles")
+        if particles then
+            for _,obj in ipairs(particles:GetChildren()) do
+                inspect(obj)
+                if obj.Name=="Coconuts" or obj.Name=="WarningDisks" then
+                    for _,child in ipairs(obj:GetChildren()) do inspect(child) end
+                end
+            end
+        end
+        return best
     end
     function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
         local now=os.clock()
@@ -4280,7 +4370,7 @@ do
             elseif entry[6] and not bee_gift_source(obj) then return end
             local weight=settings.token_priorities and token_priority[id] or 100
             if weight<=0 then return end
-            if settings.token_priorities and entry.priority then weight=math.max(weight,215) end
+            if settings.token_priorities and entry.priority then weight=200+weight end
             if settings.auto_pop and not popping and boosts[id] then weight=math.max(weight,190) end
             local title=entry[2]
             if dupe then
@@ -4902,12 +4992,22 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local target_progress_at=os.clock()
     local target_best=math.huge
     local last_move_refresh=0
+    local catching,catchUntil,catchGoal
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
         local now=os.clock()
         if settings.field~=field_name then return "failed","Field changed" end
-        if not inside_farm(cf,size,root.Position,0) then return "reenter","Left "..(region_state.label or "field").." boundary" end
+        if catching and now>=catchUntil then ignored[catching]=now+5 end
+        local catch=farm_region.catch(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
         local pollen,capacity,honey=backpack_stats()
-        if pollen and capacity and pollen>=capacity then return "full","Backpack full" end
+        if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
+        if not catch and not inside_farm(cf,size,root.Position,0) then
+            if catching and inside_farm(full_cf,full_size,root.Position,0) then return "caught","Returning to anchor" end
+            return "reenter","Left "..(region_state.label or "field").." boundary"
+        end
+        if not catch and catching then
+            catching,catchGoal=nil,nil
+            next_token_scan=0
+        end
 
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
         -- Unknown capacity disables only the conversion decision, not digging.
@@ -4923,7 +5023,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if P.farm_id~=id then P.farm_id=id;P.farm_seconds=0 end
         if not main.Visible then P.farm_seconds=(P.farm_seconds or 0)+math.clamp(now-planter_tick,0,.5) end
         planter_tick=now
-        if settings.planters and now>=P.next_check then
+        if not catch and settings.planters and now>=P.next_check then
             if P.farm_seconds<10 or main.Visible then
                 P.status="Waiting for 10s of farming"
                 P.next_check=now+2
@@ -4941,12 +5041,13 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
 
         if main.Visible then release_collector() end
-        if not facing_failed and not target_point and humanoid.MoveDirection.Magnitude<.1 then
-            local ok=pcall(facing.update,humanoid,root,cf,size)
-            if not ok then facing.release();facing_failed=true end
-        else
-            if facing.gyro then facing.release() end
-        end
+        if not facing_failed and (settings.face_bubbles or settings.face_balloons) then
+            local ok,err=pcall(facing.update,humanoid,root,full_cf,full_size)
+            if not ok then
+                facing.release();facing_failed=true
+                session.diagnostics.record("farm","facing_error",{reason=tostring(err)})
+            end
+        elseif facing.gyro then facing.release() end
         if now>=next_swing then
             if not main.Visible and pollen~=nil and now-last_gain>=9 and now-last_switch>=9 then
                 release_collector()
@@ -4983,6 +5084,23 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             end
         end
 
+        if catch then
+            -- Keep digging, but preempt tokens, Smiley holds and roaming until impact.
+            if catching~=catch.obj then
+                catching,catchUntil,catchGoal=catch.obj,now+6,nil
+                target_point,focus,holdUntil=nil,nil,nil
+                session.diagnostics.record("farm","coconut_target",{combo=catch.combo,marker=catch.obj.Name,point=session.diagnostics.vec(catch.point)})
+            end
+            if not catchGoal or (catchGoal-catch.point).Magnitude>1 or now-last_move_refresh>.5 then
+                catchGoal=catch.point
+                humanoid:MoveTo(catchGoal)
+                last_move_refresh=now
+            end
+            farm_status="Catching "..catch.title.." | "..field_name
+            token_status=catch.title
+            task.wait(.05)
+            continue
+        end
         if focus and (not focus.obj.Parent or not focus.body.Parent or not settings[focus.key]) then
             target_point,focus,holdUntil=nil,nil,nil
             next_token_scan=0
@@ -5038,7 +5156,6 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 session.diagnostics.record("farm","move_target",{kind=pick.key,name=pick.title,target=session.diagnostics.vec(pick.point),priority=pick.weight})
                 target_deadline=now+5
                 target_best=(root.Position-pick.point).Magnitude;target_progress_at=now;last_move_refresh=now
-                if facing.gyro then facing.release() end
                 humanoid:MoveTo(pick.point)
             elseif not focus then token_status="Scanning field" end
         end
@@ -5051,7 +5168,6 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                     session.diagnostics.record("farm","move_target",{kind="pattern",target=session.diagnostics.vec(p)})
                     target_deadline=now+math.clamp((root.Position-p).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,7)
                     target_best=(root.Position-p).Magnitude;target_progress_at=now;last_move_refresh=now
-                    if facing.gyro then facing.release() end
                     humanoid:MoveTo(p)
                     break
                 end
@@ -5063,7 +5179,6 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                     session.diagnostics.record("farm","move_target",{kind="local",target=session.diagnostics.vec(point)})
                     target_deadline=now+5
                     target_best=(root.Position-point).Magnitude;target_progress_at=now;last_move_refresh=now
-                    if facing.gyro then facing.release() end
                     humanoid:MoveTo(point)
                 else
                     session.diagnostics.record("farm","no_roam_target",{position=session.diagnostics.vec(root.Position),pattern_points=#pattern})
@@ -5149,7 +5264,7 @@ local function start_farming()
                     if not farm_active(id) then return end
                     release_collector()
                     humanoid:MoveTo(root.Position)
-                    if result=="full" then recovery=0
+                    if result=="full" or result=="caught" then recovery=0
                     elseif result=="planter" then
                         local P=planter_service
                         P.running=id
@@ -6611,7 +6726,8 @@ do
     toggle(panel,"Farm fuzz bombs","farm_fuzz")
     toggle(panel,"Farm marks","farm_marks")
     toggle(panel,"Farm showers","farm_showers")
-    toggle(panel,"Farm coconuts","farm_coconuts")
+    toggle(panel,"Catch falling coconuts","farm_coconuts")
+    toggle(panel,"Catch combo coconuts first","combo_coconuts")
     toggle(panel,"Ignore honey tokens","ignore_honey")
     toggle(panel,"Farm duped tokens","farm_dupes")
     local row,text=card(panel,"",46)
@@ -6637,7 +6753,7 @@ do
         if on then settings.anchor=false;config_store.changed(true) end
         changed()
     end)
-    local function picker(title,labels,read,write,multi)
+    local function picker(title,labels,read,write,multi,weighted)
         local headerButton=action(panel,"")
         local rows={}
         local open=false
@@ -6650,6 +6766,10 @@ do
                 button.BackgroundColor3=selected and colors.accent or colors.card
                 button.TextColor3=selected and colors.background or colors.text
                 button.Visible=open
+                if weighted then
+                    local value=button:FindFirstChild("Weight")
+                    if value and not value:IsFocused() then value.Text=tostring(token_priority[weighted[index][1]]) end
+                end
             end
             local summary=multi and (count.." / "..#labels) or farm_region.positions[settings.field_position]
             headerButton.Text=title.."  ·  "..summary.."  "..(open and "−" or "+")
@@ -6657,6 +6777,25 @@ do
         for i,titleText in ipairs(labels) do
             local button=action(panel,titleText)
             rows[i]=button
+            if weighted then
+                button.TextXAlignment=Enum.TextXAlignment.Left
+                make("UIPadding",button,{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,72)})
+                local id=weighted[i][1]
+                local value=make("TextBox",button,{Name="Weight",Size=UDim2.fromOffset(54,30),
+                    Position=UDim2.new(1,9,.5,-15),BackgroundColor3=colors.sidebar,TextColor3=colors.text,
+                    Font=Enum.Font.GothamMedium,TextSize=13,Text=tostring(token_priority[id]),ClearTextOnFocus=true})
+                rounded(value,6)
+                value.FocusLost:Connect(function()
+                    local n=tonumber(value.Text)
+                    if n and n==n and math.abs(n)<math.huge then
+                        token_priority[id]=math.clamp(math.floor(n+.5),1,200)
+                        write(i,true)
+                        config_store.changed(true)
+                    end
+                    value.Text=tostring(token_priority[id])
+                    refresh()
+                end)
+            end
             button.Activated:Connect(function()
                 write(i,not read(i))
                 if not multi then open=false end
@@ -6665,6 +6804,7 @@ do
             end)
         end
         headerButton.Activated:Connect(function() open=not open;refresh() end)
+        if weighted then farming:GetPropertyChangedSignal("Visible"):Connect(function() if farming.Visible then refresh() end end) end
         refresh()
     end
     picker("Field position",farm_region.positions,function(i)return settings.field_position==i end,function(i)
@@ -6678,14 +6818,14 @@ do
             table.insert(labels,entry[1]=="5877939956" and "Smiley / Glitch" or entry[2])
         end
     end
-    picker("Priority tokens",labels,function(i)return entries[i].priority end,function(i,on)
+    picker("Priority tokens (1–200)",labels,function(i)return entries[i].priority end,function(i,on)
         entries[i].priority=on
         if on then settings.token_priorities=true;settings.tokens=true;token_enabled[entries[i][1]]=true end
-    end,true)
+    end,true,entries)
     picker("Allowed duped tokens",labels,function(i)return entries[i].dupe end,function(i,on)
         entries[i].dupe=on
     end,true)
-    note("Search controls individual token weights and exclusions. Near position replaces quadrant anchoring.")
+    note("Edit weights here or in Search. Higher numbers win. Near position replaces quadrant anchoring.")
     toggle(farming,"Anchor to one quadrant","anchor",function(on)
         if on then settings.near_position=false;config_store.changed(true) end
         changed()
@@ -6704,7 +6844,7 @@ do
         config_store.changed(true)
         changed()
     end)
-    toggle(farming,"Auto Sprinklers","sprinklers",changed)
+    toggle(farming,"Auto Sprinklers (slot 1)","sprinklers",changed)
     local types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local type_index=table.find(types,settings.sprinkler_type) or 1
     local selector=make("TextButton",farming,{
