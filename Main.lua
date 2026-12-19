@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="sticker-link-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="anti-lag-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -149,6 +149,17 @@ local field_names={
 }
 local field_index=1
 local settings={farming=false,dig_test=false,field=field_names[field_index],farm_stickers=true,buff_priority=true,auto_pop=true,farm_bubbles=true,under_balloons=true,under_clouds=true,farm_dupes=true,ignore_honey=true,near_position=false,field_position=1,smiley_wait=4,farm_marks=false,farm_fuzz=false,farm_showers=true,combo_coconuts=true,drop_routes=true,ledge_jumps=true,cannon_routes=true,convert=true,tokens=true,token_priorities=true,anchor=true,sprinklers=true,quadrant=0,sprinkler_type="Auto",face_bubbles=true,face_balloons=true,planters=false,planter_travel=false,quests=false}
+session.visualOptions={
+    {"Hide tokens","hide_tokens",true},{"Hide particles","hide_particles",true},
+    {"Hide precise targets","hide_precise",true},{"Hide duped tokens","hide_dupes",false},
+    {"Hide marks","hide_marks",true},{"Hide bees","hide_bees",true},
+    {"Hide flowers","hide_flowers",true},{"Hide balloons","hide_balloons",true},
+    {"Hide textures","hide_textures",true},{"Hide decorations","hide_decor",true},
+    {"Disable 3D rendering (session only)","disable_3d",false},
+    {"Hide other players","hide_players",false},{"Hide BSS UI","hide_bss",false}
+}
+settings.anti_lag=true
+for _,option in ipairs(session.visualOptions) do settings[option[2]]=option[3] end
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
 -- Planter automation and cross-field travel require explicit opt-in each session.
@@ -158,7 +169,10 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"anti_lag","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    for _,option in ipairs(session.visualOptions) do
+        if option[2]~="disable_3d" then table.insert(allowed,option[2]) end
+    end
     local sprinkler_types={"Auto","Basic Sprinkler","Silver Soakers","Golden Gushers","Diamond Drenchers","The Supreme Saturator"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
@@ -647,7 +661,9 @@ do
         busy=true
         local restore=main.Visible
         if restore then main.Visible=false end
+        if session.gameUI then session.gameUI(1) end
         local ok,sent,detail=pcall(click,kind,name,valid,beforeClick)
+        if session.gameUI then session.gameUI(-1) end
         if restore and session.active and main.Parent then main.Visible=true end
         busy=false
         if not ok then detail=tostring(sent):sub(1,140);sent=false end
@@ -1900,7 +1916,9 @@ local function use_red_cannon(humanoid,root,field_cf,current)
     navigation_status="Checking Red Cannon activation"
     while active() and not airborne() and os.clock()<deadline do
         if os.clock()>=scanAt then
+            if session.gameUI then session.gameUI(1) end
             local ok,tapped,reason=pcall(tap_visible_button)
+            if session.gameUI then session.gameUI(-1) end
             detail=ok and reason or "touch unavailable"
             if not ok or tapped then
                 scanAt=math.huge
@@ -4357,7 +4375,7 @@ do
         local levels={}
         if not settings.buff_priority then return levels end
         local screen=pg:FindFirstChild("ScreenGui")
-        if not screen or not screen.Enabled then return levels end
+        if not screen or (not screen.Enabled and not (settings.anti_lag and settings.hide_bss)) then return levels end
         for _,grid in ipairs(screen:GetChildren()) do
             if grid.Name~="TileGrid" or not grid:IsA("GuiObject") or not grid.Visible then continue end
             for _,tile in ipairs(grid:GetChildren()) do
@@ -5483,6 +5501,7 @@ local function stop_aries()
     session.diagnostics.record("session","shutdown",{})
     -- Flush before stop_aries resets the live boolean settings.
     config_store.close()
+    if session.restoreVisuals then session.restoreVisuals() end
     session.active=false
     if shared_env.AriesSession==session then shared_env.AriesSession=nil end
 
@@ -6317,6 +6336,162 @@ do
             task.wait(.5)
         end
     end)
+end
+-- Anti Lag changes client visuals only. Keep the original instances, collision
+-- geometry and token identifiers available to the farm and route workers.
+do
+    local originals=setmetatable({},{__mode="k"})
+    local connections={}
+    local queue,head={},1
+    local running,renderOff,closed=false,false,false
+    local uiUsers=0
+    local groups={
+        collectibles="hide_tokens",dupedtokens="hide_dupes",stickercollectibles="hide_tokens",
+        stickertokens="hide_tokens",particles="hide_particles",precisetargets="hide_precise",
+        precisetarget="hide_precise",targetpractice="hide_precise",crosshair="hide_precise",
+        marks="hide_marks",pollenmark="hide_marks",honeymark="hide_marks",mark="hide_marks",
+        bees="hide_bees",flowers="hide_flowers",balloons="hide_balloons",fieldballoons="hide_balloons",
+        decorations="hide_decor",decoration="hide_decor",decor="hide_decor",mapdecorations="hide_decor"
+    }
+    local function restore(obj)
+        local old=originals[obj]
+        if not old then return end
+        originals[obj]=nil
+        if obj[old.key]==old.applied then obj[old.key]=old.value end
+    end
+    local function set(obj,key,value)
+        local old=originals[obj]
+        if old and old.key~=key then restore(obj);old=nil end
+        if obj[key]==value then return end
+        originals[obj]={key=key,value=obj[key],applied=value}
+        obj[key]=value
+    end
+    local function syncUI()
+        local screen=pg:FindFirstChild("ScreenGui")
+        if not screen or not screen:IsA("ScreenGui") or screen==gui then return end
+        if running and settings.hide_bss and uiUsers==0 then set(screen,"Enabled",false)
+        else restore(screen) end
+    end
+    function session.gameUI(delta)
+        uiUsers=math.max(0,uiUsers+delta)
+        syncUI()
+    end
+    local function group(obj)
+        local node=obj
+        while node and node~=workspace do
+            if node==player.Character then return "self" end
+            if node:IsA("Model") and Players:GetPlayerFromCharacter(node) then return "hide_players" end
+            local key=groups[normalize_name(node.Name)]
+            if key then
+                if key=="hide_tokens" and (obj:GetAttribute("Duped")==true or obj.Name=="DupedToken") then return "hide_dupes" end
+                return key
+            end
+            if node.Name=="DupedToken" or node:GetAttribute("Duped")==true then return "hide_dupes" end
+            node=node.Parent
+        end
+    end
+    local function apply(obj)
+        if not obj:IsDescendantOf(workspace) then restore(obj);return end
+        local part=obj:IsA("BasePart")
+        local texture=obj:IsA("Decal")
+        local fx=obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam")
+            or obj:IsA("Sparkles") or obj:IsA("Smoke") or obj:IsA("Fire")
+        local overlay=obj:IsA("BillboardGui") or obj:IsA("SurfaceGui")
+        if not (part or texture or fx or overlay) then return end
+        local key=group(obj)
+        local hide=key and settings[key]
+        if not key then hide=(texture and settings.hide_textures) or (fx and settings.hide_particles) end
+        if not hide then restore(obj);return end
+        if part or texture then
+            set(obj,"LocalTransparencyModifier",1)
+        else
+            set(obj,"Enabled",false)
+        end
+    end
+    local function enqueue(obj)
+        if running then queue[#queue+1]=obj end
+    end
+    local function drain()
+        if head>#queue then return end
+        local deadline=os.clock()+.0015
+        local stop=math.min(#queue,head+249)
+        while head<=stop do
+            local obj=queue[head]
+            queue[head]=false
+            head+=1
+            pcall(apply,obj)
+            if head%16==0 and os.clock()>deadline then break end
+        end
+        if head>#queue then queue={};head=1 end
+    end
+    local function disconnect()
+        for _,c in ipairs(connections) do c:Disconnect() end
+        connections={}
+        queue={};head=1
+    end
+    local function stop()
+        running=false
+        disconnect()
+        for obj in pairs(originals) do pcall(restore,obj) end
+        if renderOff then
+            if pcall(function() RunService:Set3dRenderingEnabled(true) end) then renderOff=false end
+        end
+    end
+    function session.restoreVisuals()
+        closed=true
+        stop()
+    end
+    gui.Destroying:Connect(session.restoreVisuals)
+    local header=make("TextButton",config,{Text="Anti Lag  −",Size=UDim2.new(1,-6,0,42),
+        Font=Enum.Font.GothamMedium,TextSize=14,BackgroundColor3=colors.accent,TextColor3=colors.background})
+    rounded(header,9)
+    local panel=make("Frame",config,{Size=UDim2.new(1,0,0,0),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=1})
+    panel:SetAttribute("AriesPage",true)
+    make("UIListLayout",panel,{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder})
+    header.Activated:Connect(function()
+        panel.Visible=not panel.Visible
+        header.Text=panel.Visible and "Anti Lag  −" or "Anti Lag  +"
+    end)
+    local status
+    local function update(skipWorld)
+        if closed then return end
+        if not settings.anti_lag then
+            stop()
+            status.Text="Off · Visuals restored"
+            return
+        end
+        if not running then
+            running=true
+            table.insert(connections,workspace.DescendantAdded:Connect(enqueue))
+            table.insert(connections,workspace.DescendantRemoving:Connect(function(obj)
+                if originals[obj] then pcall(restore,obj) end
+            end))
+            table.insert(connections,pg.ChildAdded:Connect(function(child)
+                if child.Name=="ScreenGui" then syncUI() end
+            end))
+            table.insert(connections,RunService.Heartbeat:Connect(drain))
+        end
+        syncUI()
+        status.Text="Active · Visual changes are local and reversible."
+        if renderOff~=settings.disable_3d then
+            if pcall(function() RunService:Set3dRenderingEnabled(not settings.disable_3d) end) then
+                renderOff=settings.disable_3d
+            else
+                settings.disable_3d=renderOff
+                status.Text="3D rendering control unavailable on this client."
+            end
+        end
+        if not skipWorld then queue=workspace:GetDescendants();head=1 end
+    end
+    toggle(panel,"Anti Lag","anti_lag",function() update() end)
+    local _,info=card(panel,"",44)
+    status=info
+    status.TextSize=11
+    for _,option in ipairs(session.visualOptions) do
+        local key=option[2]
+        toggle(panel,option[1],key,function() update(key=="hide_bss" or key=="disable_3d") end)
+    end
+    update()
 end
 toggle(config,"Digging test","dig_test",function(enabled)
     if enabled then start_dig_test() else stop_dig_test() end
