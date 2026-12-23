@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="pop-balloon-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="supplies-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -161,6 +161,25 @@ session.visualOptions={
 settings.anti_lag=true
 settings.show_fps=true
 settings.smart_movement=true
+session.supplies={
+    items={
+        {"super","Super Smoothie",1200},{"extract","Blue Extract",600},{"oil","Oil",600},{"enzymes","Enzymes",600},
+        {"glue","Glue",600},{"drink","Tropical Drink",600},{"potion","Purple Potion",900},
+        {"glitter","Glitter",900}
+    },
+    dice={"Off","Field Dice","Smooth Dice","Loaded Dice"},
+    status="Off",fieldStatus="Off",blocked={},untilTime={},nextCheck=0,rolls=0
+}
+settings.auto_supplies=false
+settings.auto_boost=false
+settings.use_booster=false
+settings.dice_type=1
+settings.dice_limit=3
+settings.keep_dice=5
+for _,item in ipairs(session.supplies.items) do
+    settings["use_"..item[1]]=false
+    settings["keep_"..item[1]]=5
+end
 settings.smart_balloon=true
 settings.defer_pop=true
 settings.pop_micro=false
@@ -178,7 +197,12 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_supplies","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local limits={dice_type=4,dice_limit=20,keep_dice=1000}
+    for _,item in ipairs(session.supplies.items) do
+        table.insert(allowed,"use_"..item[1])
+        limits["keep_"..item[1]]=1000
+    end
     for _,option in ipairs(session.visualOptions) do
         if option[2]~="disable_3d" then table.insert(allowed,option[2]) end
     end
@@ -225,6 +249,11 @@ do
             local n=saved[key]
             if type(n)=="number" and n%1==0 and n>=(key=="field_position" and 1 or 0) and n<=limit then settings[key]=n end
         end
+        for key,max in pairs(limits) do
+            local n=saved[key]
+            local min=(key=="dice_type" or key=="dice_limit") and 1 or 0
+            if type(n)=="number" and n%1==0 and n>=min and n<=max then settings[key]=n end
+        end
         if type(saved.quadrant)=="number" and saved.quadrant>=0 and saved.quadrant<=4 and saved.quadrant%1==0 then
             settings.quadrant=saved.quadrant
         end
@@ -232,6 +261,7 @@ do
     end
     function C.settings_snapshot()
         local out={micro_reserve=settings.micro_reserve,balloon_size=settings.balloon_size,balloon_minutes=settings.balloon_minutes,blessing_seconds=settings.blessing_seconds,field=settings.field,field_position=settings.field_position,smiley_wait=settings.smiley_wait,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
+        for key in pairs(limits) do out[key]=settings[key] end
         for _,key in ipairs(allowed) do out[key]=settings[key] end
         return out
     end
@@ -490,6 +520,9 @@ do
             and button.AbsoluteSize.Y>=8 and visible(button)
     end
     local function actionText(kind,key,text)
+        if kind=="booster" then
+            return text==key or text=="use"..key or text=="usethe"..key or text=="activate"..key
+        end
         if kind=="claim" then return text=="claimhive" or text=="claimthishive" or text=="claimahive" end
         if kind=="convert" then return text=="makehoney" or text=="startmakinghoney" end
         if kind=="harvest" then
@@ -599,6 +632,8 @@ do
         end
     end
     local function click(kind,name,valid,beforeClick)
+        local single=kind=="supply"
+        if single then kind="item" end
         local key=normalize_name(name)
         local deadline=os.clock()+(kind=="sprinkler" and .5 or 2)
         local button,why,x,y,slots,requested
@@ -658,7 +693,7 @@ do
             return received,received and (mouse and "Mouse click" or "Touch click") or "Input missed "..name
         end
         local ok,sent,detail=pcall(send,false)
-        if not received and (not ok or (not sent and detail~="Cancelled")) then
+        if not received and (not ok or (not sent and detail~="Cancelled")) and not single then
             ok,sent,detail=pcall(send,true)
         end
         connection:Disconnect()
@@ -5355,6 +5390,165 @@ do
     end
 end
 
+-- Supply decisions run on the farming worker. Only optional booster travel exits gathering.
+do
+    local S=session.supplies
+    local blue={blueflowerfield=true,bamboofield=true,pinetreeforest=true,stumpfield=true}
+    local mixed={sunflowerfield=true,dandelionfield=true,spiderfield=true,cloverfield=true,
+        pineapplepatch=true,pumpkinpatch=true,cactusfield=true,mountaintopfield=true}
+    function S.booster(field)
+        local key=normalize_name(field)
+        return blue[key] and "Blue Field Booster" or mixed[key] and "Field Booster" or nil
+    end
+    local function count(eggs,name)
+        for key,n in pairs(eggs) do
+            if type(key)=="string" and normalize_name(key)==normalize_name(name) and type(n)=="number" then return n end
+        end
+        return 0
+    end
+    local function inventory()
+        local cache=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
+        if not cache or not cache:IsA("ModuleScript") then return end
+        local ok,data=pcall(function() return require(cache):Get() end)
+        if ok and type(data)=="table" and type(data.Eggs)=="table" then return data.Eggs end
+    end
+    local function buffs(field)
+        local screen=pg:FindFirstChild("ScreenGui")
+        if not screen then return end
+        local out,found={},false
+        local target=normalize_name(field)
+        local function read(text)
+            if type(text)~="string" then return end
+            local key=normalize_name(text)
+            if key==target.."boost" or key=="fieldboost"..target or key==target.."fieldboost"
+                or key==target or key=="boost"..target then out.field=true end
+            for _,item in ipairs(S.items) do
+                if key==normalize_name(item[2]) then out[item[1]]=true end
+            end
+        end
+        for _,grid in ipairs(screen:GetChildren()) do
+            if grid.Name~="TileGrid" or not grid:IsA("GuiObject") or not grid.Visible then continue end
+            found=true
+            for _,tile in ipairs(grid:GetChildren()) do
+                if not tile:IsA("GuiObject") or not tile.Visible then continue end
+                read(tile.Name)
+                read(tile:GetAttribute("BuffName"))
+                read(tile:GetAttribute("BuffType"))
+                read(tile:GetAttribute("DisplayName"))
+                read(tile:GetAttribute("Field"))
+                local title=tile:FindFirstChild("Title")
+                if title and title:IsA("TextLabel") then read(title.Text) end
+            end
+        end
+        return found and out or nil
+    end
+    function S.choose(now,field,live,eggs,active)
+        local function ready(key,name)
+            return now>=(S.blocked[name] or 0) and now>=(S.untilTime[name] or 0)
+                and count(eggs,name)>settings["keep_"..key]
+        end
+        if settings.auto_boost then
+            if live.field or now<(S.untilTime[field] or 0) then S.fieldStatus=field.." boosted"
+            elseif active then S.fieldStatus="Waiting for Pop Star"
+            elseif S.boostWait==math.huge then S.fieldStatus="Unconfirmed boost | Paused until next run"
+            elseif now<(S.boostWait or 0) then S.fieldStatus="Waiting for boost result"
+            else
+                local toy=settings.use_booster and S.booster(field)
+                if toy and now>=(S.blocked[toy] or 0) then return "booster",toy end
+                local dice=S.dice[settings.dice_type]
+                if dice~="Off" and S.rolls<settings.dice_limit and ready("dice",dice) then
+                    return "dice",dice,0
+                end
+                if settings.use_glitter and ready("glitter","Glitter") then return "glitter","Glitter",900 end
+                S.fieldStatus="No eligible boost | Dice "..S.rolls.."/"..settings.dice_limit
+            end
+        else S.fieldStatus="Off" end
+        if not settings.auto_supplies then S.status="Off";return end
+        if live.super or now<(S.untilTime["Super Smoothie"] or 0) then S.status="Super Smoothie active";return end
+        for _,item in ipairs(S.items) do
+            local key,name,seconds=table.unpack(item)
+            if key~="glitter" and settings["use_"..key] and not live[key] and ready(key,name) then
+                return key,name,seconds
+            end
+        end
+        S.status="Monitoring buffs and reserves"
+    end
+    function S.check(id,field,valid)
+        local now=os.clock()
+        S.nextCheck=now+4
+        local live=buffs(field)
+        if not live then S.status="Waiting for buff grid";S.fieldStatus=S.status;return end
+        local eggs=inventory()
+        local key,name,seconds=S.choose(now,field,live,eggs or {},farm_region.activePop)
+        if not eggs then S.status="Inventory unavailable" end
+        if not key or not valid() then return end
+        if key=="booster" then return name end
+        local before=count(eggs,name)
+        local function allowed()
+            local current=buffs(field)
+            if not current or current[key] or ((key=="dice" or key=="glitter") and current.field) then return false end
+            if not valid() or count(eggs,name)<=settings["keep_"..key] then return false end
+            if key=="dice" then return settings.auto_boost and S.dice[settings.dice_type]==name and S.rolls<settings.dice_limit end
+            if key=="glitter" then return settings.auto_boost and settings.use_glitter end
+            return settings.auto_supplies and settings["use_"..key]
+        end
+        if not allowed() then return end
+        release_collector()
+        S.blocked[name]=now+60
+        local sent,detail=session.clickAction("supply",name,allowed)
+        if key=="dice" and (sent or tostring(detail):find("Input missed",1,true)) then S.rolls+=1 end
+        S.pending={key=key,name=name,before=before,seconds=seconds,field=field,time=os.clock(),sent=sent,detail=detail}
+        S.status="Checking "..name
+        S.nextCheck=os.clock()+2
+    end
+    function S.verify()
+        local p=S.pending
+        local now=os.clock()
+        S.nextCheck=now+2
+        local eggs=inventory()
+        local live=buffs(p.field) or {}
+        local boosted=live.field and (p.key=="dice" or p.key=="glitter")
+        local used=live[p.key] or boosted or (eggs and count(eggs,p.name)<p.before)
+        if not used and now-p.time<6 then return end
+        S.pending=nil
+        if used then
+            if p.key=="dice" and not p.sent and not tostring(p.detail):find("Input missed",1,true) then S.rolls+=1 end
+            S.untilTime[p.name]=now+p.seconds
+            S.blocked[p.name]=now+10
+            if p.key=="glitter" then S.untilTime[p.field]=now+900 end
+        else
+            S.blocked[p.name]=math.huge
+        end
+        if p.key=="dice" or p.key=="glitter" then
+            S.boostWait=used and now+10 or math.huge
+        end
+        S.last=p.name..(used and " confirmed" or " unconfirmed | "..tostring(p.detail):sub(1,45))
+        session.diagnostics.record("farm","supply_result",{name=p.name,confirmed=not not used,field=p.field,boosted=not not boosted,detail=p.detail})
+    end
+    function S.travel(id,name,field,root)
+        S.blocked[name]=os.clock()+300
+        local toys=workspace:FindFirstChild("Toys")
+        local toy=toys and toys:FindFirstChild(name)
+        local pad=toy and toy:FindFirstChild("Platform",true)
+        if not pad or not pad:IsA("BasePart") then S.fieldStatus=name.." pad unavailable";return end
+        local function active()
+            local live=buffs(field)
+            return live and not live.field and farm_active(id) and settings.auto_boost and settings.use_booster and settings.field==field
+                and pad.Parent and root.Parent and (root.Position-pad.Position).Magnitude<8
+        end
+        farm_status="Walking to "..name
+        local reached=wait_farm_navigation(id,navigate(pad,name),90)
+        if not reached or not active() then S.fieldStatus=name.." unavailable";return end
+        local sent,detail=session.clickAction("booster",name,active)
+        if sent then
+            S.blocked[name]=os.clock()+3600
+            S.boostWait=os.clock()+12
+        end
+        S.nextCheck=os.clock()+5
+        S.last=name.." | "..tostring(detail)
+    end
+end
+
 function config_store.snapshot()
     local tokens={}
     for _,entry in ipairs(token_entries) do
@@ -5464,6 +5658,24 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             next_token_scan=0
         end
 
+        local supplies=session.supplies
+        if supplies and not catch and not main.Visible and now>=supplies.nextCheck
+            and (supplies.pending or settings.auto_supplies or settings.auto_boost) then
+            local function valid()
+                local fill,limit=backpack_stats()
+                return fill and limit and fill<limit and farm_active(id) and settings.field==field_name and player.Character==character
+                    and root.Parent and humanoid.Health>0 and not main.Visible
+                    and inside_farm(full_cf,full_size,root.Position,0)
+                    and not farm_region.catch(full_cf,full_size,root,params,root_height,ground_y,ignored,nil)
+            end
+            if supplies.pending then supplies.verify()
+            elseif pollen and capacity and pollen<capacity then
+                local toy=supplies.check(id,field_name,valid)
+                if toy then return "booster",toy end
+            end
+            if not farm_active(id) then return "failed","Stopped" end
+            if supplies.pending then task.wait(.05);continue end
+        end
         local stats_pending=settings.convert and (pollen==nil or capacity==nil)
         -- Unknown capacity disables only the conversion decision, not digging.
         if (pollen and last_pollen and pollen~=last_pollen) or (honey and last_honey and honey>last_honey) then
@@ -5687,6 +5899,12 @@ local function start_farming()
     local region_state={}
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
     session.metrics.reset()
+    for name,t in pairs(session.supplies.blocked) do
+        if t==math.huge then session.supplies.blocked[name]=nil end
+    end
+    if session.supplies.boostWait==math.huge then session.supplies.boostWait=nil end
+    session.supplies.rolls=0
+    session.supplies.nextCheck=os.clock()+5
     farm_region.phase,farm_region.recoverUntil,farm_region.buffAt=nil,nil,nil
     farm_region.lastTrip,farm_region.nextBalloon=os.clock(),0
     farm_region.amountNow,farm_region.balloonStatus,farm_region.blessing=nil,nil,nil
@@ -5746,6 +5964,9 @@ local function start_farming()
                     humanoid:MoveTo(root.Position)
                     if result=="balloon" then balloonTrip=detail
                     elseif result=="full" or result=="return_anchor" then recovery=0
+                    elseif result=="booster" then
+                        session.supplies.travel(id,detail,field_name,root)
+                        recovery=0
                     elseif result=="planter" then
                         local P=planter_service
                         P.running=id
@@ -6771,7 +6992,7 @@ do
             field=settings.field,options=options,menu_visible=main.Visible,
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
-            farm={phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
+            farm={supplies=session.supplies.status,field_boost=session.supplies.fieldStatus,last_item=session.supplies.last,dice_rolls=session.supplies.rolls,phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
                 queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
                 facing=facing.status,orientation_controller=facing.gyro~=nil},
             hive={status=hive_status,claiming=session.hive_claim_active==true},
@@ -7994,6 +8215,61 @@ stop_claim_button.Activated:Connect(function()
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end)
 toggle(farming,"Auto convert","convert")
+do
+    local S=session.supplies
+    local function button(parent,text)
+        local b=make("TextButton",parent,{Text=text,Size=UDim2.new(1,-6,0,40),TextSize=12,
+            BackgroundColor3=colors.card,TextColor3=colors.text,Font=Enum.Font.GothamMedium,BorderSizePixel=0})
+        rounded(b,9)
+        return b
+    end
+    local header=button(farming,"Consumables & field boosts  +")
+    local panel=make("Frame",farming,{Size=UDim2.new(1,0,0,0),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=1,Visible=false})
+    panel:SetAttribute("AriesPage",true)
+    make("UIListLayout",panel,{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder})
+    header.Activated:Connect(function()
+        panel.Visible=not panel.Visible
+        header.Text="Consumables & field boosts  "..(panel.Visible and "−" or "+")
+    end)
+    local _,info=card(panel,"",94)
+    info.TextSize=11
+    function S.render()
+        if not panel.Visible then return end
+        info.Text=(settings.auto_supplies and S.status or "Consumables off").."\n"..
+            (settings.auto_boost and S.fieldStatus or "Field boosts off").."\n"..(S.last or "No attempts yet")
+    end
+    local function choice(key,title,values,byIndex)
+        local b=button(panel,"")
+        local function sync()
+            b.Text=title.."  ·  "..tostring(byIndex and values[settings[key]] or settings[key])
+        end
+        b.Activated:Connect(function()
+            local i=byIndex and settings[key] or table.find(values,settings[key]) or 0
+            i=i%#values+1
+            settings[key]=byIndex and i or values[i]
+            config_store.changed(true)
+            sync()
+        end)
+        sync()
+    end
+    local reserves={0,1,3,5,10,15,20,25,50,100,250,500,1000}
+    toggle(panel,"Manage selected field boost","auto_boost")
+    card(panel,"Try a matching dispenser first, then dice, then Glitter. Keep farming the selected field. Dice limits reset when Auto farm starts.",82)
+    toggle(panel,"Travel to blue or mixed field booster","use_booster")
+    choice("dice_type","Dice",S.dice,true)
+    choice("dice_limit","Maximum rolls per run",{1,2,3,5,10,15,20})
+    choice("keep_dice","Keep dice in reserve",reserves)
+    toggle(panel,"Use Glitter in selected field","use_glitter")
+    choice("keep_glitter","Keep Glitter in reserve",reserves)
+    toggle(panel,"Maintain selected consumables","auto_supplies")
+    card(panel,"Enable each item separately. Tap a reserve to change it. Aries needs a visible item control or assigned hotbar slot.",70)
+    for _,item in ipairs(S.items) do
+        if item[1]~="glitter" then
+            toggle(panel,item[2],"use_"..item[1])
+            choice("keep_"..item[1],"Keep "..item[2].." in reserve",reserves)
+        end
+    end
+end
 toggle(tokens,"Collect bee tokens","tokens")
 toggle(tokens,"Token priorities","token_priorities")
 local _,token_live=card(tokens,"Tokens: Idle",64)
@@ -8290,6 +8566,7 @@ task.spawn(function()
         hive_status_label.Text="Hive: "..hive_status
         local pollen,capacity,honey=backpack_stats()
         session.metrics.tick(pollen,honey)
+        if main.Visible and farming.Visible then session.supplies.render() end
         local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
         honey_label.Text=number_text(honey)
         pollen_label.Text=number_text(pollen).." / "..number_text(capacity)
