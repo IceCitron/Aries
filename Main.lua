@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="combo-warning-4",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smart-farm-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -160,6 +160,7 @@ session.visualOptions={
 }
 settings.anti_lag=true
 settings.show_fps=true
+settings.smart_movement=true
 for _,option in ipairs(session.visualOptions) do settings[option[2]]=option[3] end
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
@@ -170,7 +171,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     for _,option in ipairs(session.visualOptions) do
         if option[2]~="disable_3d" then table.insert(allowed,option[2]) end
     end
@@ -386,7 +387,7 @@ local function select_page(name)
     end
 end
 local function new_page(name)
-    local order=({Search=1,Home=2,Farming=3,Combat=4,Quests=5,Planters=6,Toys=7,Webhook=8,Config=9,Debug=10})[name] or 11
+    local order=({Search=1,Home=2,Farming=3,Statistics=4,Combat=5,Quests=6,Planters=7,Toys=8,Webhook=9,Config=10,Debug=11})[name] or 11
     local tab=make("TextButton",nav,{
         LayoutOrder=order,Size=UDim2.new(1,-2,0,42),Text=name,TextSize=12,
         TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
@@ -3728,6 +3729,7 @@ end
 local function stop_farming()
     if farm_running then session.diagnostics.record("farm","stop",{id=farm_generation,status=farm_status}) end
     session.farm_after_claim=false
+    if farm_running and session.metrics then session.metrics.finish() end
     local was_running=farm_running
     farm_generation+=1
     farm_running=false
@@ -4402,6 +4404,7 @@ do
         if not screen or (not screen.Enabled and not (settings.anti_lag and settings.hide_bss)) then return levels end
         for _,grid in ipairs(screen:GetChildren()) do
             if grid.Name~="TileGrid" or not grid:IsA("GuiObject") or not grid.Visible then continue end
+            levels.scanned=true
             for _,tile in ipairs(grid:GetChildren()) do
                 if not tile:IsA("GuiObject") or not tile.Visible then continue end
                 local name=normalize_name(tostring(tile:GetAttribute("BuffName") or tile.Name))
@@ -4628,12 +4631,15 @@ do
     end
     function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
         local now=os.clock()
-        local best,score
+        local candidates,cells,added={},{},{}
+        local smart=settings.smart_movement
+        local velocity=smart and root.AssemblyLinearVelocity
+        local speed=velocity and math.sqrt(velocity.X^2+velocity.Z^2) or 0
         local levels=farm_region.buffLevels()
         local particles=workspace:FindFirstChild("Particles")
         local popping=settings.auto_pop and (player:GetAttribute("PopStarActive")==true
             or (particles and (particles:FindFirstChild("PopStar") or particles:FindFirstChild("Pop Star"))))
-        local function consider(obj,body,key,title,weight,hold,high)
+        local function consider(obj,body,key,title,weight,hold,high,locked)
             if not body or not body.Parent or (ignored[obj] or 0)>now then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
             local delta=pos-root.Position
@@ -4641,12 +4647,22 @@ do
             if distance>32 or delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
             local projected=Vector3.new(pos.X,groundY+rootHeight,pos.Z)
             if not inside_farm(cf,size,projected,3) then return end
+            if added[obj] then return end
+            added[obj]=true
             local rank=(weight-1)*.30-distance+(obj==current and 5 or 0)
-            if score and score>=rank then return end
-            local point=farm_floor(cf,size,projected,params,rootHeight,groundY)
-            if not point or not clear_farm_walk(root,point,params) then return end
-            best={obj=obj,body=body,key=key,title=title,weight=weight,point=point,hold=hold}
-            score=rank
+            local c={obj=obj,body=body,key=key,title=title,weight=weight,point=projected,
+                hold=hold,rank=rank,locked=locked==true,index=#candidates+1}
+            candidates[c.index]=c
+            if smart then
+                if speed>4 and distance>2 then
+                    c.rank+=3*(velocity.X*delta.X+velocity.Z*delta.Z)/(speed*distance)
+                end
+                -- Local coordinates stay within 32 studs. A stride of 16 separates rows.
+                c.cell=math.floor(delta.X/9)*16+math.floor(delta.Z/9)
+                local bucket=cells[c.cell] or {}
+                cells[c.cell]=bucket
+                if #bucket<6 then bucket[#bucket+1]=c end
+            end
         end
         local function petal(obj,namedFolder)
             if not settings.farm_petals then return end
@@ -4699,7 +4715,7 @@ do
                 title=title.." | Buff +"..bonus
             end
             if entry.locked then weight=entry[4] end
-            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe)
+            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe,entry.locked)
         end
         local collectibles=workspace:FindFirstChild("Collectibles")
         if collectibles and (settings.tokens or settings.farm_dupes or settings.farm_petals) then
@@ -4755,7 +4771,43 @@ do
                 end
             end
         end
-        return best
+        local stats=farm_region.stats
+        if stats and stats.running then stats.observe(popping~=nil and popping~=false,levels) end
+        if smart then
+            -- Only inspect adjacent buckets. Nearby effects influence the route,
+            -- never the saved token weights or the actual walk destination.
+            for _,c in ipairs(candidates) do
+                local bonus=0
+                for row=-16,16,16 do
+                    for col=-1,1 do
+                        local bucket=cells[c.cell+row+col]
+                        if not bucket then continue end
+                        for _,other in ipairs(bucket) do
+                            if c==other then continue end
+                            local dx,dz=other.point.X-c.point.X,other.point.Z-c.point.Z
+                            local d2=dx*dx+dz*dz
+                            if d2<81 then
+                                bonus+=math.min(10,other.weight*.06)*(1-d2/81)
+                            end
+                        end
+                    end
+                end
+                c.bonus=math.min(24,bonus)
+                c.rank+=c.bonus
+            end
+        end
+        table.sort(candidates,function(a,b)
+            if a.locked~=b.locked then return a.locked end
+            if a.rank==b.rank then return a.index<b.index end
+            return a.rank>b.rank
+        end)
+        for _,c in ipairs(candidates) do
+            local point=farm_floor(cf,size,c.point,params,rootHeight,groundY)
+            if point and clear_farm_walk(root,point,params) then
+                c.point=point
+                return c
+            end
+        end
     end
 end
 -- Planter jobs are executed by the existing farm worker, never a second
@@ -5318,6 +5370,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if settings.field~=field_name then return "failed","Field changed" end
         if catching and now>=catchUntil then ignored[catching]=now+5 end
         local catch=farm_region.catch(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
+        if farm_region.stats then farm_region.stats.combo(catch,root.Position,now) end
         if catch then landingUntil=catch.disk and now+.22 or nil end
         if not catch and landingUntil and now<landingUntil and catchGoal and settings.combo_coconuts then
             catch={obj=catching,point=catchGoal,combo=true,title="Combo coconut"}
@@ -5448,6 +5501,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                     if focus then
                         ignored[focus.obj]=now+(focus.hold and 1 or 5)
                         if focus.key=="tokens" or focus.key=="farm_dupes" then farm_token_visits+=1 end
+                        if farm_region.stats then farm_region.stats.visit(focus) end
                     end
                     target_point,focus,holdUntil=nil,nil,nil
                     next_token_scan=0
@@ -5485,10 +5539,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 focus,target_point,holdUntil=nil,nil,nil
             end
             if pick and (not focus or (same and (pick.point-target_point).Magnitude>2)
-                or (not same and (holdUntil or now-last_move_refresh>=.45))) then
+                or (not same and (pick.locked or holdUntil or now-last_move_refresh>=.45))) then
                 focus,target_point,holdUntil=pick,pick.point,nil
                 token_status=pick.title.." | Weight "..pick.weight
-                session.diagnostics.record("farm","move_target",{kind=pick.key,name=pick.title,target=session.diagnostics.vec(pick.point),priority=pick.weight})
+                session.diagnostics.record("farm","move_target",{kind=pick.key,name=pick.title,target=session.diagnostics.vec(pick.point),priority=pick.weight,cluster_bonus=pick.bonus})
                 target_deadline=now+5
                 target_best=(root.Position-pick.point).Magnitude;target_progress_at=now;last_move_refresh=now
                 humanoid:MoveTo(pick.point)
@@ -5561,6 +5615,7 @@ local function start_farming()
     local field_name=settings.field
     local region_state={}
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
+    session.metrics.reset()
     dig_method="Detecting collector"
     farm_status="Starting "..field_name
     session.diagnostics.record("farm","start",{id=id,field=field_name})
@@ -5578,6 +5633,7 @@ local function start_farming()
                     if not settings.convert then farm_status="Backpack full | Auto Convert disabled";break end
                     if not convert_at_owned_hive then farm_status="Conversion unavailable";break end
                     local converted,reason=convert_at_owned_hive(id)
+                    if farm_generation==id then session.metrics.atHive=false end
                     if not farm_active(id) then return end
                     if not converted then farm_status=reason;break end
                     farm_cycles+=1
@@ -5640,6 +5696,7 @@ local function start_farming()
         if not ok then farm_status="Farm error: "..tostring(err):sub(1,160) end
         session.diagnostics.record("farm","end",{id=id,ok=ok,status=farm_status})
         release_collector()
+        session.metrics.finish()
         farm_running=false
         settings.farming=false
         token_status="Idle"
@@ -5938,7 +5995,9 @@ convert_at_owned_hive=function(id)
         local t=os.clock()
         local pollen=backpack_stats()
         if pollen and pollen<=0 then return true,"Conversion complete" end
-        if not on_pad(check_until and 5 or 2.5) then
+        local atHive=on_pad(check_until and 5 or 2.5)
+        session.metrics.atHive=atHive
+        if not atHive then
             away=away or t
             if not check_until or t-away>=.75 then
                 if returns>=3 then return false,"Could not stay on owned hive pad" end
@@ -6186,7 +6245,137 @@ local function toggle(parent,title,key,callback)
     end)
 end
 local dashboard=new_page("Home")
+-- Farm session measurements. Sample existing counters without scanning the field again.
+do
+    local M={}
+    session.metrics=M
+    farm_region.stats=M
+    local data
+    function M.reset()
+        local pollen,_,honey=backpack_stats()
+        M.running=farm_running
+        data={last=os.clock(),elapsed=0,gather=0,hive=0,other=0,startHoney=honey,honey=honey,
+            lastPollen=pollen,pollen=0,cycles=farm_cycles,tokens=farm_token_visits,
+            combos=0,near=0,bubbles=0,clusters=0,visits=0,pops=0,samples=0,blue=0,melody=0,focus=0,
+            frames=0,seconds=0,field=settings.field,mode=settings.smart_movement and "Smart" or "Individual"}
+        M.data=data
+    end
+    function M.combo(c,position,now)
+        if not M.running or not c or not c.combo then return end
+        -- The disk and falling mesh can represent the same landing.
+        if not data.goal or now-data.seen>.35 or (c.point-data.goal).Magnitude>5 then
+            data.combos+=1
+            data.reached=false
+        end
+        data.goal,data.seen=c.point,now
+        if not data.reached and (position-c.point).Magnitude<=5 then
+            data.near+=1
+            data.reached=true
+        end
+    end
+    function M.visit(c)
+        if not M.running then return end
+        data.visits+=1
+        if c.key=="farm_bubbles" then data.bubbles+=1 end
+        if (c.bonus or 0)>0 then data.clusters+=1 end
+    end
+    function M.frames(n,seconds)
+        if not M.running then return end
+        data.frames+=n
+        data.seconds+=seconds
+    end
+    function M.observe(pop,levels)
+        if settings.auto_pop then
+            if pop and not data.pop then data.pops+=1 end
+            data.pop=pop
+            data.popSeen=true
+        end
+        if levels.scanned then
+            data.samples+=1
+            if levels["1442863423"] then data.blue+=1 end
+            if levels["253828517"] then data.melody+=1 end
+            if levels["1629649299"] then data.focus+=1 end
+        end
+    end
+    function M.sample(pollen,honey)
+        if not M.running then return end
+        local now=os.clock()
+        local dt=now-data.last
+        data.last=now
+        data.elapsed+=dt
+        local phase=M.atHive and "hive" or (session.gathering==farm_generation and "gather" or "other")
+        data[phase]+=dt
+        if honey then
+            data.startHoney=data.startHoney or honey
+            data.honey=honey
+        end
+        if pollen and data.lastPollen then data.pollen+=math.max(0,pollen-data.lastPollen) end
+        data.lastPollen=pollen
+        if data.mode~=(settings.smart_movement and "Smart" or "Individual") then data.mode="Mixed" end
+    end
+    function M.finish()
+        if not M.running then return end
+        local pollen,_,honey=backpack_stats()
+        M.sample(pollen,honey)
+        M.running=false
+        M.atHive=false
+    end
+    M.reset()
+end
 local farming=new_page("Farming")
+do
+    local page=new_page("Statistics")
+    local M=session.metrics
+    local _,header=card(page,"",60)
+    local _,income=card(page,"",86)
+    local _,time=card(page,"",76)
+    local _,moves=card(page,"",88)
+    local _,buffs=card(page,"",80)
+    local reset=make("TextButton",page,{Size=UDim2.new(1,-6,0,38),Text="Reset statistics",
+        TextColor3=colors.background,BackgroundColor3=colors.accent,Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0})
+    rounded(reset,9)
+    local _,note=card(page,"Starts fresh with Auto farm. Honey includes spending. Pollen counts observed increases. Visits track arrivals. Buff percentages use visible timer samples.",92)
+    note.TextSize=11
+    local function amount(n)
+        if not n then return "—" end
+        for i,suffix in ipairs({"T","B","M","K"}) do
+            local unit=1000^(5-i)
+            if math.abs(n)>=unit then return string.format("%.2f%s",n/unit,suffix) end
+        end
+        return string.format("%.0f",n)
+    end
+    local function duration(t)
+        return string.format("%02d:%02d:%02d",math.floor(t/3600),math.floor(t/60)%60,math.floor(t)%60)
+    end
+    local function render()
+        local d=M.data
+        local net=d.honey and d.honey-d.startHoney
+        local function percent(n)
+            return d.samples>0 and string.format("%.0f%%",100*n/d.samples) or "—"
+        end
+        header.Text=(M.running and "Running" or d.elapsed>0 and "Stopped" or "Ready").."   •   "..duration(d.elapsed)..
+            "\n"..d.field.."   •   "..d.mode.." movement"
+        income.Text="Net honey / hour    "..(d.elapsed<10 and "Waiting for 10s" or amount(net and net*3600/d.elapsed))..
+            "\nNet honey    "..amount(net).."     •     Pollen / sec    "..amount(d.elapsed>0 and d.pollen/d.elapsed or nil)..
+            "\nConversions    "..(farm_cycles-d.cycles)
+        time.Text="Gathering    "..duration(d.gather).."     •     At hive    "..duration(d.hive)..
+            "\nTravel and other    "..duration(d.other).."     •     Farm FPS    "..amount(d.seconds>0 and d.frames/d.seconds or nil)
+        moves.Text="Token visits    "..(farm_token_visits-d.tokens).."     •     Bubble visits    "..d.bubbles..
+            "\nCluster visits    "..d.clusters.." / "..d.visits.."     •     Pop Stars seen    "..(d.popSeen and d.pops or "—")..
+            "\nCombo targets within 5 studs    "..d.near.." / "..d.combos
+        buffs.Text="Buff presence during target scans\nBlue Boost    "..percent(d.blue).."     •     Melody    "..percent(d.melody).."     •     Focus    "..percent(d.focus)
+    end
+    reset.Activated:Connect(function() M.reset();render() end)
+    local updated=0
+    function M.tick(pollen,honey)
+        M.sample(pollen,honey)
+        if main.Visible and page.Visible and os.clock()-updated>=.5 then
+            render()
+            updated=os.clock()
+        end
+    end
+    render()
+end
 local tokens=new_page("Search")
 local quests=new_page("Quests")
 local config=new_page("Config")
@@ -6725,6 +6914,7 @@ do
             seconds+=dt
             if seconds<.5 then return end
             if sampling then
+                if session.metrics then session.metrics.frames(frames,seconds) end
                 local bucket=totals[mode]
                 bucket.time+=seconds
                 bucket.frames+=frames
@@ -7333,6 +7523,8 @@ do
         local line=label(panel,text,UDim2.new(1,-10,0,34))
         line.TextSize=11;line.TextWrapped=true;line.TextColor3=colors.muted
     end
+    toggle(panel,"Intelligent movement","smart_movement")
+    note("Favor nearby groups of pickups and avoid sharp turns. Switch off for individual targeting.")
     toggle(panel,"Auto buff token priority","buff_priority")
     note("Boosts matching tokens by up to 300 as active buffs expire. Saved weights stay unchanged.")
     toggle(panel,"Auto Pop Star","auto_pop")
@@ -7844,6 +8036,7 @@ task.spawn(function()
         farm_state_live.Text="Farming: "..farm_status
         hive_status_label.Text="Hive: "..hive_status
         local pollen,capacity,honey=backpack_stats()
+        session.metrics.tick(pollen,honey)
         local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
         honey_label.Text=number_text(honey)
         pollen_label.Text=number_text(pollen).." / "..number_text(capacity)
