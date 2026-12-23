@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="smart-farm-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="pop-balloon-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 then return str end
@@ -161,6 +161,13 @@ session.visualOptions={
 settings.anti_lag=true
 settings.show_fps=true
 settings.smart_movement=true
+settings.smart_balloon=true
+settings.defer_pop=true
+settings.pop_micro=false
+settings.micro_reserve=5
+settings.balloon_size=5
+settings.balloon_minutes=30
+settings.blessing_seconds=120
 for _,option in ipairs(session.visualOptions) do settings[option[2]]=option[3] end
 -- Local, versioned preferences. Never execute configuration as Lua.
 -- Keep farming, digging and planter jobs off on startup; hive claiming is the one startup action.
@@ -171,7 +178,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     for _,option in ipairs(session.visualOptions) do
         if option[2]~="disable_3d" then table.insert(allowed,option[2]) end
     end
@@ -214,7 +221,7 @@ do
             field_index=table.find(field_names,saved.field)
             settings.field=saved.field
         end
-        for key,limit in pairs({field_position=9,smiley_wait=10}) do
+        for key,limit in pairs({field_position=9,smiley_wait=10,micro_reserve=100,balloon_size=100,balloon_minutes=120,blessing_seconds=600}) do
             local n=saved[key]
             if type(n)=="number" and n%1==0 and n>=(key=="field_position" and 1 or 0) and n<=limit then settings[key]=n end
         end
@@ -224,7 +231,7 @@ do
         if table.find(sprinkler_types,saved.sprinkler_type) then settings.sprinkler_type=saved.sprinkler_type end
     end
     function C.settings_snapshot()
-        local out={field=settings.field,field_position=settings.field_position,smiley_wait=settings.smiley_wait,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
+        local out={micro_reserve=settings.micro_reserve,balloon_size=settings.balloon_size,balloon_minutes=settings.balloon_minutes,blessing_seconds=settings.blessing_seconds,field=settings.field,field_position=settings.field_position,smiley_wait=settings.smiley_wait,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
         for _,key in ipairs(allowed) do out[key]=settings[key] end
         return out
     end
@@ -3627,7 +3634,7 @@ do
                 return v==player or v==player.Name or v==player.UserId or v==tostring(player.UserId)
             end
         end
-        return false
+        return nil
     end
     F.own_balloon=own_balloon
     local function eligible(part,root,cf,size,kind)
@@ -4397,9 +4404,29 @@ do
         end
         if type(remaining)=="number" then return math.clamp(remaining/(secondsMax or 30),0,1) end
     end
+    local function remainingSeconds(tile)
+        local value=tile:GetAttribute("TimeLeft") or tile:GetAttribute("Remaining")
+        if type(value)=="number" then return math.max(0,value) end
+        for _,label in ipairs(tile:GetDescendants()) do
+            if label:IsA("TextLabel") and label.Visible then
+                local text=label.Text:lower()
+                local h,m,s=text:match("^%s*(%d+):(%d%d):(%d%d)%s*$")
+                if h then return tonumber(h)*3600+tonumber(m)*60+tonumber(s) end
+                m,s=text:match("^%s*(%d+):(%d%d)%s*$")
+                if m then return tonumber(m)*60+tonumber(s) end
+                local n=tonumber(text:match("^%s*(%d+%.?%d*)%s*s%s*$") or "")
+                if n then return n end
+            end
+        end
+        local duration=tile:GetAttribute("Duration")
+        if type(duration)=="number" and duration>0 then
+            local f=timer(tile,duration)
+            if f then return f*duration end
+        end
+    end
     function farm_region.buffLevels()
         local levels={}
-        if not settings.buff_priority then return levels end
+        if not (settings.buff_priority or settings.auto_pop or settings.smart_balloon) then return levels end
         local screen=pg:FindFirstChild("ScreenGui")
         if not screen or (not screen.Enabled and not (settings.anti_lag and settings.hide_bss)) then return levels end
         for _,grid in ipairs(screen:GetChildren()) do
@@ -4408,6 +4435,13 @@ do
             for _,tile in ipairs(grid:GetChildren()) do
                 if not tile:IsA("GuiObject") or not tile.Visible then continue end
                 local name=normalize_name(tostring(tile:GetAttribute("BuffName") or tile.Name))
+                if name=="popstar" or name=="popstaractive" then
+                    levels.popSeconds=remainingSeconds(tile)
+                    levels.pop=levels.popSeconds==nil or levels.popSeconds>0
+                elseif name=="balloonblessing" then
+                    levels.blessing=remainingSeconds(tile)
+                end
+                if not settings.buff_priority then continue end
                 local petal=petalId(tile,false) or petalNames[name]
                 if petalNames[name] and petalNames[name]~="petal" then petal=petalNames[name] end
                 local id=petal or buffNames[name]
@@ -4629,6 +4663,31 @@ do
         end
         return best
     end
+    function farm_region.updatePop(now,levels,particles)
+        local F=farm_region
+        F.buffAt=now
+        F.blessing=levels.blessing or tonumber(player:GetAttribute("BalloonBlessingTimeLeft"))
+        local active=player:GetAttribute("PopStarActive")
+        local star=particles and (particles:FindFirstChild("PopStar") or particles:FindFirstChild("Pop Star"))
+        local seconds=levels.popSeconds or tonumber(player:GetAttribute("PopStarTimeLeft"))
+        if active==nil then
+            active=levels.pop or (seconds and seconds>0) or (star and public(star))
+        end
+        local phase="Off"
+        if settings.auto_pop then
+            if active then
+                phase="Active"
+                F.recoverUntil=now+8
+            elseif now<(F.recoverUntil or 0) then phase="Recovery"
+            else phase="Charging" end
+        else F.recoverUntil=nil end
+        if not active then F.microUsed=false end
+        F.personalPop=active==true and (levels.pop or player:GetAttribute("PopStarActive")==true or (seconds and seconds>0))
+        F.phase=phase
+        F.popSeconds=active and seconds or nil
+        F.activePop=not not active
+        return phase=="Active"
+    end
     function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
         local now=os.clock()
         local candidates,cells,added={},{},{}
@@ -4637,8 +4696,8 @@ do
         local speed=velocity and math.sqrt(velocity.X^2+velocity.Z^2) or 0
         local levels=farm_region.buffLevels()
         local particles=workspace:FindFirstChild("Particles")
-        local popping=settings.auto_pop and (player:GetAttribute("PopStarActive")==true
-            or (particles and (particles:FindFirstChild("PopStar") or particles:FindFirstChild("Pop Star"))))
+        local popping=farm_region.updatePop(now,levels,particles)
+        local recovering=farm_region.phase=="Recovery"
         local function consider(obj,body,key,title,weight,hold,high,locked)
             if not body or not body.Parent or (ignored[obj] or 0)>now then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
@@ -4696,7 +4755,9 @@ do
             local weight=settings.token_priorities and token_priority[id] or 100
             if weight<=0 then return end
             if settings.token_priorities and entry.priority then weight=200+weight end
-            if settings.auto_pop and not popping and boosts[id] then weight=math.max(weight,190) end
+            if farm_region.phase=="Charging" and boosts[id] then
+                weight=math.max(weight,id=="1442863423" and 215 or 190)
+            end
             local title=entry[2]
             if dupe then
                 local smile=id=="5877939956"
@@ -4710,7 +4771,7 @@ do
             end
             local fraction=levels[id]
             if fraction then
-                local bonus=math.floor(300*(1-fraction)^2+.5)
+                local bonus=math.floor((recovering and 390 or 300)*(1-fraction)^2+.5)
                 weight+=bonus
                 title=title.." | Buff +"..bonus
             end
@@ -4746,7 +4807,11 @@ do
                 end
                 if effect and settings[effect[1]] and public(obj) then
                     local bubble=effect[1]=="farm_bubbles"
-                    local weight=bubble and settings.auto_pop and (popping and 225 or 165) or effect[3]
+                    local weight=effect[3]
+                    if bubble and settings.auto_pop then
+                        local ending=popping and farm_region.popSeconds and farm_region.popSeconds<=4
+                        weight=popping and (ending and 390 or 325) or (recovering and 143 or 165)
+                    end
                     consider(obj,part(obj),effect[1],effect[2],weight,effect[1]=="farm_marks" and 1.5 or nil,false)
                 end
             end
@@ -4758,7 +4823,7 @@ do
                 for _,obj in ipairs(field:GetChildren()) do
                     if facing.own_balloon(obj) then
                         local body=obj:FindFirstChild("BalloonBody") or obj:FindFirstChild("BalloonRoot") or part(obj)
-                        consider(obj,body and part(body),"under_balloons","Under balloon",84,2,true)
+                        consider(obj,body and part(body),"under_balloons","Under balloon",popping and 180 or 84,popping and .35 or 2,true)
                     end
                 end
             end
@@ -4787,12 +4852,14 @@ do
                             local dx,dz=other.point.X-c.point.X,other.point.Z-c.point.Z
                             local d2=dx*dx+dz*dz
                             if d2<81 then
-                                bonus+=math.min(10,other.weight*.06)*(1-d2/81)
+                                local value=math.min(10,other.weight*.06)
+                                if popping and (other.key=="farm_bubbles" or other.key=="under_balloons") then value*=1.5 end
+                                bonus+=value*(1-d2/81)
                             end
                         end
                     end
                 end
-                c.bonus=math.min(24,bonus)
+                c.bonus=math.min(popping and 32 or 24,bonus)
                 c.rank+=c.bonus
             end
         end
@@ -5381,6 +5448,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
+        if not catch and not catching and farm_region.balloonDue then
+            local reason=farm_region.balloonDue(now,capacity)
+            if reason then return "balloon",reason end
+        end
         if not catch and catching and catchGoal then
             session.diagnostics.record("farm","pickup_end",{distance=(root.Position-catchGoal).Magnitude,point=session.diagnostics.vec(catchGoal)})
         end
@@ -5616,6 +5687,9 @@ local function start_farming()
     local region_state={}
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
     session.metrics.reset()
+    farm_region.phase,farm_region.recoverUntil,farm_region.buffAt=nil,nil,nil
+    farm_region.lastTrip,farm_region.nextBalloon=os.clock(),0
+    farm_region.amountNow,farm_region.balloonStatus,farm_region.blessing=nil,nil,nil
     dig_method="Detecting collector"
     farm_status="Starting "..field_name
     session.diagnostics.record("farm","start",{id=id,field=field_name})
@@ -5623,20 +5697,34 @@ local function start_farming()
     task.spawn(function()
         local ok,err=xpcall(function()
             local recovery=0
+            local balloonTrip
             while farm_active(id) do
                 local character=player.Character
                 local humanoid=character and character:FindFirstChildOfClass("Humanoid")
                 local root=character and character:FindFirstChild("HumanoidRootPart")
                 if not humanoid or not root or humanoid.Health<=0 then farm_status="Character unavailable";break end
                 local pollen,capacity=backpack_stats()
-                if pollen and capacity and pollen>=capacity then
+                local full=pollen and capacity and pollen>=capacity
+                if full or (balloonTrip and settings.smart_balloon and settings.convert) then
                     if not settings.convert then farm_status="Backpack full | Auto Convert disabled";break end
                     if not convert_at_owned_hive then farm_status="Conversion unavailable";break end
-                    local converted,reason=convert_at_owned_hive(id)
+                    if full and farm_region.tryMicro(id) then
+                        session.diagnostics.record("farm","micro_space_restored",{})
+                        recovery=0
+                        continue
+                    end
+                    if not farm_active(id) then return end
+                    local optional=not full and balloonTrip
+                    balloonTrip=nil
+                    local converted,reason=convert_at_owned_hive(id,optional)
                     if farm_generation==id then session.metrics.atHive=false end
                     if not farm_active(id) then return end
                     if not converted then farm_status=reason;break end
-                    farm_cycles+=1
+                    farm_region.lastTrip=os.clock()
+                    farm_region.cooldown=os.clock()+90
+                    farm_region.balloonStatus=reason
+                    if reason~="Balloon unconfirmed" then farm_cycles+=1 end
+                    session.diagnostics.record("farm","conversion_end",{trigger=optional or "Full",result=reason})
                     recovery=0
                 else
                     local target,reason=selected_field_target(root,field_name)
@@ -5656,7 +5744,8 @@ local function start_farming()
                     if not farm_active(id) then return end
                     release_collector()
                     humanoid:MoveTo(root.Position)
-                    if result=="full" or result=="return_anchor" then recovery=0
+                    if result=="balloon" then balloonTrip=detail
+                    elseif result=="full" or result=="return_anchor" then recovery=0
                     elseif result=="planter" then
                         local P=planter_service
                         P.running=id
@@ -5969,7 +6058,112 @@ end
 
 -- Recheck ownership and position before each conversion attempt.
 -- Pollen changes are observed rather than assuming that the request succeeded.
-convert_at_owned_hive=function(id)
+-- Read the owned hive balloon without touching field balloons or other players' values.
+do
+    local F=farm_region
+    local units={k=1e3,m=1e6,b=1e9,t=1e12,q=1e15}
+    function F.amount(value)
+        if type(value)=="number" then return value>=0 and value or nil end
+        if type(value)~="string" then return end
+        local raw=value:lower():gsub("<.->",""):gsub(",",""):match("^[^/]+")
+        if not raw then return end
+        local number,suffix=raw:match("(%d+%.?%d*)%s*([kmbtq]?)%s*$")
+        if number then return tonumber(number)*(units[suffix] or 1) end
+    end
+    function F.balloonValue(model)
+        for _,key in ipairs({"Pollen","BalloonPollen","Amount","PollenAmount"}) do
+            local value=F.amount(model:GetAttribute(key))
+            if value then return value end
+            local child=model:FindFirstChild(key,true)
+            if child and child:IsA("ValueBase") then
+                value=F.amount(child.Value)
+                if value then return value end
+            end
+        end
+        for _,obj in ipairs(model:GetDescendants()) do
+            if obj:IsA("TextLabel") and (obj.Name=="TextLabel" or obj.Name=="Amount" or obj.Name=="Pollen") then
+                local value=F.amount(obj.Text)
+                if value then return value end
+            end
+        end
+    end
+    function F.readBalloon()
+        local folder=workspace:FindFirstChild("Balloons")
+        folder=folder and folder:FindFirstChild("HiveBalloons")
+        if not folder then return end
+        local spawn=player:FindFirstChild("SpawnPos")
+        local origin=spawn and spawn:IsA("CFrameValue") and spawn.Value.Position
+        local nearest,dist=nil,14
+        for _,model in ipairs(folder:GetChildren()) do
+            local owned=facing.own_balloon(model)
+            if owned then return F.balloonValue(model) end
+            if owned==nil and origin then
+                local root=model:FindFirstChild("BalloonRoot",true) or model:FindFirstChild("BalloonBody",true)
+                if root and root:IsA("BasePart") then
+                    local offset=root.Position-origin
+                    local d=Vector2.new(offset.X,offset.Z).Magnitude
+                    if d<dist then nearest,dist=model,d end
+                end
+            end
+        end
+        if nearest then return F.balloonValue(nearest) end
+    end
+    function F.tryMicro(id)
+        if not settings.pop_micro or not settings.auto_pop or not settings.convert or F.microUsed then return false end
+        F.updatePop(os.clock(),F.buffLevels(),workspace:FindFirstChild("Particles"))
+        if not F.personalPop then return false end
+        F.microUsed=true
+        local cache=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
+        if not cache or not cache:IsA("ModuleScript") then return false end
+        local ok,stats=pcall(function() return require(cache):Get() end)
+        local eggs=ok and type(stats)=="table" and stats.Eggs
+        if type(eggs)~="table" then return false end
+        local function valid()
+            local count=eggs["Micro-Converter"] or eggs.MicroConverter
+            local pollen,capacity=backpack_stats()
+            return farm_active(id) and settings.pop_micro and settings.auto_pop and settings.convert
+                and type(count)=="number" and count>settings.micro_reserve
+                and pollen and capacity and pollen>=capacity and F.personalPop
+        end
+        if not valid() then return false end
+        local sent=session.clickAction("item","Micro-Converter",valid)
+        if not sent then return false end
+        for i=1,12 do
+            task.wait(.15)
+            if not farm_active(id) then return false end
+            local pollen,capacity=backpack_stats()
+            if pollen and capacity and pollen<capacity then return true end
+        end
+        return false
+    end
+    function F.balloonDue(now,capacity)
+        if not settings.smart_balloon or not settings.convert or now<(F.nextBalloon or 0) then return end
+        F.nextBalloon=now+1
+        if now-(F.buffAt or -10)>.5 then
+            F.updatePop(now,F.buffLevels(),workspace:FindFirstChild("Particles"))
+        end
+        local amount=F.readBalloon()
+        F.amountNow=amount
+        if not amount or amount<=0 then F.balloonStatus=amount and "Empty" or "No readable hive balloon";return end
+        local age=now-(F.lastTrip or now)
+        local reason
+        if settings.blessing_seconds>0 and F.blessing and F.blessing>0 and F.blessing<=settings.blessing_seconds then
+            reason="Blessing expiring"
+        elseif settings.balloon_size>0 and capacity and amount>=settings.balloon_size*capacity then
+            reason="Size target"
+        elseif settings.balloon_minutes>0 and age>=settings.balloon_minutes*60 then
+            reason="Time limit"
+        end
+        F.balloonStatus="Monitoring"
+        if not reason then return end
+        if now<(F.cooldown or 0) then F.balloonStatus="Cooldown";return end
+        if settings.defer_pop and F.activePop then F.balloonStatus="Waiting for Pop Star";return end
+        F.balloonStatus=reason
+        return reason
+    end
+end
+
+convert_at_owned_hive=function(id,optional)
     local hive=get_owned_hive()
     if not hive then return false,"Claim a hive before Auto Convert" end
     local pad=hive_claim_pad(hive)
@@ -5987,6 +6181,7 @@ convert_at_owned_hive=function(id)
         return Vector2.new(d.X,d.Z).Magnitude<=radius and math.abs(d.Y)<=7
             and humanoid.FloorMaterial~=Enum.Material.Air
     end
+    local balloon,drainStart,drainProgress,previous,missingSince,nextRead
     local deadline=os.clock()+600
     local attempts,returns=0,0
     local last,progress,missing,away
@@ -5994,9 +6189,38 @@ convert_at_owned_hive=function(id)
     while valid() and os.clock()<deadline do
         local t=os.clock()
         local pollen=backpack_stats()
-        if pollen and pollen<=0 then return true,"Conversion complete" end
         local atHive=on_pad(check_until and 5 or 2.5)
-        session.metrics.atHive=atHive
+        if session.metrics then session.metrics.atHive=atHive end
+        if pollen and pollen<=0 then
+            if not settings.smart_balloon then return true,"Conversion complete" end
+            if t>=(nextRead or 0) then
+                balloon=farm_region.readBalloon()
+                farm_region.amountNow=balloon
+                nextRead=t+1
+            end
+            if not balloon or balloon<=0 then
+                if not drainStart then return true,optional and "Balloon unconfirmed" or "Conversion complete" end
+                missingSince=missingSince or t
+                if balloon==0 then return true,"Balloon cleared" end
+                if t-missingSince>=2 then return true,"Balloon unconfirmed" end
+                task.wait(.25)
+                continue
+            end
+            missingSince=nil
+            if atHive then
+                drainStart=drainStart or t
+                if previous and balloon<previous then drainProgress=t end
+                previous=balloon
+                if t-(drainProgress or drainStart)>20 or t-drainStart>180 then
+                    return true,"Balloon unconfirmed"
+                end
+                farm_status="Converting balloon | "..string.format("%.0f",balloon)
+                if drainProgress or progress or t-drainStart<2 then
+                    task.wait(.25)
+                    continue
+                end
+            end
+        end
         if not atHive then
             away=away or t
             if not check_until or t-away>=.75 then
@@ -6034,6 +6258,7 @@ convert_at_owned_hive=function(id)
                 if not ok and why~="already converting" then
                     if not valid() then return false,"Conversion cancelled" end
                     local remaining=backpack_stats()
+                    if pollen<=0 and drainStart then return true,"Balloon unconfirmed" end
                     if not remaining or remaining>=pollen then return false,why end
                 end
                 progress=t
@@ -6331,6 +6556,7 @@ do
     local _,time=card(page,"",76)
     local _,moves=card(page,"",88)
     local _,buffs=card(page,"",80)
+    local _,blue=card(page,"",88)
     local reset=make("TextButton",page,{Size=UDim2.new(1,-6,0,38),Text="Reset statistics",
         TextColor3=colors.background,BackgroundColor3=colors.accent,Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0})
     rounded(reset,9)
@@ -6363,6 +6589,12 @@ do
         moves.Text="Token visits    "..(farm_token_visits-d.tokens).."     •     Bubble visits    "..d.bubbles..
             "\nCluster visits    "..d.clusters.." / "..d.visits.."     •     Pop Stars seen    "..(d.popSeen and d.pops or "—")..
             "\nCombo targets within 5 studs    "..d.near.." / "..d.combos
+        local F=farm_region
+        local phase=settings.auto_pop and (F.phase or "Waiting") or "Off"
+        if phase=="Active" and F.popSeconds then phase..=" ("..math.ceil(F.popSeconds).."s)" end
+        local status=settings.smart_balloon and settings.convert and (F.balloonStatus or "Waiting") or "Off"
+        blue.Text="Pop Star    "..phase.."     •     Blessing left    "..(F.blessing and duration(F.blessing) or "—")..
+            "\nHive balloon    "..amount(F.amountNow).."     •     "..status
         buffs.Text="Buff presence during target scans\nBlue Boost    "..percent(d.blue).."     •     Melody    "..percent(d.melody).."     •     Focus    "..percent(d.focus)
     end
     reset.Activated:Connect(function() M.reset();render() end)
@@ -6539,7 +6771,7 @@ do
             field=settings.field,options=options,menu_visible=main.Visible,
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
-            farm={status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
+            farm={phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
                 queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
                 facing=facing.status,orientation_controller=facing.gyro~=nil},
             hive={status=hive_status,claiming=session.hive_claim_active==true},
@@ -7526,9 +7758,30 @@ do
     toggle(panel,"Intelligent movement","smart_movement")
     note("Favor nearby groups of pickups and avoid sharp turns. Switch off for individual targeting.")
     toggle(panel,"Auto buff token priority","buff_priority")
-    note("Boosts matching tokens by up to 300 as active buffs expire. Saved weights stay unchanged.")
+    note("Buff expiry adds up to 300 weight, or 390 during Pop Star recovery. Saved weights stay unchanged.")
     toggle(panel,"Auto Pop Star","auto_pop")
-    note("Prioritizes boost tokens and bubbles. Requires the Pop Star passive.")
+    note("Favor blue boost tokens, then bubbles during Pop Star. Restore expiring buffs for 8s afterward.")
+    toggle(panel,"Smart hive balloon conversion","smart_balloon")
+    toggle(panel,"Delay optional trips during Pop Star","defer_pop")
+    note("Auto convert must be on. Any enabled threshold can trigger a trip. Full backpacks return unless a Micro-Converter frees space.")
+    local function threshold(key,title,values,unit)
+        local b=action(panel,"")
+        local function sync()
+            local n=settings[key]
+            b.Text=title.."  ·  "..(n==0 and "Off" or n..unit)
+        end
+        b.Activated:Connect(function()
+            settings[key]=values[(table.find(values,settings[key]) or 0)%#values+1]
+            config_store.changed(true)
+            sync()
+        end)
+        sync()
+    end
+    toggle(panel,"Use one Micro-Converter per active Pop Star","pop_micro")
+    threshold("micro_reserve","Keep Micro-Converters",{0,1,3,5,10,15,20,30,50,75,100}," in reserve")
+    threshold("balloon_size","Hive balloon target",{0,1,2,5,10,15,20,30,50,75,100},"× capacity")
+    threshold("balloon_minutes","Maximum time between trips",{0,5,10,15,20,30,40,50,60,90,120}," min")
+    threshold("blessing_seconds","Refresh blessing with",{0,30,60,90,120,180,240,300,600}," s left")
     toggle(panel,"Farm bubbles","farm_bubbles")
     toggle(panel,"Collect bloom petals (+10% expiry bonus)","farm_petals")
     toggle(panel,"Farm under balloons","under_balloons")
