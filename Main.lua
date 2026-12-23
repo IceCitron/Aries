@@ -20,10 +20,10 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="supplies-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="performance-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
-        if type(needle)~="string" or #needle<2 then return str end
+        if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
         local parts={}
         local from=1
         while true do
@@ -44,7 +44,7 @@ do
             str=redact(str,player.Name)
             str=redact(str,player.DisplayName)
             str=redact(str,tostring(player.UserId))
-            str=str:gsub("https?://[^%s]+","[url]")
+            if str:find("://",1,true) then str=str:gsub("https?://[^%s]+","[url]") end
             return str:gsub("[^%w%p%s]","?")
         end
         if kind=="table" and depth<5 then
@@ -491,8 +491,19 @@ local function cancel_navigation()
     if humanoid and root then humanoid:MoveTo(root.Position) end
 end
 
+-- Most names are reused across thousands of flowers, particles and UI scans.
+-- Bound the cache so dynamic captions cannot accumulate for an entire session.
 local function normalize_name(value)
-    return string.lower(value):gsub("[^%a%d]","")
+    local memo=route_cache.names
+    if not memo then memo={};route_cache.names=memo;route_cache.nameCount=0 end
+    local known=memo[value]
+    if known then return known end
+    local normalized=string.lower(value):gsub("[^%a%d]","")
+    if #value<=64 and route_cache.nameCount<1024 then
+        memo[value]=normalized
+        route_cache.nameCount+=1
+    end
+    return normalized
 end
 
 -- Game actions use visible controls only. Never guess a hotbar slot or click a generic confirmation.
@@ -1221,7 +1232,7 @@ end
 
 -- Grounded, collision-aware A* fallback. All actual movement uses MoveTo.
 -- No collision flags, gates, character speed, or positions are modified.
-local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition,dropShortcut)
+local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg,samples,maxCost,preview,transition,dropShortcut,reuseOnly)
     local center=cf.Position
     local character=humanoid.Parent
     local spacing=5
@@ -1577,6 +1588,7 @@ local function approach_field(humanoid,root,cf,size,current,budget,zone,localLeg
                 end
             end
         end
+        if reuseOnly and not route then return false,"No safe route entry" end
         if localLeg then
             passes=dropShortcut and {{6,450,1.8},{4.5,550,1.4}} or {{6,450,1.8},{3.5,550,1.4}}
         elseif zone then
@@ -2032,18 +2044,30 @@ local function stage_checkpoints(target,character,root)
     end
     -- Recognize named gate containers, sampling BOTH approach sides rather
     -- than using the center of the barrier as the movement destination.
-    for _,object in ipairs(workspace:GetDescendants()) do
-        if object:IsA("Model") or object:IsA("BasePart") then
-            local n=normalize_name(object.Name)
-            if n:match("^%d+beegate$") or n:match("^beegate%d+$") or n:match("^gate%d+$") or n=="honeybeegate" then
-                local cf,size=zone_bounds(object)
-                if math.max(size.X,size.Z)<100 then
-                    local base=cf.Position-Vector3.new(0,size.Y/2,0)
-                    for _,v in ipairs({Vector3.new(1,0,0),Vector3.new(-1,0,0),Vector3.new(0,0,1),Vector3.new(0,0,-1)}) do
-                        local extent=v.X~=0 and size.X/2 or size.Z/2
-                        local d=cf:VectorToWorldSpace(v*(extent+5))
-                        sample(object.Name.." approach",base+Vector3.new(d.X,0,d.Z),8)
-                    end
+    -- Reuse only gate identities briefly. Approach geometry and floors are live.
+    local gates=route_cache.gates
+    if not gates or os.clock()>=route_cache.gateExpiry then
+        gates={}
+        for _,object in ipairs(workspace:GetDescendants()) do
+            if object:IsA("Model") or object:IsA("BasePart") then
+                local n=normalize_name(object.Name)
+                if n:match("^%d+beegate$") or n:match("^beegate%d+$") or n:match("^gate%d+$") or n=="honeybeegate" then
+                    gates[#gates+1]=object
+                end
+            end
+        end
+        route_cache.gates=gates
+        route_cache.gateExpiry=os.clock()+15
+    end
+    for _,object in ipairs(gates) do
+        if object.Parent and object:IsDescendantOf(workspace) then
+            local cf,size=zone_bounds(object)
+            if math.max(size.X,size.Z)<100 then
+                local base=cf.Position-Vector3.new(0,size.Y/2,0)
+                for _,v in ipairs({Vector3.new(1,0,0),Vector3.new(-1,0,0),Vector3.new(0,0,1),Vector3.new(0,0,-1)}) do
+                    local extent=v.X~=0 and size.X/2 or size.Z/2
+                    local d=cf:VectorToWorldSpace(v*(extent+5))
+                    sample(object.Name.." approach",base+Vector3.new(d.X,0,d.Z),8)
                 end
             end
         end
@@ -3276,6 +3300,16 @@ do
                 if (node.p-root.Position).Magnitude<=14 then nearby=true;break end
             end
         end
+        -- Rejoin a short known terrain route before paying for another native
+        -- probe. Each segment is still floor- and collision-tested as we walk.
+        if nearby and not returning and not arrived() and active() and landed()
+            and math.abs(fixed.Y-root.Position.Y)<=2 then
+            local direct=(fixed-root.Position).Magnitude
+            local reused=approach_field(humanoid,root,CFrame.new(fixed),Vector3.new(4,1,4),
+                current,15,target,true,nil,direct*1.15+6,nil,nil,nil,true)
+            if not active() then return end
+            if reused then reason="Reused terrain route" end
+        end
         if not arrived() then
             -- A field selection acts as a single virtual tap on the field center.
             navigation_status="Planning to "..name
@@ -3607,11 +3641,18 @@ local dig_generation=0
 local token_status="Idle"
 local convert_at_owned_hive
 
+session.statRefs={}
 local function read_stat(name)
+    local ref=session.statRefs[name]
+    if ref and ref.Parent and ref.Parent.Parent==player and ref.Parent.Name=="CoreStats" and ref.Name==name then return ref.Value end
+    session.statRefs[name]=nil
     for _,folder_name in ipairs({"CoreStats","Stats","leaderstats"}) do
         local stats=player:FindFirstChild(folder_name)
         local value=stats and stats:FindFirstChild(name)
-        if value and (value:IsA("IntValue") or value:IsA("NumberValue")) then return value.Value end
+        if value and (value:IsA("IntValue") or value:IsA("NumberValue")) then
+            if folder_name=="CoreStats" then session.statRefs[name]=value end
+            return value.Value
+        end
     end
     local value=player:GetAttribute(name)
     if type(value)=="number" then return value end
@@ -4534,8 +4575,9 @@ do
     function farm_region.sticker(cf,size,root,params,height,y,ignored,current)
         if not settings.farm_stickers then return end
         local best,cost
+        local now=os.clock()
         local function inspect(obj,named)
-            if (ignored[obj] or 0)>os.clock() then return end
+            if (ignored[obj] or 0)>now then return end
             local body=part(obj)
             if not body then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
@@ -4567,7 +4609,11 @@ do
         if name:find("coconut",1,true) or name:find("warningdisk",1,true)
             or name:find("warningdisc",1,true) or name=="warningcircle" or name=="combocircle" then return name end
     end
+    local tracking=false
+    local nextReconcile=0
     function farm_region.trackCoconuts(ui)
+        tracking=true
+        nextReconcile=0
         local function track(obj)
             if (obj:IsA("BasePart") or obj:IsA("Model") or obj:IsA("Attachment"))
                 and markerName(obj) then tracked[obj]=true end
@@ -4576,7 +4622,13 @@ do
         local removal=workspace.DescendantRemoving:Connect(function(obj)
             tracked[obj]=nil;reported[obj]=nil
         end)
-        ui.Destroying:Connect(function() connection:Disconnect();removal:Disconnect() end)
+        ui.Destroying:Connect(function()
+            tracking=false
+            table.clear(tracked)
+            table.clear(reported)
+            connection:Disconnect()
+            removal:Disconnect()
+        end)
         for _,parent in pairs({workspace:FindFirstChild("Particles"),workspace.CurrentCamera,
             workspace:FindFirstChild("Coconuts"),workspace:FindFirstChild("WarningDisks")}) do
             for _,obj in ipairs(parent:GetDescendants()) do track(obj) end
@@ -4596,12 +4648,13 @@ do
         if not settings.combo_coconuts then return end
         local best,bestCost
         local now=os.clock()
+        if tracking and now<nextReconcile and not next(tracked) then return end
         local bright,dark={},{}
         local function inspect(obj,paired)
             if (ignored[obj] or 0)>now then return end
             local name=markerName(obj)
             if not obj.Parent then return end
-            if not name then return end
+            if not name then tracked[obj]=nil;return end
             local disk=name:find("disk",1,true) or name:find("disc",1,true)
                 or name:find("circle",1,true) or name:find("warning",1,true)
             local body=part(obj)
@@ -4664,15 +4717,27 @@ do
             bestCost=cost
             best={obj=obj,point=point,combo=true,paired=paired,disk=not not disk,title="Combo coconut"}
         end
-        for obj in pairs(tracked) do inspect(obj) end
-        local particles=workspace:FindFirstChild("Particles")
-        if particles then
-            for _,obj in ipairs(particles:GetChildren()) do
-                if not tracked[obj] then inspect(obj) end
-                if obj.Name=="Coconuts" or obj.Name=="WarningDisks" then
-                    for _,child in ipairs(obj:GetChildren()) do if not tracked[child] then inspect(child) end end
+        -- New markers arrive via DescendantAdded. Reconcile objects that were
+        -- parented before they were named, without rescanning every movement tick.
+        if not tracking or now>=nextReconcile then
+            nextReconcile=now+.5
+            local function discover(obj)
+                if tracking then
+                    if markerName(obj) then tracked[obj]=true end
+                else inspect(obj) end
+            end
+            local particles=workspace:FindFirstChild("Particles")
+            if particles then
+                for _,obj in ipairs(particles:GetChildren()) do
+                    discover(obj)
+                    if obj.Name=="Coconuts" or obj.Name=="WarningDisks" then
+                        for _,child in ipairs(obj:GetChildren()) do discover(child) end
+                    end
                 end
             end
+        end
+        for obj in pairs(tracked) do
+            if obj.Parent then inspect(obj) else tracked[obj]=nil end
         end
         for _,lower in ipairs(bright) do
             for _,upper in ipairs(dark) do
@@ -4737,8 +4802,9 @@ do
             if not body or not body.Parent or (ignored[obj] or 0)>now then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
             local delta=pos-root.Position
-            local distance=Vector2.new(delta.X,delta.Z).Magnitude
-            if distance>32 or delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
+            local d2=delta.X*delta.X+delta.Z*delta.Z
+            if d2>1024 or delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
+            local distance=math.sqrt(d2)
             local projected=Vector3.new(pos.X,groundY+rootHeight,pos.Z)
             if not inside_farm(cf,size,projected,3) then return end
             if added[obj] then return end
@@ -4834,6 +4900,10 @@ do
         end
         if particles then
             for _,obj in ipairs(particles:GetChildren()) do
+                if obj:IsA("BasePart") then
+                    local p,r=obj.Position,root.Position
+                    if (p.X-r.X)^2+(p.Z-r.Z)^2>1024 then continue end
+                end
                 if obj.Name~="Petals" and obj.Name~="BloomPetals" and obj.Name~="PetalTokens" then petal(obj,false) end
                 local effect=effects[normalize_name(obj.Name)]
                 if not effect and (obj.Name=="WarningDisk" or obj.Name=="Mark") then
@@ -4876,6 +4946,7 @@ do
         if smart then
             -- Only inspect adjacent buckets. Nearby effects influence the route,
             -- never the saved token weights or the actual walk destination.
+            local cap=popping and 32 or 24
             for _,c in ipairs(candidates) do
                 local bonus=0
                 for row=-16,16,16 do
@@ -4890,24 +4961,40 @@ do
                                 local value=math.min(10,other.weight*.06)
                                 if popping and (other.key=="farm_bubbles" or other.key=="under_balloons") then value*=1.5 end
                                 bonus+=value*(1-d2/81)
+                                if bonus>=cap then break end
                             end
                         end
+                        if bonus>=cap then break end
                     end
+                    if bonus>=cap then break end
                 end
-                c.bonus=math.min(popping and 32 or 24,bonus)
+                c.bonus=math.min(cap,bonus)
                 c.rank+=c.bonus
             end
         end
-        table.sort(candidates,function(a,b)
+        if #candidates==0 then return end
+        local function ahead(a,b)
             if a.locked~=b.locked then return a.locked end
             if a.rank==b.rank then return a.index<b.index end
             return a.rank>b.rank
-        end)
-        for _,c in ipairs(candidates) do
+        end
+        local function reachable(c)
             local point=farm_floor(cf,size,c.point,params,rootHeight,groundY)
             if point and clear_farm_walk(root,point,params) then
                 c.point=point
-                return c
+                return true
+            end
+        end
+        -- The winner is usually reachable. Sort only when a fallback is needed.
+        local best=candidates[1]
+        for i=2,#candidates do
+            if ahead(candidates[i],best) then best=candidates[i] end
+        end
+        if reachable(best) then return best end
+        if #candidates>1 then
+            table.sort(candidates,ahead)
+            for i=2,#candidates do
+                if reachable(candidates[i]) then return candidates[i] end
             end
         end
     end
@@ -5626,6 +5713,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     local target_best=math.huge
     local last_move_refresh=0
     local catching,catchUntil,catchGoal,landingUntil
+    local nextSticker=0
     while farm_active(id) and player.Character==character and humanoid.Health>0 and target.Parent do
         local now=os.clock()
         if settings.field~=field_name then return "failed","Field changed" end
@@ -5638,7 +5726,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
         if not catch then
             landingUntil=nil
-            catch=farm_region.sticker(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
+            if catching or now>=nextSticker then
+                nextSticker=now+.2
+                catch=farm_region.sticker(full_cf,full_size,root,params,root_height,ground_y,ignored,catching)
+            end
         end
         local pollen,capacity,honey=backpack_stats()
         if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
@@ -7249,9 +7340,10 @@ do
     local function enqueue(obj)
         if running then queue[#queue+1]=obj end
     end
-    local function drain()
+    local function drain(dt)
         if head>#queue then return end
-        local deadline=os.clock()+.0015
+        -- Reduce scene filtering work on frames that already missed 40 FPS.
+        local deadline=os.clock()+((dt and dt>.025) and .00065 or .0015)
         local stop=math.min(#queue,head+249)
         while head<=stop do
             local obj=queue[head]
@@ -8552,6 +8644,15 @@ farm_region.trackCoconuts(gui)
 claim_hive(true)
 task.spawn(function()
     while gui.Parent and session.active do
+        local pollen,capacity,honey
+        if session.metrics.running or main.Visible then
+            pollen,capacity,honey=backpack_stats()
+            session.metrics.tick(pollen,honey)
+        end
+        if not main.Visible then
+            task.wait(.25)
+            continue
+        end
         local seconds=math.floor(os.clock()-started)
         timer.Text=string.format("Session: %02d:%02d:%02d",
             math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
@@ -8564,9 +8665,7 @@ task.spawn(function()
         farm_status_label.Text="Farming: "..farm_status
         farm_state_live.Text="Farming: "..farm_status
         hive_status_label.Text="Hive: "..hive_status
-        local pollen,capacity,honey=backpack_stats()
-        session.metrics.tick(pollen,honey)
-        if main.Visible and farming.Visible then session.supplies.render() end
+        if farming.Visible then session.supplies.render() end
         local function number_text(n) return n~=nil and string.format("%.0f",n) or "unavailable" end
         honey_label.Text=number_text(honey)
         pollen_label.Text=number_text(pollen).." / "..number_text(capacity)
