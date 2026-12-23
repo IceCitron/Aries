@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="performance-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="adaptive-patterns-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -161,6 +161,8 @@ session.visualOptions={
 settings.anti_lag=true
 settings.show_fps=true
 settings.smart_movement=true
+session.patterns={"Adaptive","Balanced","Bubble","Balloon","Buff","Stationary"}
+settings.farm_pattern="Adaptive"
 session.supplies={
     items={
         {"super","Super Smoothie",1200},{"extract","Blue Extract",600},{"oil","Oil",600},{"enzymes","Enzymes",600},
@@ -257,10 +259,11 @@ do
         if type(saved.quadrant)=="number" and saved.quadrant>=0 and saved.quadrant<=4 and saved.quadrant%1==0 then
             settings.quadrant=saved.quadrant
         end
+        if table.find(session.patterns,saved.farm_pattern) then settings.farm_pattern=saved.farm_pattern end
         if table.find(sprinkler_types,saved.sprinkler_type) then settings.sprinkler_type=saved.sprinkler_type end
     end
     function C.settings_snapshot()
-        local out={micro_reserve=settings.micro_reserve,balloon_size=settings.balloon_size,balloon_minutes=settings.balloon_minutes,blessing_seconds=settings.blessing_seconds,field=settings.field,field_position=settings.field_position,smiley_wait=settings.smiley_wait,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
+        local out={farm_pattern=settings.farm_pattern,micro_reserve=settings.micro_reserve,balloon_size=settings.balloon_size,balloon_minutes=settings.balloon_minutes,blessing_seconds=settings.blessing_seconds,field=settings.field,field_position=settings.field_position,smiley_wait=settings.smiley_wait,quadrant=settings.quadrant,sprinkler_type=settings.sprinkler_type}
         for key in pairs(limits) do out[key]=settings[key] end
         for _,key in ipairs(allowed) do out[key]=settings[key] end
         return out
@@ -4007,6 +4010,43 @@ end
 -- Farm region and sprinkler lifecycle. Coordinates are local to the
 -- actual FlowerZone, so rotated fields and unequal sides work naturally.
 local farm_region={positions={"Center","North","Northeast","East","Southeast","South","Southwest","West","Northwest"}}
+-- Reorder the same floor-checked points in field space. No extra raycasts
+-- when Adaptive changes strategy or the user switches during a run.
+function farm_region.orderPattern(points,cf,size,mode)
+    if mode=="Stationary" then return {} end
+    if mode=="Balanced" or #points<2 then return points end
+    local ordered={}
+    local cols=math.clamp(math.ceil(size.X/13),3,8)
+    local rows=math.clamp(math.ceil(size.Z/13),3,8)
+    for index,p in ipairs(points) do
+        local q=cf:PointToObjectSpace(p)
+        local x=q.X/math.max(1,size.X-10)+.5
+        local z=q.Z/math.max(1,size.Z-10)+.5
+        local col=math.round(x*(cols-1))
+        local row=math.round(z*(rows-1))
+        local key
+        if mode=="Bubble" then
+            -- Sweep across the rows in alternating columns.
+            key=col*rows+(col%2==0 and row or rows-1-row)
+        else
+            -- Search from the center outward, visiting each square ring in order.
+            local u,v=col-(cols-1)*.5,row-(rows-1)*.5
+            local radius=math.max(math.abs(u),math.abs(v))
+            key=radius*16+math.atan2(v,u)
+        end
+        ordered[#ordered+1]={p=p,key=key,index=index}
+    end
+    table.sort(ordered,function(a,b)
+        if a.key==b.key then return a.index<b.index end
+        return a.key<b.key
+    end)
+    local out={}
+    -- Stay close to the center between balloons, but retain a fallback for
+    -- sparse grids. A visible own balloon can still pull us across the region.
+    local limit=mode=="Balloon" and math.min(9,#ordered) or #ordered
+    for i=1,limit do out[i]=ordered[i].p end
+    return out
+end
 function farm_region.near(cf,size,index)
     local axis=({{0,0},{0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1}})[index]
     local w,d=math.min(size.X,36),math.min(size.Z,36)
@@ -4788,6 +4828,44 @@ do
         F.activePop=not not active
         return phase=="Active"
     end
+    -- Decide from eligible targets in this scan, never from the whole server.
+    -- React to Pop Star and buff deadlines immediately. Briefly retain a pattern
+    -- between pickups so disappearing effects do not cause a turn every scan.
+    function farm_region.choosePattern(now,popping,recovering,bubbles,balloons,urgent,buffs)
+        local F=farm_region
+        local selected=settings.farm_pattern
+        local mode,reason=selected,"Manual"
+        if selected=="Adaptive" then
+            local immediate=false
+            if popping and bubbles>0 then
+                mode,reason,immediate="Bubble","Pop Star",true
+            elseif urgent or (recovering and buffs>0) then
+                mode,reason,immediate="Buff",urgent and "Buff expiring" or "Pop Star recovery",true
+            elseif bubbles>=3 then
+                mode,reason="Bubble","Nearby bubbles"
+            elseif balloons>0 then
+                mode,reason="Balloon","Own balloon nearby"
+            else
+                mode,reason="Balanced","General collection"
+            end
+            if not immediate and F.selectedPattern==selected and F.pattern~=mode
+                and F.pattern~="Balanced" and now<(F.patternUntil or 0) then
+                local enabled=(F.pattern=="Bubble" and settings.farm_bubbles)
+                    or (F.pattern=="Balloon" and settings.under_balloons)
+                    or (F.pattern=="Buff" and (settings.tokens or settings.farm_dupes or settings.farm_petals))
+                if enabled then return F.pattern end
+            end
+        end
+        if F.pattern~=mode or F.selectedPattern~=selected then
+            F.patternUntil=now+1.5
+            F.selectedPattern,F.pattern=selected,mode
+            if session.diagnostics then
+                session.diagnostics.record("farm","pattern_change",{selected=selected,mode=mode,reason=reason})
+            end
+        end
+        F.patternReason=reason
+        return mode
+    end
     function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
         local now=os.clock()
         local candidates,cells,added={},{},{}
@@ -4798,27 +4876,41 @@ do
         local particles=workspace:FindFirstChild("Particles")
         local popping=farm_region.updatePop(now,levels,particles)
         local recovering=farm_region.phase=="Recovery"
-        local function consider(obj,body,key,title,weight,hold,high,locked)
+        local stats=farm_region.stats
+        if stats and stats.running then stats.observe(popping,levels) end
+        if settings.farm_pattern=="Stationary" then
+            farm_region.choosePattern(now,popping,recovering,0,0,false,0)
+            return
+        end
+        local bubbles,balloons,buffs,urgent=0,0,0,false
+        local function consider(obj,body,key,title,weight,hold,high,locked,buff,fraction)
             if not body or not body.Parent or (ignored[obj] or 0)>now then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
             local delta=pos-root.Position
             local d2=delta.X*delta.X+delta.Z*delta.Z
-            if d2>1024 or delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
+            if d2>1024 and not (key=="under_balloons" and settings.farm_pattern=="Balloon") then return end
+            if delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
             local distance=math.sqrt(d2)
             local projected=Vector3.new(pos.X,groundY+rootHeight,pos.Z)
             if not inside_farm(cf,size,projected,3) then return end
             if added[obj] then return end
             added[obj]=true
+            if key=="farm_bubbles" then bubbles+=1
+            elseif key=="under_balloons" then balloons+=1
+            elseif buff and not locked then
+                buffs+=1
+                if fraction and fraction<=.25 then urgent=true end
+            end
             local rank=(weight-1)*.30-distance+(obj==current and 5 or 0)
             local c={obj=obj,body=body,key=key,title=title,weight=weight,point=projected,
-                hold=hold,rank=rank,locked=locked==true,index=#candidates+1}
+                hold=hold,rank=rank,locked=locked==true,index=#candidates+1,buff=buff,fraction=fraction}
             candidates[c.index]=c
             if smart then
                 if speed>4 and distance>2 then
                     c.rank+=3*(velocity.X*delta.X+velocity.Z*delta.Z)/(speed*distance)
                 end
-                -- Local coordinates stay within 32 studs. A stride of 16 separates rows.
-                c.cell=math.floor(delta.X/9)*16+math.floor(delta.Z/9)
+                -- Leave room for distant own balloons in the selected field.
+                c.cell=math.floor(delta.X/9)*128+math.floor(delta.Z/9)
                 local bucket=cells[c.cell] or {}
                 cells[c.cell]=bucket
                 if #bucket<6 then bucket[#bucket+1]=c end
@@ -4834,7 +4926,7 @@ do
             local bonus=fraction and math.floor(330*(1-fraction)^2+.5) or 0
             local title=id=="petal" and "Petal" or id:sub(1,1):upper()..id:sub(2,-6).." petal"
             if bonus>0 then title=title.." | Buff +"..bonus end
-            consider(obj,body,"farm_petals",title,160+bonus,nil,false)
+            consider(obj,body,"farm_petals",title,160+bonus,nil,false,false,true,fraction)
         end
         if settings.farm_petals then
             for _,parent in pairs({workspace,particles,workspace.CurrentCamera}) do
@@ -4877,7 +4969,7 @@ do
                 title=title.." | Buff +"..bonus
             end
             if entry.locked then weight=entry[4] end
-            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe,entry.locked)
+            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe,entry.locked,entry[3]=="Boosts" or fraction~=nil,fraction)
         end
         local collectibles=workspace:FindFirstChild("Collectibles")
         if collectibles and (settings.tokens or settings.farm_dupes or settings.farm_petals) then
@@ -4941,15 +5033,29 @@ do
                 end
             end
         end
-        local stats=farm_region.stats
-        if stats and stats.running then stats.observe(popping~=nil and popping~=false,levels) end
+        local mode=farm_region.choosePattern(now,popping,recovering,bubbles,balloons,urgent,buffs)
+        -- Bonuses affect destination ranking only. Saved weights, expiry bonuses
+        -- and the separate locked Token Link tier are unchanged.
+        if mode~="Balanced" then
+            for _,c in ipairs(candidates) do
+                if c.locked then continue end
+                if mode=="Bubble" and c.key=="farm_bubbles" then
+                    c.rank+=36
+                elseif mode=="Balloon" and c.key=="under_balloons" then
+                    c.rank+=58
+                    c.hold=3
+                elseif mode=="Buff" and c.buff then
+                    c.rank+=30+24*(1-(c.fraction or 1))
+                end
+            end
+        end
         if smart then
             -- Only inspect adjacent buckets. Nearby effects influence the route,
             -- never the saved token weights or the actual walk destination.
             local cap=popping and 32 or 24
             for _,c in ipairs(candidates) do
                 local bonus=0
-                for row=-16,16,16 do
+                for row=-128,128,128 do
                     for col=-1,1 do
                         local bucket=cells[c.cell+row+col]
                         if not bucket then continue end
@@ -4959,7 +5065,10 @@ do
                             local d2=dx*dx+dz*dz
                             if d2<81 then
                                 local value=math.min(10,other.weight*.06)
-                                if popping and (other.key=="farm_bubbles" or other.key=="under_balloons") then value*=1.5 end
+                                if mode=="Bubble" and other.key=="farm_bubbles" then value*=2
+                                elseif mode=="Balloon" and other.key=="under_balloons" then value*=3
+                                elseif mode=="Buff" and other.buff then value*=1.5
+                                elseif popping and (other.key=="farm_bubbles" or other.key=="under_balloons") then value*=1.5 end
                                 bonus+=value*(1-d2/81)
                                 if bonus>=cap then break end
                             end
@@ -5663,7 +5772,15 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     if not cf then return "reenter",why or "Anchor unavailable" end
     if not farm_active(id) then return "failed","Stopped" end
     session.gathering=id
-    local pattern=make_farm_pattern(cf,size,params,root_height,ground_y)
+    local selected=settings.farm_pattern
+    local grid=selected~="Stationary" and make_farm_pattern(cf,size,params,root_height,ground_y) or nil
+    local pattern=grid or {}
+    local routes={Balanced=grid}
+    local routeMode
+    if selected=="Stationary" then
+        region_state.rest=region_state.rest or root.Position
+        humanoid:MoveTo(root.Position)
+    else region_state.rest=nil end
     session.diagnostics.record("farm","gather_ready",{id=id,field=field_name,region=region_state.label,pattern_points=#pattern,position=session.diagnostics.vec(root.Position),ground_y=ground_y,sprinkler=region_state.sprinkler_status})
     -- A missing roaming grid must not prevent collector activation.
     -- Try nearby floor samples and keep digging in place if none are safe.
@@ -5687,10 +5804,20 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     end
     local ignored=setmetatable({},{__mode="k"})
     local pattern_index=1
-    local closest=math.huge
-    for index,p in ipairs(pattern) do
-        local distance=(p-root.Position).Magnitude
-        if distance<closest then closest=distance;pattern_index=index end
+    local function setRoute(mode)
+        if routeMode==mode then return end
+        if not grid then
+            grid=make_farm_pattern(cf,size,params,root_height,ground_y)
+            routes.Balanced=grid
+        end
+        routes[mode]=routes[mode] or farm_region.orderPattern(grid,cf,size,mode)
+        pattern,routeMode,pattern_index=routes[mode],mode,1
+        if mode=="Buff" then return end
+        local closest=math.huge
+        for index,p in ipairs(pattern) do
+            local distance=(p-root.Position).Magnitude
+            if distance<closest then closest=distance;pattern_index=index end
+        end
     end
     local target_point,focus,holdUntil
     local seen=setmetatable({},{__mode="k"})
@@ -5859,6 +5986,13 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             task.wait(.05)
             continue
         end
+        if selected~=settings.farm_pattern then
+            selected=settings.farm_pattern
+            region_state.rest=selected=="Stationary" and root.Position or nil
+            target_point,focus,holdUntil,routeMode=nil,nil,nil,nil
+            next_token_scan,next_roam_retry,consecutive_blocked=0,0,0
+            humanoid:MoveTo(root.Position)
+        end
         if focus and (not focus.obj.Parent or not focus.body.Parent or not settings[focus.key]) then
             target_point,focus,holdUntil=nil,nil,nil
             next_token_scan=0
@@ -5874,6 +6008,12 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 if not holdUntil or now>=holdUntil then
                     if focus then
                         ignored[focus.obj]=now+(focus.hold and 1 or 5)
+                        if focus.key=="under_balloons" and farm_region.pattern=="Balloon" then
+                            -- Other pickups can still interrupt. Don't walk off to a grid
+                            -- point while this balloon is on its one-second revisit delay.
+                            next_roam_retry=now+1.4
+                            farm_region.patternUntil=now+1.4
+                        end
                         if focus.key=="tokens" or focus.key=="farm_dupes" then farm_token_visits+=1 end
                         if farm_region.stats then farm_region.stats.visit(focus) end
                     end
@@ -5901,9 +6041,16 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             humanoid:MoveTo(root.Position)
         end
         if now>=next_token_scan and not (holdUntil and focus and focus.key=="farm_dupes") then
-            next_token_scan=now+.3
+            next_token_scan=now+(selected=="Stationary" and 1 or .3)
             local pick=farm_region.pick(cf,size,root,params,root_height,ignored,ground_y,focus and focus.obj,seen)
             local same=pick and focus and pick.obj==focus.obj
+            if same then
+                focus.bonus=pick.bonus
+                if focus.hold~=pick.hold then
+                    focus.hold=pick.hold
+                    if holdUntil then holdUntil=math.min(holdUntil,now+(pick.hold or 0)) end
+                end
+            end
             if same and pick.weight~=focus.weight then
                 focus.weight,focus.title=pick.weight,pick.title
                 token_status=pick.title.." | Weight "..pick.weight
@@ -5917,12 +6064,27 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 focus,target_point,holdUntil=pick,pick.point,nil
                 token_status=pick.title.." | Weight "..pick.weight
                 session.diagnostics.record("farm","move_target",{kind=pick.key,name=pick.title,target=session.diagnostics.vec(pick.point),priority=pick.weight,cluster_bonus=pick.bonus})
-                target_deadline=now+5
-                target_best=(root.Position-pick.point).Magnitude;target_progress_at=now;last_move_refresh=now
+                target_best=(root.Position-pick.point).Magnitude
+                target_deadline=now+math.clamp(target_best/math.max(humanoid.WalkSpeed or 16,1)+3,5,10)
+                target_progress_at=now;last_move_refresh=now
                 humanoid:MoveTo(pick.point)
-            elseif not focus then token_status="Scanning field" end
+            elseif not focus then token_status=selected=="Stationary" and "Holding position" or "Scanning field" end
         end
-        if not target_point and now>=next_roam_retry then
+        if selected=="Stationary" then
+            -- Return to the original spot after an enabled special pickup.
+            local rest=region_state.rest
+            if rest and not target_point and now>=next_roam_retry and (root.Position-rest).Magnitude>3 then
+                next_roam_retry=now+2
+                if inside_farm(cf,size,rest,0) and clear_farm_walk(root,rest,params) then
+                    target_point=rest
+                    target_best=(root.Position-rest).Magnitude
+                    target_deadline=now+math.clamp(target_best/math.max(humanoid.WalkSpeed,1)+3,4,10)
+                    target_progress_at,last_move_refresh=now,now
+                    humanoid:MoveTo(rest)
+                end
+            end
+        elseif not target_point and now>=next_roam_retry then
+            setRoute(farm_region.pattern or "Balanced")
             for _=1,#pattern do
                 local p=pattern[pattern_index]
                 pattern_index=pattern_index%#pattern+1
@@ -5953,6 +6115,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         if now>=next_status then
             next_status=now+.5
             local prefix=focus and focus.title or (target_point and "Digging + roaming" or "Digging in place")
+            prefix=(farm_region.pattern or selected).." | "..prefix
             farm_status=prefix.." | "..field_name.." / "..(region_state.label or "Field").." | "..(region_state.sprinkler_status or "").." | "..farm_attempts.." activations | "..dig_method
             if facing.status~="Idle" then farm_status=farm_status.." | "..facing.status end
             if stats_pending then farm_status=farm_status.." | Capacity/stats unknown; conversion waiting" end
@@ -5997,6 +6160,7 @@ local function start_farming()
     session.supplies.rolls=0
     session.supplies.nextCheck=os.clock()+5
     farm_region.phase,farm_region.recoverUntil,farm_region.buffAt=nil,nil,nil
+    farm_region.pattern,farm_region.selectedPattern,farm_region.patternReason=nil,nil,nil
     farm_region.lastTrip,farm_region.nextBalloon=os.clock(),0
     farm_region.amountNow,farm_region.balloonStatus,farm_region.blessing=nil,nil,nil
     dig_method="Detecting collector"
@@ -6863,7 +7027,7 @@ local farming=new_page("Farming")
 do
     local page=new_page("Statistics")
     local M=session.metrics
-    local _,header=card(page,"",60)
+    local _,header=card(page,"",86)
     local _,income=card(page,"",86)
     local _,time=card(page,"",76)
     local _,moves=card(page,"",88)
@@ -6893,6 +7057,11 @@ do
         end
         header.Text=(M.running and "Running" or d.elapsed>0 and "Stopped" or "Ready").."   •   "..duration(d.elapsed)..
             "\n"..d.field.."   •   "..d.mode.." movement"
+        local pattern=settings.farm_pattern
+        if pattern=="Adaptive" and farm_region.pattern and farm_region.selectedPattern==pattern then
+            pattern..=" → "..farm_region.pattern.."  ·  "..farm_region.patternReason
+        end
+        header.Text..="\nPattern    "..pattern
         income.Text="Net honey / hour    "..(d.elapsed<10 and "Waiting for 10s" or amount(net and net*3600/d.elapsed))..
             "\nNet honey    "..amount(net).."     •     Pollen / sec    "..amount(d.elapsed>0 and d.pollen/d.elapsed or nil)..
             "\nConversions    "..(farm_cycles-d.cycles)
@@ -7083,7 +7252,7 @@ do
             field=settings.field,options=options,menu_visible=main.Visible,
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
-            farm={supplies=session.supplies.status,field_boost=session.supplies.fieldStatus,last_item=session.supplies.last,dice_rolls=session.supplies.rolls,phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
+            farm={pattern=farm_region.pattern,pattern_reason=farm_region.patternReason,supplies=session.supplies.status,field_boost=session.supplies.fieldStatus,last_item=session.supplies.last,dice_rolls=session.supplies.rolls,phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
                 queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
                 facing=facing.status,orientation_controller=facing.gyro~=nil},
             hive={status=hive_status,claiming=session.hive_claim_active==true},
@@ -8068,6 +8237,77 @@ do
         local line=label(panel,text,UDim2.new(1,-10,0,34))
         line.TextSize=11;line.TextWrapped=true;line.TextColor3=colors.muted
     end
+    local function picker(title,labels,read,write,multi,weighted)
+        local headerButton=action(panel,"")
+        local rows={}
+        local open=false
+        local function refresh()
+            local count,chosen=0,nil
+            for index,button in ipairs(rows) do
+                local selected=read(index)
+                if selected then count+=1;chosen=labels[index] end
+                button.Text=(selected and "✓  " or "")..labels[index]
+                button.BackgroundColor3=selected and colors.accent or colors.card
+                button.TextColor3=selected and colors.background or colors.text
+                button.Visible=open
+                if weighted and weighted[index].locked then button.Text=labels[index].."  ·  500 (locked)" end
+                if weighted then
+                    local value=button:FindFirstChild("Weight")
+                    if value and not value:IsFocused() then value.Text=tostring(token_priority[weighted[index][1]]) end
+                end
+            end
+            local summary=multi and (count.." / "..#labels) or chosen or "Choose"
+            headerButton.Text=title.."  ·  "..summary.."  "..(open and "−" or "+")
+        end
+        for i,titleText in ipairs(labels) do
+            local button=action(panel,titleText)
+            rows[i]=button
+            if weighted and weighted[i].locked then button.Interactable=false end
+            if weighted and not weighted[i].locked then
+                button.TextXAlignment=Enum.TextXAlignment.Left
+                make("UIPadding",button,{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,72)})
+                local id=weighted[i][1]
+                local value=make("TextBox",button,{Name="Weight",Size=UDim2.fromOffset(54,30),
+                    Position=UDim2.new(1,9,.5,-15),BackgroundColor3=colors.sidebar,TextColor3=colors.text,
+                    Font=Enum.Font.GothamMedium,TextSize=13,Text=tostring(token_priority[id]),ClearTextOnFocus=true})
+                rounded(value,6)
+                value.FocusLost:Connect(function()
+                    local n=tonumber(value.Text)
+                    if n and n==n and math.abs(n)<math.huge then
+                        token_priority[id]=math.clamp(math.floor(n+.5),1,200)
+                        write(i,true)
+                        config_store.changed(true)
+                    end
+                    value.Text=tostring(token_priority[id])
+                    refresh()
+                end)
+            end
+            button.Activated:Connect(function()
+                write(i,not read(i))
+                if not multi then open=false end
+                config_store.changed(true)
+                refresh()
+            end)
+        end
+        headerButton.Activated:Connect(function() open=not open;refresh() end)
+        if weighted then farming:GetPropertyChangedSignal("Visible"):Connect(function() if farming.Visible then refresh() end end) end
+        refresh()
+    end
+    local hints={
+        Adaptive="Switch between bubbles, expiring buffs, own balloons and balanced collection as targets change.",
+        Balanced="Use the original row sweep and your normal token weights.",
+        Bubble="Sweep in columns and favor bubbles. Enable Farm bubbles for bubble targets.",
+        Balloon="Favor your own balloons and linger underneath. Enable Farm under balloons for balloon targets.",
+        Buff="Search from the center out. Favor buff tokens and petals, especially when timers run low.",
+        Stationary="Dig in place. Enabled combo catches, stickers, conversion and scheduled trips can still move you."
+    }
+    local hint
+    picker("Farming pattern",session.patterns,function(i)return settings.farm_pattern==session.patterns[i] end,function(i)
+        settings.farm_pattern=session.patterns[i]
+        hint.Text=hints[settings.farm_pattern]
+    end,false)
+    hint=label(panel,hints[settings.farm_pattern],UDim2.new(1,-10,0,46))
+    hint.TextSize=11;hint.TextWrapped=true;hint.TextColor3=colors.muted
     toggle(panel,"Intelligent movement","smart_movement")
     note("Favor nearby groups of pickups and avoid sharp turns. Switch off for individual targeting.")
     toggle(panel,"Auto buff token priority","buff_priority")
@@ -8129,62 +8369,6 @@ do
         if on then settings.anchor=false;config_store.changed(true) end
         changed()
     end)
-    local function picker(title,labels,read,write,multi,weighted)
-        local headerButton=action(panel,"")
-        local rows={}
-        local open=false
-        local function refresh()
-            local count=0
-            for index,button in ipairs(rows) do
-                local selected=read(index)
-                if selected then count+=1 end
-                button.Text=(selected and "✓  " or "")..labels[index]
-                button.BackgroundColor3=selected and colors.accent or colors.card
-                button.TextColor3=selected and colors.background or colors.text
-                button.Visible=open
-                if weighted and weighted[index].locked then button.Text=labels[index].."  ·  500 (locked)" end
-                if weighted then
-                    local value=button:FindFirstChild("Weight")
-                    if value and not value:IsFocused() then value.Text=tostring(token_priority[weighted[index][1]]) end
-                end
-            end
-            local summary=multi and (count.." / "..#labels) or farm_region.positions[settings.field_position]
-            headerButton.Text=title.."  ·  "..summary.."  "..(open and "−" or "+")
-        end
-        for i,titleText in ipairs(labels) do
-            local button=action(panel,titleText)
-            rows[i]=button
-            if weighted and weighted[i].locked then button.Interactable=false end
-            if weighted and not weighted[i].locked then
-                button.TextXAlignment=Enum.TextXAlignment.Left
-                make("UIPadding",button,{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,72)})
-                local id=weighted[i][1]
-                local value=make("TextBox",button,{Name="Weight",Size=UDim2.fromOffset(54,30),
-                    Position=UDim2.new(1,9,.5,-15),BackgroundColor3=colors.sidebar,TextColor3=colors.text,
-                    Font=Enum.Font.GothamMedium,TextSize=13,Text=tostring(token_priority[id]),ClearTextOnFocus=true})
-                rounded(value,6)
-                value.FocusLost:Connect(function()
-                    local n=tonumber(value.Text)
-                    if n and n==n and math.abs(n)<math.huge then
-                        token_priority[id]=math.clamp(math.floor(n+.5),1,200)
-                        write(i,true)
-                        config_store.changed(true)
-                    end
-                    value.Text=tostring(token_priority[id])
-                    refresh()
-                end)
-            end
-            button.Activated:Connect(function()
-                write(i,not read(i))
-                if not multi then open=false end
-                config_store.changed(true)
-                refresh()
-            end)
-        end
-        headerButton.Activated:Connect(function() open=not open;refresh() end)
-        if weighted then farming:GetPropertyChangedSignal("Visible"):Connect(function() if farming.Visible then refresh() end end) end
-        refresh()
-    end
     picker("Field position",farm_region.positions,function(i)return settings.field_position==i end,function(i)
         settings.field_position=i
         if settings.near_position then changed() end
