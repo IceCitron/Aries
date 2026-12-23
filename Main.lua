@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="nectar-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tide-popper-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -162,6 +162,7 @@ settings.anti_lag=true
 settings.show_fps=true
 settings.smart_movement=true
 settings.auto_nectar=true
+settings.tide_popper=true
 session.patterns={"Adaptive","Balanced","Bubble","Balloon","Buff","Stationary"}
 settings.farm_pattern="Adaptive"
 session.supplies={
@@ -200,7 +201,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_supplies","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_supplies","tide_popper","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local limits={dice_type=4,dice_limit=20,keep_dice=1000}
     for _,item in ipairs(session.supplies.items) do
         table.insert(allowed,"use_"..item[1])
@@ -3717,6 +3718,12 @@ do
         return nil
     end
     F.own_balloon=own_balloon
+    function F.golden(obj)
+        return obj:GetAttribute("Golden")==true or obj:GetAttribute("IsGolden")==true
+            or obj:GetAttribute("BalloonType")=="Golden" or obj:GetAttribute("BubbleType")=="Golden"
+            or obj.Name=="GoldenBubble" or obj.Name=="Golden Bubble"
+            or obj.Name=="GoldenBalloon" or obj.Name=="Golden Balloon"
+    end
     local function eligible(part,root,cf,size,kind)
         if not part or not part.Parent or not part:IsA("BasePart") then return nil end
         local delta=part.Position-root.Position
@@ -3729,9 +3736,33 @@ do
     end
     local function scan(root,cf,size)
         local best,kind,best_score
-        local function consider(part,category)
+        local tide=settings.tide_popper and F.tide
+        -- Score directions in the existing facing scan. A sector with several
+        -- aligned targets can beat the nearest single bubble in another direction.
+        local lanes=tide and tide.enabled and {} or nil
+        local function consider(part,category,model)
             local distance=eligible(part,root,cf,size,category)
             if not distance then return end
+            if lanes then
+                local bubble=category=="Bubble"
+                local own=bubble and own_balloon(model)
+                if bubble and own==false then return end
+                local delta=part.Position-root.Position
+                local bin=math.floor(math.atan2(delta.Z,delta.X)*12/math.pi+.5)%24
+                local lane=lanes[bin] or {score=0,top=0}
+                lanes[bin]=lane
+                local value=bubble and (tide.surge and 2 or 3) or (tide.surge and 5 or 1)
+                if own then value*=1.2 end
+                if F.golden(model) or (part~=model and F.golden(part)) then
+                    if bubble then value*=2
+                    elseif not tide.blessing or tide.blessing<14400 then value*=1.8 end
+                end
+                value*=24/(24+distance)
+                if part==F.target then value*=1.12 end
+                lane.score+=value
+                if value>lane.top then lane.top,lane.part,lane.kind=value,part,category end
+                return
+            end
             -- Near bubbles get a small preference; retain a valid current
             -- target unless a meaningfully better one appears.
             local score=distance+(category=="Balloon" and 3 or 0)-(part==F.target and 4 or 0)
@@ -3741,9 +3772,9 @@ do
             local particles=workspace:FindFirstChild("Particles")
             if particles then
                 for _,obj in ipairs(particles:GetChildren()) do
-                    if obj.Name=="Bubble" then
-                        if obj:IsA("BasePart") then consider(obj,"Bubble")
-                        elseif obj:IsA("Model") then consider(obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true),"Bubble") end
+                    if obj.Name=="Bubble" or (lanes and (obj.Name=="GoldenBubble" or obj.Name=="Golden Bubble")) then
+                        if obj:IsA("BasePart") then consider(obj,"Bubble",obj)
+                        elseif obj:IsA("Model") then consider(obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart",true),"Bubble",obj) end
                     end
                 end
             end
@@ -3756,9 +3787,16 @@ do
                     if own_balloon(model) then
                         local body=model:FindFirstChild("BalloonBody") or model:FindFirstChild("BalloonRoot")
                         if not body or not body:IsA("BasePart") then body=model:FindFirstChildWhichIsA("BasePart",true) end
-                        consider(body,"Balloon")
+                        consider(body,"Balloon",model)
                     end
                 end
+            end
+        end
+        if lanes then
+            for bin,lane in pairs(lanes) do
+                local left,right=lanes[(bin-1)%24],lanes[(bin+1)%24]
+                local score=lane.score+.35*((left and left.score or 0)+(right and right.score or 0))
+                if not best_score or score>best_score then best,kind,best_score=lane.part,lane.kind,score end
             end
         end
         return best,kind
@@ -3772,7 +3810,7 @@ do
         local enabled=F.kind=="Bubble" and settings.face_bubbles or F.kind=="Balloon" and settings.face_balloons
         if now>=F.next_scan or (F.target and (not enabled or not eligible(F.target,root,cf,size,F.kind))) then
             F.target,F.kind=scan(root,cf,size)
-            F.next_scan=now+.35
+            F.next_scan=now+((F.tide and F.tide.surge) and .22 or .35)
         end
         if not F.target then
             if F.gyro then F.release();F.next_scan=now+.35 end
@@ -3801,7 +3839,7 @@ do
         else
             F.gyro.CFrame=goal
         end
-        F.status="Facing "..F.kind
+        F.status=((F.tide and F.tide.enabled) and "Tide aim · " or "Facing ")..F.kind
     end
 end
 local function release_collector()
@@ -4541,9 +4579,76 @@ do
             if f then return f*duration end
         end
     end
+    -- Tide Popper is driven by the equipped collector and live buff signals.
+    -- Never infer power or surge activations from bubble visits or input attempts.
+    local tide={phase="Waiting"}
+    facing.tide=tide
+    local function tideStacks(tile)
+        for _,key in ipairs({"Stacks","Stack","Count","Combo"}) do
+            local n=tonumber(tile:GetAttribute(key))
+            if n and n>=0 and n<=500 then return n end
+        end
+        for _,label in ipairs(tile:GetDescendants()) do
+            if label:IsA("TextLabel") and label.Visible then
+                local text=label.Text:lower()
+                local n=tonumber(text:match("^%s*x?%s*(%d+)%s*x?%s*$") or text:match("(%d+)%s*/%s*500") or "")
+                if n and n<=500 then return n end
+            end
+        end
+    end
+    local function collectorName()
+        local character=player.Character
+        local tool=character and character:FindFirstChildWhichIsA("Tool")
+        if tool then
+            local name=normalize_name(tostring(tool:GetAttribute("CollectorName") or tool.Name))
+            if name~="collector" and name~="tool" then return name end
+        end
+        if character and (character:FindFirstChild("Tide Popper") or character:FindFirstChild("TidePopper")) then return "tidepopper" end
+        local name=player:GetAttribute("EquippedCollector") or player:GetAttribute("Collector")
+        if type(name)=="string" and name~="" then return normalize_name(name) end
+        for _,folder in pairs({player,player:FindFirstChild("CoreStats"),player:FindFirstChild("Stats")}) do
+            local value=folder:FindFirstChild("EquippedCollector") or folder:FindFirstChild("Collector")
+            if value and value:IsA("StringValue") and value.Value~="" then return normalize_name(value.Value) end
+        end
+    end
+    function tide.reset()
+        tide.enabled,tide.surge,tide.nearFull=false,false,false
+        tide.power,tide.seconds,tide.blessing,tide.source=nil,nil,nil,nil
+        tide.phase=settings.tide_popper and "Waiting" or "Off"
+        facing.next_scan=0
+    end
+    function tide.update(levels)
+        if not settings.tide_popper then
+            if tide.phase~="Off" then tide.reset() end
+            return
+        end
+        local name=collectorName()
+        local power=levels.tidePower or tonumber(player:GetAttribute("TidePower"))
+        local seconds=levels.surgeSeconds or tonumber(player:GetAttribute("TidalSurgeTimeLeft"))
+        local blessing=levels.tideBlessing or tonumber(player:GetAttribute("TideBlessingTimeLeft"))
+        local surge=player:GetAttribute("TidalSurgeActive")
+        if surge==nil then surge=levels.surge or (seconds and seconds>0) end
+        local signal=levels.tideTile or (power and power>0) or surge or (blessing and blessing>0)
+        local detected=name=="tidepopper" or (not name and signal)
+        local old=tide.phase
+        tide.enabled=not not detected
+        tide.source=detected and (name and "Collector" or "Buff") or nil
+        tide.surge=tide.enabled and not not surge
+        tide.power=tide.enabled and not tide.surge and power and math.clamp(math.floor(power),0,500) or nil
+        tide.seconds=tide.surge and seconds and math.max(0,seconds) or nil
+        tide.blessing=tide.enabled and blessing and math.clamp(blessing,0,14400) or nil
+        tide.nearFull=tide.power~=nil and tide.power>=400
+        tide.phase=not tide.enabled and "Not detected" or tide.surge and "Tidal Surge" or tide.nearFull and "Near surge" or "Charging"
+        if old~=tide.phase then
+            facing.next_scan=0
+            if session.diagnostics then
+                session.diagnostics.record("farm","tide_phase",{phase=tide.phase,power=tide.power,seconds=tide.seconds,source=tide.source})
+            end
+        end
+    end
     function farm_region.buffLevels()
         local levels={}
-        if not (settings.buff_priority or settings.auto_pop or settings.smart_balloon) then return levels end
+        if not (settings.buff_priority or settings.auto_pop or settings.smart_balloon or settings.tide_popper) then return levels end
         local screen=pg:FindFirstChild("ScreenGui")
         if not screen or (not screen.Enabled and not (settings.anti_lag and settings.hide_bss)) then return levels end
         for _,grid in ipairs(screen:GetChildren()) do
@@ -4552,6 +4657,26 @@ do
             for _,tile in ipairs(grid:GetChildren()) do
                 if not tile:IsA("GuiObject") or not tile.Visible then continue end
                 local name=normalize_name(tostring(tile:GetAttribute("BuffName") or tile.Name))
+                if settings.tide_popper then
+                    local key=name
+                    if not key:find("tid",1,true) then
+                        local title=tile:FindFirstChild("Title")
+                        if title and title:IsA("TextLabel") then key=normalize_name(title.Text) end
+                    end
+                    if key=="tidepower" then
+                        levels.tideTile=true
+                        levels.tidePower=tideStacks(tile)
+                    elseif key=="tidalsurge" or key=="tidesurge" then
+                        levels.surgeSeconds=remainingSeconds(tile)
+                        levels.surge=levels.surgeSeconds==nil or levels.surgeSeconds>0
+                    elseif key=="tideblessing" then
+                        levels.tideBlessing=remainingSeconds(tile)
+                        if not levels.tideBlessing then
+                            local fraction=timer(tile,14400)
+                            if fraction then levels.tideBlessing=fraction*14400 end
+                        end
+                    end
+                end
                 if name=="popstar" or name=="popstaractive" then
                     levels.popSeconds=remainingSeconds(tile)
                     levels.pop=levels.popSeconds==nil or levels.popSeconds>0
@@ -4807,6 +4932,7 @@ do
     function farm_region.updatePop(now,levels,particles)
         local F=farm_region
         F.buffAt=now
+        tide.update(levels)
         F.blessing=levels.blessing or tonumber(player:GetAttribute("BalloonBlessingTimeLeft"))
         local active=player:GetAttribute("PopStarActive")
         local star=particles and (particles:FindFirstChild("PopStar") or particles:FindFirstChild("Pop Star"))
@@ -4838,10 +4964,16 @@ do
         local mode,reason=selected,"Manual"
         if selected=="Adaptive" then
             local immediate=false
-            if popping and bubbles>0 then
+            if tide.surge and bubbles>0 then
+                mode,reason,immediate="Bubble","Extend Tidal Surge",true
+            elseif popping and bubbles>0 then
                 mode,reason,immediate="Bubble","Pop Star",true
+            elseif tide.surge and balloons>0 then
+                mode,reason,immediate="Balloon","Tidal Surge",true
             elseif urgent or (recovering and buffs>0) then
                 mode,reason,immediate="Buff",urgent and "Buff expiring" or "Pop Star recovery",true
+            elseif tide.nearFull and bubbles>0 then
+                mode,reason,immediate="Bubble","Build Tide Power",true
             elseif bubbles>=3 then
                 mode,reason="Bubble","Nearby bubbles"
             elseif balloons>0 then
@@ -4894,6 +5026,18 @@ do
             local distance=math.sqrt(d2)
             local projected=Vector3.new(pos.X,groundY+rootHeight,pos.Z)
             if not inside_farm(cf,size,projected,3) then return end
+            if key=="under_balloons" and tide.surge and settings.face_balloons then
+                -- Leave room to face the balloon instead of standing directly
+                -- below it. Stay on the near side, inside the selected farm area.
+                local dx,dz=delta.X,delta.Z
+                if distance<1.5 then
+                    dx,dz=pos.X-cf.Position.X,pos.Z-cf.Position.Z
+                    if dx*dx+dz*dz<1 then dx,dz=1,0 end
+                end
+                local scale=7/math.sqrt(dx*dx+dz*dz)
+                local aim=projected-Vector3.new(dx*scale,0,dz*scale)
+                if inside_farm(cf,size,aim,3) then projected=aim end
+            end
             if added[obj] then return end
             added[obj]=true
             if key=="farm_bubbles" then bubbles+=1
@@ -4998,7 +5142,9 @@ do
                     if (p.X-r.X)^2+(p.Z-r.Z)^2>1024 then continue end
                 end
                 if obj.Name~="Petals" and obj.Name~="BloomPetals" and obj.Name~="PetalTokens" then petal(obj,false) end
-                local effect=effects[normalize_name(obj.Name)]
+                local name=normalize_name(obj.Name)
+                local effect=effects[name]
+                if tide.enabled and name=="goldenbubble" then effect=effects.bubble end
                 if not effect and (obj.Name=="WarningDisk" or obj.Name=="Mark") then
                     local kind=obj:GetAttribute("Ability") or obj:GetAttribute("Type") or obj:GetAttribute("Source")
                     if type(kind)=="string" then effect=effects[normalize_name(kind)] end
@@ -5009,6 +5155,11 @@ do
                     if bubble and settings.auto_pop then
                         local ending=popping and farm_region.popSeconds and farm_region.popSeconds<=4
                         weight=popping and (ending and 390 or 325) or (recovering and 143 or 165)
+                    end
+                    if bubble and tide.enabled then
+                        if facing.own_balloon(obj)==false then continue end
+                        weight=math.max(weight,tide.surge and 330 or tide.nearFull and 245 or 190)
+                        if facing.golden(obj) then weight+=45 end
                     end
                     consider(obj,part(obj),effect[1],effect[2],weight,effect[1]=="farm_marks" and 1.5 or nil,false)
                 end
@@ -5021,7 +5172,11 @@ do
                 for _,obj in ipairs(field:GetChildren()) do
                     if facing.own_balloon(obj) then
                         local body=obj:FindFirstChild("BalloonBody") or obj:FindFirstChild("BalloonRoot") or part(obj)
-                        consider(obj,body and part(body),"under_balloons","Under balloon",popping and 180 or 84,popping and .35 or 2,true)
+                        local weight=popping and 180 or 84
+                        if tide.surge then
+                            weight=facing.golden(obj) and 270 or 215
+                        end
+                        consider(obj,body and part(body),"under_balloons","Under balloon",weight,(popping or tide.surge) and .35 or 2,true)
                     end
                 end
             end
@@ -5044,7 +5199,7 @@ do
                     c.rank+=36
                 elseif mode=="Balloon" and c.key=="under_balloons" then
                     c.rank+=58
-                    c.hold=3
+                    c.hold=tide.surge and .5 or 3
                 elseif mode=="Buff" and c.buff then
                     c.rank+=30+24*(1-(c.fraction or 1))
                 end
@@ -5442,7 +5597,7 @@ do
     end
     local function allowedField(field,home)
         return field==home or (settings.planter_travel
-            and not (settings.auto_nectar and settings.defer_pop and farm_region.activePop))
+            and not (settings.defer_pop and (facing.tide.surge or (settings.auto_nectar and farm_region.activePop))))
     end
     local function canPlant(name,levels)
         if not P.wanted[name] then return false end
@@ -5784,6 +5939,7 @@ do
         end
         if settings.auto_boost then
             if live.field or now<(S.untilTime[field] or 0) then S.fieldStatus=field.." boosted"
+            elseif settings.defer_pop and facing.tide.surge then S.fieldStatus="Waiting for Tidal Surge"
             elseif active then S.fieldStatus="Waiting for Pop Star"
             elseif S.boostWait==math.huge then S.fieldStatus="Unconfirmed boost | Paused until next run"
             elseif now<(S.boostWait or 0) then S.fieldStatus="Waiting for boost result"
@@ -5998,6 +6154,10 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             end
         end
         local pollen,capacity,honey=backpack_stats()
+        -- Long pickups and duplicate holds can pause normal target scans.
+        if settings.tide_popper and now-(farm_region.buffAt or -10)>1.2 then
+            farm_region.updatePop(now,farm_region.buffLevels(),workspace:FindFirstChild("Particles"))
+        end
         if pollen and capacity and pollen>=capacity and not (catch and catch.combo) then return "full","Backpack full" end
         if not catch and not catching and farm_region.balloonDue then
             local reason=farm_region.balloonDue(now,capacity)
@@ -6291,6 +6451,7 @@ local function start_farming()
     local field_name=settings.field
     local region_state={}
     farm_attempts,farm_cycles,farm_token_visits=0,0,0
+    facing.tide.reset()
     session.metrics.reset()
     for name,t in pairs(session.supplies.blocked) do
         if t==math.huge then session.supplies.blocked[name]=nil end
@@ -6754,7 +6915,8 @@ do
     function F.balloonDue(now,capacity)
         if not settings.smart_balloon or not settings.convert or now<(F.nextBalloon or 0) then return end
         F.nextBalloon=now+1
-        if now-(F.buffAt or -10)>.5 then
+        local refreshed=now-(F.buffAt or -10)>.5
+        if refreshed then
             F.updatePop(now,F.buffLevels(),workspace:FindFirstChild("Particles"))
         end
         local amount=F.readBalloon()
@@ -6772,6 +6934,11 @@ do
         F.balloonStatus="Monitoring"
         if not reason then return end
         if now<(F.cooldown or 0) then F.balloonStatus="Cooldown";return end
+        -- A surge can begin between the last target scan and a scheduled trip.
+        if settings.defer_pop and settings.tide_popper then
+            if not refreshed then F.updatePop(now,F.buffLevels(),workspace:FindFirstChild("Particles")) end
+            if facing.tide.surge then F.balloonStatus="Waiting for Tidal Surge";return end
+        end
         if settings.defer_pop and F.activePop then F.balloonStatus="Waiting for Pop Star";return end
         F.balloonStatus=reason
         return reason
@@ -7096,7 +7263,7 @@ do
         M.running=farm_running
         data={last=os.clock(),elapsed=0,gather=0,hive=0,other=0,startHoney=honey,honey=honey,
             lastPollen=pollen,pollen=0,cycles=farm_cycles,tokens=farm_token_visits,
-            combos=0,near=0,bubbles=0,clusters=0,visits=0,pops=0,samples=0,blue=0,melody=0,focus=0,
+            combos=0,near=0,bubbles=0,clusters=0,visits=0,pops=0,surges=0,samples=0,blue=0,melody=0,focus=0,
             frames=0,seconds=0,field=settings.field,mode=settings.smart_movement and "Smart" or "Individual"}
         M.data=data
     end
@@ -7125,6 +7292,8 @@ do
         data.seconds+=seconds
     end
     function M.observe(pop,levels)
+        if facing.tide.surge and not data.surge then data.surges+=1 end
+        data.surge=facing.tide.surge
         if settings.auto_pop then
             if pop and not data.pop then data.pops+=1 end
             data.pop=pop
@@ -7172,6 +7341,7 @@ do
     local _,moves=card(page,"",88)
     local _,buffs=card(page,"",80)
     local _,blue=card(page,"",88)
+    local _,tideInfo=card(page,"",88)
     local reset=make("TextButton",page,{Size=UDim2.new(1,-6,0,38),Text="Reset statistics",
         TextColor3=colors.background,BackgroundColor3=colors.accent,Font=Enum.Font.GothamMedium,TextSize=12,BorderSizePixel=0})
     rounded(reset,9)
@@ -7215,6 +7385,11 @@ do
         local status=settings.smart_balloon and settings.convert and (F.balloonStatus or "Waiting") or "Off"
         blue.Text="Pop Star    "..phase.."     •     Blessing left    "..(F.blessing and duration(F.blessing) or "—")..
             "\nHive balloon    "..amount(F.amountNow).."     •     "..status
+        local t=facing.tide
+        local tidePhase=t.phase
+        if t.surge and t.seconds then tidePhase..=" ("..math.ceil(t.seconds).."s)" end
+        tideInfo.Text="Tide Popper    "..tidePhase.."     •     Surges seen    "..d.surges..
+            "\nTide Power    "..(t.power and t.power.." / 500" or "—").."     •     Tide Blessing    "..(t.blessing and duration(t.blessing) or "—")
         buffs.Text="Buff presence during target scans\nBlue Boost    "..percent(d.blue).."     •     Melody    "..percent(d.melody).."     •     Focus    "..percent(d.focus)
     end
     reset.Activated:Connect(function() M.reset();render() end)
@@ -7430,6 +7605,8 @@ do
             field=settings.field,options=options,menu_visible=main.Visible,
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
+            tide={phase=facing.tide.phase,power=facing.tide.power,surge_seconds=facing.tide.seconds,
+                blessing_seconds=facing.tide.blessing,source=facing.tide.source,surges=session.metrics.data.surges},
             farm={pattern=farm_region.pattern,pattern_reason=farm_region.patternReason,supplies=session.supplies.status,field_boost=session.supplies.fieldStatus,last_item=session.supplies.last,dice_rolls=session.supplies.rolls,phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
                 queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
                 facing=facing.status,orientation_controller=facing.gyro~=nil},
@@ -8492,8 +8669,13 @@ do
     note("Buff expiry adds up to 300 weight, or 390 during Pop Star recovery. Saved weights stay unchanged.")
     toggle(panel,"Auto Pop Star","auto_pop")
     note("Favor blue boost tokens, then bubbles during Pop Star. Restore expiring buffs for 8s afterward.")
+    toggle(panel,"Manage Tide Popper","tide_popper",function()
+        facing.tide.reset()
+        facing.release()
+    end)
+    note("Aim waves through bubbles and own balloons. Uses the facing toggles and activates only when Tide Popper is detected.")
     toggle(panel,"Smart hive balloon conversion","smart_balloon")
-    toggle(panel,"Delay optional trips during Pop Star","defer_pop")
+    toggle(panel,"Delay optional trips during Pop Star or Tidal Surge","defer_pop")
     note("Auto convert must be on. Any enabled threshold can trigger a trip. Full backpacks return unless a Micro-Converter frees space.")
     local function threshold(key,title,values,unit)
         local b=action(panel,"")
