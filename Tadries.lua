@@ -23,7 +23,7 @@ shared_env.TadriesSession=session
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=480,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tadries-1.1",exports=0}
+    local D={enabled=true,capacity=480,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tadries-1.2",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -330,7 +330,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Tadries 1.1",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Tadries 1.2",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -662,7 +662,7 @@ function route_cache.waypoint_floor(point,params)
     return nil
 end
 
-local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance,through_radius,guard_ground)
+local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical_tolerance,through_radius,guard_ground,turn)
     local function active()
         return navigation_active(current,humanoid) and root.Parent==humanoid.Parent
             and not root.Anchored and humanoid.WalkSpeed>0
@@ -689,7 +689,8 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
     local air_since=nil
     local start_position=root.Position
     local horizontal_delta=Vector2.new(point.X-start_position.X,point.Z-start_position.Z)
-    humanoid:MoveTo(point)
+    local aim=point
+    humanoid:MoveTo(aim)
     -- Position progress is authoritative. MoveToFinished can belong to an
     -- earlier command, so never treat it as arrival or cancellation.
     while active() and os.clock()-started<timeout do
@@ -708,6 +709,20 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
             end
         else air_since=nil end
         local flat,vertical=distance()
+        if turn and flat<=turn.radius and vertical<=3.5 then
+            -- Slide the walking goal along the exit lane as we approach the
+            -- bend. Hand off by forward progress, not distance to the old tip.
+            local d=point-root.Position
+            local remaining=d.X*turn.x+d.Z*turn.z
+            if remaining<=turn.radius*.32 then return true end
+            local lead=math.clamp((turn.radius-remaining)*1.3,0,turn.radius)
+            if lead>turn.lead+.15 then
+                turn.lead=lead
+                aim=point+turn.out*lead
+                humanoid:MoveTo(aim)
+                last_command=now
+            end
+        end
         if flat<best_flat-.4 or (flat<=best_flat+.75 and vertical<best_vertical-.45) then
             progress_time=now
             best_flat,best_vertical=flat,vertical
@@ -725,10 +740,10 @@ local function walk_segment(humanoid,root,point,current,timeout,blocked,vertical
         local ramp=guard_ground and math.abs(point.Y-start_position.Y)>1.5
         local retryDelay=ramp and .28 or 1.15
         if now-last_command>=retryDelay and now-progress_time>=retryDelay and not refreshed then
-            humanoid:MoveTo(point);last_command=now;refreshed=true
+            humanoid:MoveTo(aim);last_command=now;refreshed=true
             session.diagnostics.record("movement","command_refresh",{generation=current,goal=session.diagnostics.vec(point)})
         elseif now-last_command>=3.5 then
-            humanoid:MoveTo(point);last_command=now
+            humanoid:MoveTo(aim);last_command=now
         end
         if through_radius then RunService.Heartbeat:Wait() else task.wait(.05) end
     end
@@ -2668,11 +2683,26 @@ local function cornerLoop(cf,rect,params,height,scale)
     end
     return points
 end
-local function stepTo(h,root,goal,id,params,cf,bounds)
+-- Only round a clear corner. Limit the lead on short crossovers so the
+-- two bends never overlap, even with a speed buff or a smaller sweep.
+local function sweepTurn(h,start,goal,following,params,height)
+    local a,b=goal-start,following-goal
+    local incoming=math.sqrt(a.X*a.X+a.Z*a.Z)
+    local outgoing=math.sqrt(b.X*b.X+b.Z*b.Z)
+    local radius=math.min(math.clamp(.8+h.WalkSpeed*.16,3,6),incoming*.42,outgoing*.42)
+    if radius<1.8 or math.abs(a.X*b.X+a.Z*b.Z)>.5*incoming*outgoing then return end
+    local entry=goal-a*(radius/incoming)
+    local exit=goal+b*(radius/outgoing)
+    if not route_cache.walk_corridor(h,goal,exit,params,height,12,true)
+        or not route_cache.walk_corridor(h,entry,exit,params,height,12,true) then return end
+    return {radius=radius,x=a.X/incoming,z=a.Z/incoming,out=b*(1/outgoing),lead=0}
+end
+local function stepTo(h,root,goal,id,params,cf,bounds,following,height)
     if at_position(root,goal,1.2) then return true end
     if route_cache.clear_walk(h,root,goal,params,180) then
         local seconds=math.clamp((goal-root.Position).Magnitude/math.max(h.WalkSpeed,1)+2,3,12)
-        return walk_segment(h,root,goal,id,seconds,nil,3.5,1.5,true)
+        local turn=following and sweepTurn(h,root.Position,goal,following,params,height)
+        return walk_segment(h,root,goal,id,seconds,nil,3.5,1.5,true,turn)
     end
     -- Permit a short detour around obstacles, confined to the current area.
     local path=PathfindingService:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=false,WaypointSpacing=4})
@@ -2731,18 +2761,24 @@ local function patrol(zone,field,h,root,id)
             local inside=contains(cf,rect,root.Position)
             navigation_status=(inside and "Walking · " or "Joining · ")..label
             navigation_detail="Point "..index.."/"..#points.." · "..T.laps.." loops"
-            local reached=stepTo(h,root,points[index],id,params,cf,inside and rect or area)
+            local nextIndex=index%#points+1
+            local started=os.clock()
+            local reached=stepTo(h,root,points[index],id,params,cf,inside and rect or area,
+                inside and points[nextIndex],height)
             if not active() then return end
             if reached then
                 if index==1 and joined then T.laps+=1 end
                 joined,retrying=true,false
-                index=index%#points+1
+                index=nextIndex
+                -- Moving legs already yield on Heartbeat. Only yield here
+                -- for an immediate arrival, e.g. coincident points.
+                if os.clock()-started<.001 then task.wait() end
             elseif retrying then
                 break
             else
                 retrying=true
+                task.wait(.2)
             end
-            task.wait(reached and .035 or .2)
         end
     end
     return "Corner blocked, checking again"
