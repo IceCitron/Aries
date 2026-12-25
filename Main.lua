@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-facing-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="camera-aim-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -163,6 +163,7 @@ settings.show_fps=true
 settings.smart_movement=true
 settings.auto_nectar=true
 settings.tide_popper=true
+settings.shift_lock_aim=false
 session.patterns={"Adaptive","Balanced","Bubble","Balloon","Buff","Stationary"}
 settings.farm_pattern="Adaptive"
 session.supplies={
@@ -201,7 +202,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_supplies","tide_popper","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_supplies","tide_popper","shift_lock_aim","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local limits={dice_type=4,dice_limit=20,keep_dice=1000}
     for _,item in ipairs(session.supplies.items) do
         table.insert(allowed,"use_"..item[1])
@@ -3690,11 +3691,23 @@ local function release_touch()
         dig_inventory="Touch release failed: "..tostring(err):sub(1,120)
     end
 end
--- Aim at a level point while gathering. Leave camera, walking and speed alone.
+-- Both facing modes use the same target and leave walking to the gather worker.
 local facing={status="Idle",next_scan=0}
 do
     local F=facing
+    local renderKey="AriesCameraAim_"..tostring(session)
     function F.release()
+        local aim=F.cameraAim
+        if aim then
+            F.cameraAim=nil
+            RunService:UnbindFromRenderStep(renderKey)
+            if aim.mouse and UIS.MouseBehavior==Enum.MouseBehavior.LockCenter then
+                UIS.MouseBehavior=aim.mouse
+            end
+            if aim.controls.RotationType==Enum.RotationType.CameraRelative then
+                aim.controls.RotationType=aim.rotation
+            end
+        end
         if F.aligner then F.aligner:Destroy();F.aligner=nil end
         if F.axis then F.axis:Destroy();F.axis=nil end
         if F.humanoid and F.humanoid.Parent and F.original_rotate~=nil then
@@ -3706,6 +3719,68 @@ do
         F.kind=nil
         F.next_scan=0
         F.status="Idle"
+    end
+    local function canAim(humanoid,root)
+        return session.active~=false and settings.farming and not main.Visible
+            and humanoid.Parent and root.Parent and humanoid.Health>0 and not root.Anchored
+            and humanoid.FloorMaterial~=Enum.Material.Air and not humanoid.Sit
+            and (settings.face_bubbles or settings.face_balloons)
+    end
+    local function cameraAvailable(camera,humanoid,root,guiService)
+        return camera and (camera.CameraType==Enum.CameraType.Custom or camera.CameraType==Enum.CameraType.Follow)
+            and (camera.CameraSubject==humanoid or camera.CameraSubject==root)
+            and not guiService.MenuIsOpen and not UIS:GetFocusedTextBox()
+            and not (UIS.KeyboardEnabled and (UIS:IsKeyDown(Enum.KeyCode.LeftAlt) or UIS:IsKeyDown(Enum.KeyCode.RightAlt)))
+    end
+    local function rotateCamera(aim,dt)
+        local camera,root,target=aim.camera,aim.root,F.target
+        if not settings.shift_lock_aim or not canAim(F.humanoid,root) or not target or not target.Parent
+            or workspace.CurrentCamera~=camera or not cameraAvailable(camera,F.humanoid,root,aim.guiService) then
+            F.release()
+            return
+        end
+        local delta=target.Position-root.Position
+        if delta.X*delta.X+delta.Z*delta.Z<2.25 then F.release();return end
+        -- Apply shift-lock rotation after the normal camera update. Touch has no
+        -- cursor to capture, and never needs a keyboard or a synthetic Shift tap.
+        if aim.controls.RotationType~=Enum.RotationType.CameraRelative then
+            aim.controls.RotationType=Enum.RotationType.CameraRelative
+        end
+        if aim.mouse and UIS.MouseBehavior~=Enum.MouseBehavior.LockCenter then
+            UIS.MouseBehavior=Enum.MouseBehavior.LockCenter
+        end
+        -- Orbit the current focus in yaw only, preserving zoom and vertical pitch.
+        local frame=camera.CFrame
+        local look=frame.LookVector
+        local yaw=math.atan2(look.Z*delta.X-look.X*delta.Z,look.X*delta.X+look.Z*delta.Z)
+        if math.abs(yaw)<.0001 then return end
+        local limit=math.rad(540)*math.min(dt,.1)
+        local pivot=camera.Focus.Position
+        camera.CFrame=CFrame.new(pivot)*CFrame.Angles(0,math.clamp(yaw,-limit,limit),0)*(frame-pivot)
+    end
+    local function beginCameraAim(humanoid,root)
+        local camera,guiService=workspace.CurrentCamera,game:GetService("GuiService")
+        if not cameraAvailable(camera,humanoid,root,guiService) then
+            F.release();F.next_scan=os.clock()+.25
+            return false
+        end
+        local controls=UserSettings():GetService("UserGameSettings")
+        local aim={camera=camera,root=root,guiService=guiService,controls=controls,rotation=controls.RotationType}
+        if UIS.MouseEnabled and UIS.KeyboardEnabled and not UIS.TouchEnabled then aim.mouse=UIS.MouseBehavior end
+        F.cameraAim=aim
+        F.humanoid,F.original_rotate=humanoid,humanoid.AutoRotate
+        humanoid.AutoRotate=true
+        RunService:BindToRenderStep(renderKey,Enum.RenderPriority.Camera.Value+1,function(dt)
+            if F.cameraAim~=aim then return end
+            local ok,err=pcall(rotateCamera,aim,dt)
+            if not ok then
+                F.release()
+                F.next_scan=os.clock()+2
+                F.status="Camera aim unavailable"
+                session.diagnostics.record("farm","camera_aim_error",{reason=tostring(err)})
+            end
+        end)
+        return true
     end
     local function own_balloon(model)
         for _,key in ipairs({"PlayerName","Owner","OwnerUserId","Player","UserId"}) do
@@ -3803,11 +3878,11 @@ do
         return best,kind
     end
     function F.update(humanoid,root,cf,size)
-        if not settings.farming or main.Visible or humanoid.Health<=0 or root.Anchored
-            or humanoid.FloorMaterial==Enum.Material.Air or humanoid.Sit
-            or not (settings.face_bubbles or settings.face_balloons) then F.release();return end
-        if F.humanoid and (F.humanoid~=humanoid or F.aligner.Parent~=root
-            or F.axis.Parent~=root or F.aligner.Attachment0~=F.axis) then F.release() end
+        if not canAim(humanoid,root) then F.release();return end
+        if (F.humanoid and F.humanoid~=humanoid)
+            or (F.cameraAim and (not settings.shift_lock_aim or F.cameraAim.root~=root or F.cameraAim.camera~=workspace.CurrentCamera))
+            or (F.aligner and (settings.shift_lock_aim or F.aligner.Parent~=root
+                or F.axis.Parent~=root or F.aligner.Attachment0~=F.axis)) then F.release() end
         local now=os.clock()
         local enabled=F.kind=="Bubble" and settings.face_bubbles or F.kind=="Balloon" and settings.face_balloons
         if now>=F.next_scan or (F.target and (not enabled or not eligible(F.target,root,cf,size,F.kind))) then
@@ -3815,18 +3890,26 @@ do
             F.next_scan=now+((F.tide and F.tide.surge) and .22 or .35)
         end
         if not F.target then
-            if F.aligner then F.release();F.next_scan=now+.35 end
+            if F.humanoid then F.release();F.next_scan=now+.35 end
             return
         end
         local distance=eligible(F.target,root,cf,size,F.kind)
         if not distance then F.release();return end
-        local point=F.target.Position
-        local goal=Vector3.new(point.X,root.Position.Y,point.Z)
-        if not F.aligner then
+        local prefix=(F.tide and F.tide.enabled) and "Tide aim · " or "Facing "
+        if not F.humanoid then
             -- Do not override another system's existing orientation mover.
             if root:FindFirstChildWhichIsA("BodyGyro") or root:FindFirstChildWhichIsA("AlignOrientation") then
                 F.release();F.next_scan=now+.35;return
             end
+        end
+        if settings.shift_lock_aim then
+            if not F.cameraAim and not beginCameraAim(humanoid,root) then return end
+            F.status="Shift Lock | "..prefix..F.kind
+            return
+        end
+        local point=F.target.Position
+        local goal=Vector3.new(point.X,root.Position.Y,point.Z)
+        if not F.aligner then
             -- PrimaryAxisLookAt points the attachment's X axis at the goal.
             -- Map that axis to the character's forward direction (local -Z).
             local axis=Instance.new("Attachment")
@@ -3852,7 +3935,7 @@ do
         else
             F.aligner.LookAtPosition=goal
         end
-        F.status=((F.tide and F.tide.enabled) and "Tide aim · " or "Facing ")..F.kind
+        F.status=prefix..F.kind
     end
 end
 local function release_collector()
@@ -6244,7 +6327,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 facing.release();facing_failed=true
                 session.diagnostics.record("farm","facing_error",{reason=tostring(err)})
             end
-        elseif facing.aligner then facing.release() end
+        elseif facing.humanoid then facing.release() end
         if now>=next_swing then
             if not main.Visible and pollen~=nil and now-last_gain>=9 and now-last_switch>=9 then
                 release_collector()
@@ -7419,6 +7502,13 @@ end
 local tokens=new_page("Search")
 local quests=new_page("Quests")
 local config=new_page("Config")
+toggle(config,"Shift Lock camera aiming","shift_lock_aim",function() facing.release() end)
+do
+    local _,hint=card(config,"Turns the camera toward bubbles, your balloons and Tide Popper targets. Hold Alt to free the mouse. Turn off to use AlignOrientation.",78)
+    hint.TextSize=11
+    hint.TextWrapped=true
+    hint.TextColor3=colors.muted
+end
 local options=config
 local hives=dashboard
 for _,name in ipairs({"Combat","Toys","Webhook"}) do
@@ -7622,7 +7712,7 @@ do
                 blessing_seconds=facing.tide.blessing,source=facing.tide.source,surges=session.metrics.data.surges},
             farm={pattern=farm_region.pattern,pattern_reason=farm_region.patternReason,supplies=session.supplies.status,field_boost=session.supplies.fieldStatus,last_item=session.supplies.last,dice_rolls=session.supplies.rolls,phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
                 queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
-                facing=facing.status,orientation_controller=facing.aligner~=nil},
+                facing=facing.status,orientation_controller=facing.aligner~=nil,camera_aim=facing.cameraAim~=nil},
             hive={status=hive_status,claiming=session.hive_claim_active==true},
             planters={status=P.status,levels=P.levels,rates=P.rates,targets=P.targets,target=P.target,lead=P.lead,last=P.lastDecision,scan=P.scan_detail,uncertain=P.uncertain,rows=plants,inventory_pending=P.inventory_pending==true,
                 inventory_wait=P.inventory_pending and math.round(os.clock()-(P.inventory_started or os.clock())) or nil,inventory_available=P.inventory_data~=nil,
@@ -7840,6 +7930,7 @@ do
     end
     function session.gameUI(delta)
         uiUsers=math.max(0,uiUsers+delta)
+        if uiUsers>0 and settings.shift_lock_aim and facing.cameraAim then facing.release() end
         syncUI()
     end
     local function group(obj)
