@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tide-popper-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="field-facing-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -3690,12 +3690,13 @@ local function release_touch()
         dig_inventory="Touch release failed: "..tostring(err):sub(1,120)
     end
 end
--- Yaw-only facing while gathering. Never change camera, position, or speed.
+-- Aim at a level point while gathering. Leave camera, walking and speed alone.
 local facing={status="Idle",next_scan=0}
 do
     local F=facing
     function F.release()
-        if F.gyro then F.gyro:Destroy();F.gyro=nil end
+        if F.aligner then F.aligner:Destroy();F.aligner=nil end
+        if F.axis then F.axis:Destroy();F.axis=nil end
         if F.humanoid and F.humanoid.Parent and F.original_rotate~=nil then
             F.humanoid.AutoRotate=F.original_rotate
         end
@@ -3805,7 +3806,8 @@ do
         if not settings.farming or main.Visible or humanoid.Health<=0 or root.Anchored
             or humanoid.FloorMaterial==Enum.Material.Air or humanoid.Sit
             or not (settings.face_bubbles or settings.face_balloons) then F.release();return end
-        if F.humanoid and F.humanoid~=humanoid then F.release() end
+        if F.humanoid and (F.humanoid~=humanoid or F.aligner.Parent~=root
+            or F.axis.Parent~=root or F.aligner.Attachment0~=F.axis) then F.release() end
         local now=os.clock()
         local enabled=F.kind=="Bubble" and settings.face_bubbles or F.kind=="Balloon" and settings.face_balloons
         if now>=F.next_scan or (F.target and (not enabled or not eligible(F.target,root,cf,size,F.kind))) then
@@ -3813,31 +3815,42 @@ do
             F.next_scan=now+((F.tide and F.tide.surge) and .22 or .35)
         end
         if not F.target then
-            if F.gyro then F.release();F.next_scan=now+.35 end
+            if F.aligner then F.release();F.next_scan=now+.35 end
             return
         end
         local distance=eligible(F.target,root,cf,size,F.kind)
         if not distance then F.release();return end
         local point=F.target.Position
-        local goal=CFrame.lookAt(root.Position,Vector3.new(point.X,root.Position.Y,point.Z))
-        if not F.gyro or F.gyro.Parent~=root then
+        local goal=Vector3.new(point.X,root.Position.Y,point.Z)
+        if not F.aligner then
             -- Do not override another system's existing orientation mover.
             if root:FindFirstChildWhichIsA("BodyGyro") or root:FindFirstChildWhichIsA("AlignOrientation") then
                 F.release();F.next_scan=now+.35;return
             end
+            -- PrimaryAxisLookAt points the attachment's X axis at the goal.
+            -- Map that axis to the character's forward direction (local -Z).
+            local axis=Instance.new("Attachment")
+            F.axis=axis
+            axis.Name="AriesFacingAxis"
+            axis.Axis=Vector3.new(0,0,-1)
+            axis.Parent=root
+            local aligner=Instance.new("AlignOrientation")
+            F.aligner=aligner
+            aligner.Name="AriesFacing"
+            aligner.Mode=Enum.OrientationAlignmentMode.OneAttachment
+            aligner.AlignType=Enum.AlignType.PrimaryAxisLookAt
+            aligner.Attachment0=axis
+            aligner.LookAtPosition=goal
+            aligner.RigidityEnabled=false
+            aligner.MaxTorque=30000
+            aligner.MaxAngularVelocity=math.rad(720)
+            aligner.Responsiveness=30
             F.humanoid=humanoid
             F.original_rotate=humanoid.AutoRotate
-            local gyro=Instance.new("BodyGyro")
-            gyro.Name="AriesFacing"
-            gyro.MaxTorque=Vector3.new(0,30000,0)
-            gyro.P=5000
-            gyro.D=450
-            gyro.CFrame=goal
-            F.gyro=gyro
-            gyro.Parent=root
             humanoid.AutoRotate=false
+            aligner.Parent=root
         else
-            F.gyro.CFrame=goal
+            F.aligner.LookAtPosition=goal
         end
         F.status=((F.tide and F.tide.enabled) and "Tide aim · " or "Facing ")..F.kind
     end
@@ -6231,7 +6244,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 facing.release();facing_failed=true
                 session.diagnostics.record("farm","facing_error",{reason=tostring(err)})
             end
-        elseif facing.gyro then facing.release() end
+        elseif facing.aligner then facing.release() end
         if now>=next_swing then
             if not main.Visible and pollen~=nil and now-last_gain>=9 and now-last_switch>=9 then
                 release_collector()
@@ -7609,7 +7622,7 @@ do
                 blessing_seconds=facing.tide.blessing,source=facing.tide.source,surges=session.metrics.data.surges},
             farm={pattern=farm_region.pattern,pattern_reason=farm_region.patternReason,supplies=session.supplies.status,field_boost=session.supplies.fieldStatus,last_item=session.supplies.last,dice_rolls=session.supplies.rolls,phase=farm_region.phase,balloon=farm_region.amountNow,balloon_status=farm_region.balloonStatus,blessing_seconds=farm_region.blessing,status=farm_status,running=farm_running,id=farm_generation,cycles=farm_cycles,activations=farm_attempts,token_visits=farm_token_visits,token_status=token_status,
                 queued_after_claim=session.farm_after_claim==true,collector=dig_method,dig_test=dig_status,touch_detail=dig_inventory,touch_held=touch_hold~=nil,
-                facing=facing.status,orientation_controller=facing.gyro~=nil},
+                facing=facing.status,orientation_controller=facing.aligner~=nil},
             hive={status=hive_status,claiming=session.hive_claim_active==true},
             planters={status=P.status,levels=P.levels,rates=P.rates,targets=P.targets,target=P.target,lead=P.lead,last=P.lastDecision,scan=P.scan_detail,uncertain=P.uncertain,rows=plants,inventory_pending=P.inventory_pending==true,
                 inventory_wait=P.inventory_pending and math.round(os.clock()-(P.inventory_started or os.clock())) or nil,inventory_available=P.inventory_data~=nil,
