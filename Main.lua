@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="inspire-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tide-popper-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -161,7 +161,6 @@ session.visualOptions={
 settings.anti_lag=true
 settings.show_fps=true
 settings.smart_movement=true
-settings.stagger_inspire=true
 settings.auto_nectar=true
 settings.tide_popper=true
 session.patterns={"Adaptive","Balanced","Bubble","Balloon","Buff","Stationary"}
@@ -202,7 +201,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_supplies","tide_popper","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","stagger_inspire","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_supplies","tide_popper","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local limits={dice_type=4,dice_limit=20,keep_dice=1000}
     for _,item in ipairs(session.supplies.items) do
         table.insert(allowed,"use_"..item[1])
@@ -4776,24 +4775,18 @@ do
         if name:find("coconut",1,true) or name:find("warningdisk",1,true)
             or name:find("warningdisc",1,true) or name=="warningcircle" or name=="combocircle" then return name end
     end
-    local tokenBorn=setmetatable({},{__mode="k"})
     local tracking=false
     local nextReconcile=0
     function farm_region.trackCoconuts(ui)
         tracking=true
         nextReconcile=0
         local function track(obj)
-            -- Reuse the field listener to timestamp tokens even during other pickups.
-            local parent=obj.Parent
-            if typeof(parent)=="Instance" and (parent.Name=="Collectibles" or parent.Name=="DupedTokens") then
-                tokenBorn[obj]=os.clock()
-            end
             if (obj:IsA("BasePart") or obj:IsA("Model") or obj:IsA("Attachment"))
                 and markerName(obj) then tracked[obj]=true end
         end
         local connection=workspace.DescendantAdded:Connect(track)
         local removal=workspace.DescendantRemoving:Connect(function(obj)
-            tracked[obj]=nil;reported[obj]=nil;tokenBorn[obj]=nil
+            tracked[obj]=nil;reported[obj]=nil
         end)
         ui.Destroying:Connect(function()
             tracking=false
@@ -5006,80 +4999,7 @@ do
         F.patternReason=reason
         return mode
     end
-    local inspireId="2000457501"
-    -- Keep token age separate from the duration of the player's Inspire buff.
-    local function inspireExpiry(obj,now)
-        local remaining=tonumber(obj:GetAttribute("TimeLeft") or obj:GetAttribute("Remaining"))
-        if remaining and remaining>=0 then return now+remaining end
-        local life=tonumber(obj:GetAttribute("Lifetime") or obj:GetAttribute("Lifespan") or obj:GetAttribute("Duration"))
-        return (tokenBorn[obj] or now)+(life and life>0 and life or 8)
-    end
-    -- Rebuild the group by identity. Losing the first pickup must not turn the
-    -- last reserved one into a fresh, immediately collectible single token.
-    local function stagger(seen,inspires,links,now,walkSpeed,add)
-        local previous=seen.inspires
-        seen.inspires=nil
-        local first,ongoing
-        local earliest,latest=math.huge,0
-        local speed=math.max(walkSpeed or 16,1)
-        for _,c in ipairs(inspires) do
-            if previous and previous[c.obj] then ongoing=true end
-            if not first or c.distance<first.distance then first=c end
-        end
-        if ongoing or #inspires>1 then
-            local group={}
-            seen.inspires=group
-            for _,c in ipairs(inspires) do
-                local info=previous and previous[c.obj] or {first=not ongoing and c==first}
-                group[c.obj]=info
-                -- Use a monotonic deadline even for a non-updating TimeLeft.
-                info.expires=math.min(info.expires or math.huge,inspireExpiry(c.obj,now))
-                local left=info.expires-now
-                if not info.first and left>0 then
-                    earliest,latest=math.min(earliest,left),math.max(latest,left)
-                end
-                local lead=.8+c.distance/speed+(c.hold or 0)
-                -- Latch the decision so approaching the target can't defer it again.
-                info.ready=info.ready or info.first or left<=lead
-                if info.ready then
-                    c.inspireDue=info.first and 0 or info.expires
-                    add(c)
-                else
-                    seen.avoid=seen.avoid or {}
-                    table.insert(seen.avoid,c.point)
-                end
-            end
-        elseif first and first.distance<=32 then
-            add(first)
-        end
-        -- A Link would sweep up every waiting Inspire. Keep its weight intact.
-        local saving=seen.avoid~=nil
-        for _,link in ipairs(links) do
-            -- A nearby Link can be too early even after the cross-field walk
-            -- has begun. A distant Link can miss the pickup altogether.
-            local arrival=link.distance/speed+(link.hold or 0)
-            if saving or latest>arrival+1.1 then
-                seen.avoid=seen.avoid or {}
-                table.insert(seen.avoid,link.point)
-            elseif arrival<earliest then
-                add(link)
-            end
-        end
-    end
-    function farm_region.crossesSaved(seen,from,to)
-        if not seen.avoid then return false end
-        local dx,dz=to.X-from.X,to.Z-from.Z
-        local length2=math.max(.001,dx*dx+dz*dz)
-        for _,p in ipairs(seen.avoid) do
-            local x,z=p.X-from.X,p.Z-from.Z
-            local t=math.clamp((x*dx+z*dz)/length2,0,1)
-            if t>0 and (x-t*dx)^2+(z-t*dz)^2<3^2 then return true end
-        end
-        return false
-    end
-    function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen,walkSpeed)
-        seen.avoid=nil
-        if not settings.stagger_inspire or settings.farm_pattern=="Stationary" then seen.inspires=nil end
+    function farm_region.pick(cf,size,root,params,rootHeight,ignored,groundY,current,seen)
         local now=os.clock()
         local candidates,cells,added={},{},{}
         local smart=settings.smart_movement
@@ -5096,36 +5016,12 @@ do
             return
         end
         local bubbles,balloons,buffs,urgent=0,0,0,false
-        local inspires,links={},{}
-        local function add(c)
-            local key,buff,locked,fraction=c.key,c.buff,c.locked,c.fraction
-            c.index=#candidates+1
-            if key=="farm_bubbles" then bubbles+=1
-            elseif key=="under_balloons" then balloons+=1
-            elseif buff and not locked then
-                buffs+=1
-                if fraction and fraction<=.25 then urgent=true end
-            end
-            candidates[c.index]=c
-            if smart then
-                local delta,distance=c.point-root.Position,c.distance
-                if speed>4 and distance>2 then
-                    c.rank+=3*(velocity.X*delta.X+velocity.Z*delta.Z)/(speed*distance)
-                end
-                -- Leave room for distant own balloons in the selected field.
-                c.cell=math.floor(delta.X/9)*128+math.floor(delta.Z/9)
-                local bucket=cells[c.cell] or {}
-                cells[c.cell]=bucket
-                if #bucket<6 then bucket[#bucket+1]=c end
-            end
-        end
-        local function consider(obj,body,key,title,weight,hold,high,locked,buff,fraction,tokenId)
+        local function consider(obj,body,key,title,weight,hold,high,locked,buff,fraction)
             if not body or not body.Parent or (ignored[obj] or 0)>now then return end
             local pos=body:IsA("Attachment") and body.WorldPosition or body.Position
             local delta=pos-root.Position
             local d2=delta.X*delta.X+delta.Z*delta.Z
-            if d2>1024 and not (settings.stagger_inspire and tokenId==inspireId)
-                and not (key=="under_balloons" and settings.farm_pattern=="Balloon") then return end
+            if d2>1024 and not (key=="under_balloons" and settings.farm_pattern=="Balloon") then return end
             if delta.Y< -6 or delta.Y>(high and 85 or 8) then return end
             local distance=math.sqrt(d2)
             local projected=Vector3.new(pos.X,groundY+rootHeight,pos.Z)
@@ -5144,15 +5040,26 @@ do
             end
             if added[obj] then return end
             added[obj]=true
+            if key=="farm_bubbles" then bubbles+=1
+            elseif key=="under_balloons" then balloons+=1
+            elseif buff and not locked then
+                buffs+=1
+                if fraction and fraction<=.25 then urgent=true end
+            end
             local rank=(weight-1)*.30-distance+(obj==current and 5 or 0)
             local c={obj=obj,body=body,key=key,title=title,weight=weight,point=projected,
-                hold=hold,rank=rank,locked=locked==true,distance=distance,buff=buff,fraction=fraction}
-            if settings.stagger_inspire and tokenId==inspireId then
-                tokenBorn[obj]=tokenBorn[obj] or now
-                table.insert(inspires,c)
-            elseif settings.stagger_inspire and locked then
-                table.insert(links,c)
-            else add(c) end
+                hold=hold,rank=rank,locked=locked==true,index=#candidates+1,buff=buff,fraction=fraction}
+            candidates[c.index]=c
+            if smart then
+                if speed>4 and distance>2 then
+                    c.rank+=3*(velocity.X*delta.X+velocity.Z*delta.Z)/(speed*distance)
+                end
+                -- Leave room for distant own balloons in the selected field.
+                c.cell=math.floor(delta.X/9)*128+math.floor(delta.Z/9)
+                local bucket=cells[c.cell] or {}
+                cells[c.cell]=bucket
+                if #bucket<6 then bucket[#bucket+1]=c end
+            end
         end
         local function petal(obj,namedFolder)
             if not settings.farm_petals then return end
@@ -5207,19 +5114,13 @@ do
                 title=title.." | Buff +"..bonus
             end
             if entry.locked then weight=entry[4] end
-            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe,entry.locked,entry[3]=="Boosts" or fraction~=nil,fraction,id)
+            consider(obj,part(obj),dupe and "farm_dupes" or "tokens",title,weight,dupe and 1.15 or nil,dupe,entry.locked,entry[3]=="Boosts" or fraction~=nil,fraction)
         end
         local collectibles=workspace:FindFirstChild("Collectibles")
         if collectibles and (settings.tokens or settings.farm_dupes or settings.farm_petals) then
             for _,item in ipairs(collectibles:GetChildren()) do
-                if item:IsA("BasePart") then
-                    local near=(item.Position-root.Position).Magnitude<40
-                    if near then
-                        petal(item,false)
-                    elseif not settings.stagger_inspire or not inside_farm(cf,size,item.Position,0)
-                        or identify(item,false)~=token_catalog[inspireId] then
-                        continue
-                    end
+                if item:IsA("BasePart") and (item.Position-root.Position).Magnitude<40 then
+                    petal(item,false)
                     local dupe=item:GetAttribute("Duped")==true or item.Name=="DupedToken"
                     if (dupe and settings.farm_dupes) or (not dupe and settings.tokens) then token(item,dupe) end
                 end
@@ -5288,7 +5189,6 @@ do
                 end
             end
         end
-        stagger(seen,inspires,links,now,walkSpeed,add)
         local mode=farm_region.choosePattern(now,popping,recovering,bubbles,balloons,urgent,buffs)
         -- Bonuses affect destination ranking only. Saved weights, expiry bonuses
         -- and the separate locked Token Link tier are unchanged.
@@ -5340,12 +5240,10 @@ do
         if #candidates==0 then return end
         local function ahead(a,b)
             if a.locked~=b.locked then return a.locked end
-            if a.inspireDue~=b.inspireDue then return (a.inspireDue or math.huge)<(b.inspireDue or math.huge) end
             if a.rank==b.rank then return a.index<b.index end
             return a.rank>b.rank
         end
         local function reachable(c)
-            if farm_region.crossesSaved(seen,root.Position,c.point) then return false end
             local point=farm_floor(cf,size,c.point,params,rootHeight,groundY)
             if point and clear_farm_walk(root,point,params) then
                 c.point=point
@@ -6181,10 +6079,6 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
     session.diagnostics.record("farm","gather_ready",{id=id,field=field_name,region=region_state.label,pattern_points=#pattern,position=session.diagnostics.vec(root.Position),ground_y=ground_y,sprinkler=region_state.sprinkler_status})
     -- A missing roaming grid must not prevent collector activation.
     -- Try nearby floor samples and keep digging in place if none are safe.
-    local seen=setmetatable({},{__mode="k"})
-    local function safeRoute(point)
-        return not farm_region.crossesSaved(seen,root.Position,point)
-    end
     local function local_roam()
         local best,best_distance
         for _,radius in ipairs({6,10}) do
@@ -6192,7 +6086,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 local angle=i*math.pi/4
                 local sample=root.Position+Vector3.new(math.cos(angle)*radius,0,math.sin(angle)*radius)
                 local point=farm_floor(cf,size,sample,params,root_height,root.Position.Y-root_height)
-                if point and safeRoute(point) and clear_farm_walk(root,point,params) then
+                if point and clear_farm_walk(root,point,params) then
                     local distance=(point-root.Position).Magnitude
                     if distance>3 and (not best_distance or distance>best_distance) then
                         best,best_distance=point,distance
@@ -6221,6 +6115,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
     end
     local target_point,focus,holdUntil
+    local seen=setmetatable({},{__mode="k"})
     local target_deadline=0
     local next_token_scan=0
     local next_swing=0
@@ -6403,8 +6298,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
         end
         if target_point then
             local delta=root.Position-target_point
-            local radius=focus and (focus.inspireDue and 1.15 or 1.8) or 2.7
-            local close=Vector2.new(delta.X,delta.Z).Magnitude<radius and math.abs(delta.Y)<3.5
+            local close=Vector2.new(delta.X,delta.Z).Magnitude<(focus and 1.8 or 2.7) and math.abs(delta.Y)<3.5
             if close then
                 if focus and focus.hold and not holdUntil then
                     holdUntil=now+focus.hold
@@ -6446,15 +6340,11 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             humanoid:MoveTo(root.Position)
         end
         if now>=next_token_scan and not (holdUntil and focus and focus.key=="farm_dupes") then
-            local pick=farm_region.pick(cf,size,root,params,root_height,ignored,ground_y,focus and focus.obj,seen,humanoid.WalkSpeed)
-            next_token_scan=now+(selected=="Stationary" and 1 or seen.inspires and .2 or .3)
-            if target_point and not safeRoute(target_point) then
-                target_point,focus,holdUntil=nil,nil,nil
-                if not pick then humanoid:MoveTo(root.Position) end
-            end
+            next_token_scan=now+(selected=="Stationary" and 1 or .3)
+            local pick=farm_region.pick(cf,size,root,params,root_height,ignored,ground_y,focus and focus.obj,seen)
             local same=pick and focus and pick.obj==focus.obj
             if same then
-                focus.bonus,focus.inspireDue=pick.bonus,pick.inspireDue
+                focus.bonus=pick.bonus
                 if focus.hold~=pick.hold then
                     focus.hold=pick.hold
                     if holdUntil then holdUntil=math.min(holdUntil,now+(pick.hold or 0)) end
@@ -6469,7 +6359,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
                 focus,target_point,holdUntil=nil,nil,nil
             end
             if pick and (not focus or (same and (pick.point-target_point).Magnitude>2)
-                or (not same and (pick.locked or pick.inspireDue or holdUntil or now-last_move_refresh>=.45))) then
+                or (not same and (pick.locked or holdUntil or now-last_move_refresh>=.45))) then
                 focus,target_point,holdUntil=pick,pick.point,nil
                 token_status=pick.title.." | Weight "..pick.weight
                 session.diagnostics.record("farm","move_target",{kind=pick.key,name=pick.title,target=session.diagnostics.vec(pick.point),priority=pick.weight,cluster_bonus=pick.bonus})
@@ -6497,7 +6387,7 @@ local function gather_field(id,field_name,character,humanoid,root,target,region_
             for _=1,#pattern do
                 local p=pattern[pattern_index]
                 pattern_index=pattern_index%#pattern+1
-                if (blocked_points[p] or 0)<=now and (root.Position-p).Magnitude>=2.8 and safeRoute(p) and clear_farm_walk(root,p,params) then
+                if (blocked_points[p] or 0)<=now and (root.Position-p).Magnitude>=2.8 and clear_farm_walk(root,p,params) then
                     target_point=p
                     session.diagnostics.record("farm","move_target",{kind="pattern",target=session.diagnostics.vec(p)})
                     target_deadline=now+math.clamp((root.Position-p).Magnitude/math.max(humanoid.WalkSpeed,1)+3,4,7)
@@ -8777,8 +8667,6 @@ do
     note("Favor nearby groups of pickups and avoid sharp turns. Switch off for individual targeting.")
     toggle(panel,"Auto buff token priority","buff_priority")
     note("Buff expiry adds up to 300 weight, or 390 during Pop Star recovery. Saved weights stay unchanged.")
-    toggle(panel,"Stagger Inspire pickups","stagger_inspire")
-    note("Take one Inspire now and save extras until near expiry. Avoid Token Links while saving them.")
     toggle(panel,"Auto Pop Star","auto_pop")
     note("Favor blue boost tokens, then bubbles during Pop Star. Restore expiring buffs for 8s afterward.")
     toggle(panel,"Manage Tide Popper","tide_popper",function()
