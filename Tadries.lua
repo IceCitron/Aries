@@ -23,7 +23,7 @@ shared_env.TadriesSession=session
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=480,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tadries-1",exports=0}
+    local D={enabled=true,capacity=480,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tadries-1.1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -330,7 +330,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Tadries 1.0",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Tadries 1.1",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2644,17 +2644,27 @@ local function contains(cf,rect,point)
     local p=cf:PointToObjectSpace(point)
     return math.abs(p.X-rect.x)<=rect.rx and math.abs(p.Z-rect.z)<=rect.rz
 end
-local function cornerLoop(cf,rect,params,height)
+-- Start at bottom left in field coordinates. Keep the middle turn above
+-- the bottom edge so the long return from lane four has its own path.
+local sweep={
+    {-1,1},  {-1,-1},
+    {-1/3,-1},{-1/3,2/3},
+    {1/3,2/3},{1/3,-1},
+    {1,-1},  {1,1},
+}
+local function cornerLoop(cf,rect,params,height,scale)
+    scale=scale or 1
     local points={}
-    local dx,dz=rect.rx-math.min(2.8,rect.rx*.30),rect.rz-math.min(2.8,rect.rz*.30)
-    for _,pair in ipairs({{-1,-1},{0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0}}) do
+    local dx=(rect.rx-math.min(2.8,rect.rx*.30))*scale
+    local dz=(rect.rz-math.min(2.8,rect.rz*.30))*scale
+    for _,pair in ipairs(sweep) do
         local raw=cf:PointToWorldSpace(Vector3.new(rect.x+dx*pair[1],0,rect.z+dz*pair[2]))
         local hit=workspace:Raycast(raw+Vector3.new(0,6,0),Vector3.new(0,-14,0),params)
-        if hit and hit.Normal.Y>=.6 and not decorative_surface(hit.Instance)
-            and math.abs(hit.Position.Y-raw.Y)<=6 then
-            local p=hit.Position+Vector3.new(0,height,0)
-            if contains(cf,rect,p) then table.insert(points,p) end
-        end
+        if not hit or hit.Normal.Y<.6 or decorative_surface(hit.Instance)
+            or math.abs(hit.Position.Y-raw.Y)>6 then return nil end
+        local p=hit.Position+Vector3.new(0,height,0)
+        if not contains(cf,rect,p) then return nil end
+        table.insert(points,p)
     end
     return points
 end
@@ -2708,34 +2718,34 @@ local function patrol(zone,field,h,root,id)
     local params=ground_params(h.Parent,root)
     local ground=workspace:Raycast(root.Position,Vector3.new(0,-10,0),params)
     local height=ground and math.clamp(root.Position.Y-ground.Position.Y,2,4.5) or 3
-    local points=cornerLoop(cf,rect,params,height)
-    if #points<2 then return "Too little walkable ground in this corner" end
-    local index,best=1,math.huge
-    for i,p in ipairs(points) do
-        local d=(p-root.Position).Magnitude
-        if d<best then index,best=i,d end
-    end
-    local misses,steps=0,0
-    local joined=false
     local label=T.cornerNames[settings.corner].." corner of "..field
-    while active() do
-        if not inField() then return "Left field" end
-        local inside=contains(cf,rect,root.Position)
-        navigation_status=(inside and "Walking · " or "Joining · ")..label
-        navigation_detail="Point "..index.."/"..#points.." · "..T.laps.." loops"
-        local reached=stepTo(h,root,points[index],id,params,cf,inside and rect or area)
+    -- Retry a blocked leg, then inset the complete sweep. Skipping a turn
+    -- would cut diagonally through the lanes and count an incomplete lap.
+    for _,scale in ipairs({1,.85,.7}) do
         if not active() then return end
-        if reached then
-            misses=0
-            if joined then steps+=1 else joined=true end
-            if steps==#points then T.laps+=1;steps=0 end
-        else
-            misses+=1
-            if misses>=#points then return "Corner blocked, checking again" end
+        local points=cornerLoop(cf,rect,params,height,scale)
+        if not points then continue end
+        local index,joined,retrying=1,false,false
+        while active() do
+            if not inField() then return "Left field" end
+            local inside=contains(cf,rect,root.Position)
+            navigation_status=(inside and "Walking · " or "Joining · ")..label
+            navigation_detail="Point "..index.."/"..#points.." · "..T.laps.." loops"
+            local reached=stepTo(h,root,points[index],id,params,cf,inside and rect or area)
+            if not active() then return end
+            if reached then
+                if index==1 and joined then T.laps+=1 end
+                joined,retrying=true,false
+                index=index%#points+1
+            elseif retrying then
+                break
+            else
+                retrying=true
+            end
+            task.wait(reached and .035 or .2)
         end
-        index=index%#points+1
-        task.wait(reached and .035 or .2)
     end
+    return "Corner blocked, checking again"
 end
 
 -- A new field, corner, or character invalidates the previous movement worker.
@@ -2858,7 +2868,7 @@ local run=button(home,"Start following",function()
     setFollow(not T.enabled)
 end)
 local _,live=card(home,"",74)
-local _,hint=card(home,"Walk in one corner of your main's field. The loop covers about one eighth of the field. No wand or pickup chasing.",68)
+local _,hint=card(home,"Four passes, then back along the bottom of your corner. Covers about one eighth of the field. No wand or pickup chasing.",68)
 hint.TextSize=11;hint.TextColor3=colors.muted
 local choices=make("Frame",home,{Size=UDim2.new(1,-6,0,94),BackgroundTransparency=1})
 local cornerButtons={}
