@@ -23,7 +23,7 @@ shared_env.TadriesSession=session
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=480,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tadries-1.2",exports=0}
+    local D={enabled=true,capacity=480,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="tadries-1.3",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -150,7 +150,7 @@ local field_names={
     "Rose Field","Pine Tree Forest","Stump Field","Mountain Top Field",
     "Coconut Field","Pepper Patch"
 }
-local settings={leaderId=0,leaderName="",corner=1,drop_routes=true,ledge_jumps=true,auto_follow=false}
+local settings={leaderId=0,leaderName="",corner=1,drop_routes=true,ledge_jumps=true,auto_follow=false,anti_afk=true}
 local T={enabled=false,cornerNames={"NW","NE","SW","SE"},status="Choose your main on the Players tab",laps=0}
 
 local config_store={schema=1,status="Defaults",dirty=false,scheduled=false,closed=false}
@@ -159,7 +159,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Tadries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_follow","drop_routes","ledge_jumps"}
+    local allowed={"auto_follow","drop_routes","ledge_jumps","anti_afk"}
     local function decode(raw)
         if type(raw)~="string" or #raw>65536 then return nil end
         local ok,data=pcall(function() return http:JSONDecode(raw) end)
@@ -330,7 +330,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"Tadries 1.2",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"Tadries 1.3",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -2958,6 +2958,96 @@ local function refreshPlayers()
         or "No other players here yet. Join the same server as your main."
 end
 toggle(config,"Start following saved main on load","auto_follow")
+-- Anti-AFK is tied to the local player, independent of character and worker lifetimes.
+do
+    local state={status="Off",sent=0,failures=0}
+    session.antiAFK=state
+    local listener,note,pendingUp,lastAt,lastIdle
+    local function show(message)
+        state.status=message
+        note.Text=message
+    end
+    local function release()
+        if not pendingUp then return true end
+        if not pcall(pendingUp,false) then return false end
+        pendingUp=nil
+        return true
+    end
+    local function press(method)
+        local input
+        local function send(down)
+            if method=="VirtualInput" then
+                input=input or UIS:CreateVirtualInput()
+                input:SendKey(down,Enum.KeyCode.F15,false)
+            else
+                input=input or game:GetService("VirtualInputManager")
+                input:SendKeyEvent(down,Enum.KeyCode.F15,false,game)
+            end
+        end
+        if not pcall(send,true) then return false end
+        -- Never click, touch the screen, or hold a key across a frame.
+        pendingUp=send
+        return release() or release()
+    end
+    local function onIdle(seconds)
+        local now=os.clock()
+        if not session.active or not gui.Parent or not settings.anti_afk
+            or (lastAt and now-lastAt<25) then return end
+        if not release() then show("F15 release pending");return end
+        if UIS:GetFocusedTextBox() or game:GetService("GuiService").MenuIsOpen or UIS:IsKeyDown(Enum.KeyCode.F15) then
+            show("Waiting for text input, menus or F15 to clear")
+            return
+        end
+        -- A repeated event in the same idle period means that sending the
+        -- previous input did not establish a reset. Try the other input API.
+        local continued=lastAt and now-lastAt<100 and seconds>lastIdle
+        lastAt,lastIdle=now,seconds
+        local method=state.method or "VirtualInput"
+        local other=method=="VirtualInput" and "VirtualInputManager" or "VirtualInput"
+        if continued then method,other=other,method end
+        local ok=press(method)
+        if not ok and not pendingUp then method=other;ok=press(method) end
+        if ok then
+            state.sent+=1
+            state.method=method
+            show((continued and "Still idle · " or "").."F15 sent · "..method.." · "..state.sent.." total")
+        else
+            state.failures+=1
+            show(pendingUp and "F15 release pending" or "Input unavailable · Will retry on the next idle event")
+        end
+        session.diagnostics.record("idle","input",{sent=ok,method=method,seconds=seconds,continued=continued==true})
+    end
+    function session.stopAntiAFK()
+        if listener then listener:Disconnect();listener=nil end
+        release()
+        lastAt,lastIdle=nil,nil
+    end
+    local function configure(enabled)
+        session.stopAntiAFK()
+        if not enabled then show("Off");return end
+        if not player.Idled then show("Idle notifications unavailable");return end
+        local connection
+        connection=player.Idled:Connect(function(seconds)
+            if connection~=listener then return end
+            local ok,err=pcall(onIdle,seconds)
+            if not ok then
+                release()
+                state.failures+=1
+                show("Input unavailable · Will retry on the next idle event")
+                session.diagnostics.record("idle","error",{reason=tostring(err)})
+            end
+        end)
+        listener=connection
+        show("Ready · Sends F15 when Roblox reports inactivity")
+    end
+    toggle(config,"Anti-AFK","anti_afk",configure)
+    local frame
+    frame,note=card(config,"",48)
+    note.TextSize=11
+    note.TextColor3=colors.muted
+    configure(settings.anti_afk)
+end
+-- End Anti-AFK
 toggle(config,"Ledge drops during travel","drop_routes")
 toggle(config,"Ledge jumps during travel","ledge_jumps")
 local _,savedState=card(config,"",52)
@@ -2969,7 +3059,7 @@ local export=make("TextBox",debugPage,{Size=UDim2.new(1,-6,0,116),Text="",Placeh
 rounded(export,8)
 session.diagnostics.snapshot=function()
     return {field=T.field,corner=T.cornerNames[settings.corner],laps=T.laps,following=T.enabled,
-        status=T.status,hive=hive_status,navigation=navigation_status,detail=navigation_detail}
+        status=T.status,hive=hive_status,navigation=navigation_status,detail=navigation_detail,anti_afk=session.antiAFK}
 end
 button(debugPage,"Copy JSON report",function()
     local raw=session.diagnostics.report()
@@ -3035,6 +3125,7 @@ end)
 local function cleanup()
     if not session.active then return end
     session.active=false
+    session.stopAntiAFK()
     setFollow(false)
     config_store.close()
     movement:Disconnect();release:Disconnect()

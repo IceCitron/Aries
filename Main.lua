@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="camera-aim-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="anti-afk-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -164,6 +164,7 @@ settings.smart_movement=true
 settings.auto_nectar=true
 settings.tide_popper=true
 settings.shift_lock_aim=false
+settings.anti_afk=true
 session.patterns={"Adaptive","Balanced","Bubble","Balloon","Buff","Stationary"}
 settings.farm_pattern="Adaptive"
 session.supplies={
@@ -202,7 +203,7 @@ do
     local http=game:GetService("HttpService")
     local filename="Aries_config_"..tostring(player.UserId)..".json"
     local backup=filename..".bak"
-    local allowed={"auto_supplies","tide_popper","shift_lock_aim","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
+    local allowed={"auto_supplies","tide_popper","shift_lock_aim","auto_nectar","auto_boost","use_booster","pop_micro","smart_balloon","defer_pop","smart_movement","anti_lag","anti_afk","show_fps","farm_petals","farm_stickers","buff_priority","auto_pop","farm_bubbles","under_balloons","under_clouds","farm_dupes","ignore_honey","near_position","farm_marks","farm_fuzz","farm_showers","combo_coconuts","drop_routes","ledge_jumps","cannon_routes","convert","tokens","token_priorities","anchor","sprinklers","face_bubbles","face_balloons","quests"}
     local limits={dice_type=4,dice_limit=20,keep_dice=1000}
     for _,item in ipairs(session.supplies.items) do
         table.insert(allowed,"use_"..item[1])
@@ -396,7 +397,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.5",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.6",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -6670,6 +6671,7 @@ local shutdown_started=false
 local function stop_aries()
     if shutdown_started then return end
     shutdown_started=true
+    if session.stopAntiAFK then session.stopAntiAFK() end
     session.diagnostics.record("session","shutdown",{})
     -- Flush before stop_aries resets the live boolean settings.
     config_store.close()
@@ -7511,6 +7513,96 @@ do
 end
 local options=config
 local hives=dashboard
+-- Anti-AFK is tied to the local player, independent of character and worker lifetimes.
+do
+    local state={status="Off",sent=0,failures=0}
+    session.antiAFK=state
+    local listener,note,pendingUp,lastAt,lastIdle
+    local function show(message)
+        state.status=message
+        note.Text=message
+    end
+    local function release()
+        if not pendingUp then return true end
+        if not pcall(pendingUp,false) then return false end
+        pendingUp=nil
+        return true
+    end
+    local function press(method)
+        local input
+        local function send(down)
+            if method=="VirtualInput" then
+                input=input or UIS:CreateVirtualInput()
+                input:SendKey(down,Enum.KeyCode.F15,false)
+            else
+                input=input or game:GetService("VirtualInputManager")
+                input:SendKeyEvent(down,Enum.KeyCode.F15,false,game)
+            end
+        end
+        if not pcall(send,true) then return false end
+        -- Never click, touch the screen, or hold a key across a frame.
+        pendingUp=send
+        return release() or release()
+    end
+    local function onIdle(seconds)
+        local now=os.clock()
+        if not session.active or not gui.Parent or not settings.anti_afk
+            or (lastAt and now-lastAt<25) then return end
+        if not release() then show("F15 release pending");return end
+        if UIS:GetFocusedTextBox() or game:GetService("GuiService").MenuIsOpen or UIS:IsKeyDown(Enum.KeyCode.F15) then
+            show("Waiting for text input, menus or F15 to clear")
+            return
+        end
+        -- A repeated event in the same idle period means that sending the
+        -- previous input did not establish a reset. Try the other input API.
+        local continued=lastAt and now-lastAt<100 and seconds>lastIdle
+        lastAt,lastIdle=now,seconds
+        local method=state.method or "VirtualInput"
+        local other=method=="VirtualInput" and "VirtualInputManager" or "VirtualInput"
+        if continued then method,other=other,method end
+        local ok=press(method)
+        if not ok and not pendingUp then method=other;ok=press(method) end
+        if ok then
+            state.sent+=1
+            state.method=method
+            show((continued and "Still idle · " or "").."F15 sent · "..method.." · "..state.sent.." total")
+        else
+            state.failures+=1
+            show(pendingUp and "F15 release pending" or "Input unavailable · Will retry on the next idle event")
+        end
+        session.diagnostics.record("idle","input",{sent=ok,method=method,seconds=seconds,continued=continued==true})
+    end
+    function session.stopAntiAFK()
+        if listener then listener:Disconnect();listener=nil end
+        release()
+        lastAt,lastIdle=nil,nil
+    end
+    local function configure(enabled)
+        session.stopAntiAFK()
+        if not enabled then show("Off");return end
+        if not player.Idled then show("Idle notifications unavailable");return end
+        local connection
+        connection=player.Idled:Connect(function(seconds)
+            if connection~=listener then return end
+            local ok,err=pcall(onIdle,seconds)
+            if not ok then
+                release()
+                state.failures+=1
+                show("Input unavailable · Will retry on the next idle event")
+                session.diagnostics.record("idle","error",{reason=tostring(err)})
+            end
+        end)
+        listener=connection
+        show("Ready · Sends F15 when Roblox reports inactivity")
+    end
+    toggle(config,"Anti-AFK","anti_afk",configure)
+    local frame
+    frame,note=card(config,"",48)
+    note.TextSize=11
+    note.TextColor3=colors.muted
+    configure(settings.anti_afk)
+end
+-- End Anti-AFK
 for _,name in ipairs({"Combat","Toys","Webhook"}) do
     card(new_page(name),name.." controls are not available yet.")
 end
@@ -7706,6 +7798,7 @@ do
         options.dig_test=settings.dig_test
         return {
             field=settings.field,options=options,menu_visible=main.Visible,
+            anti_afk=session.antiAFK,
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
             tide={phase=facing.tide.phase,power=facing.tide.power,surge_seconds=facing.tide.seconds,
@@ -9275,6 +9368,7 @@ local release=UIS.InputEnded:Connect(function(input)
     if input==dragging then dragging=nil end
 end)
 gui.Destroying:Connect(function()
+    session.stopAntiAFK()
     config_store.close()
     route_cache.clear()
     release_touch()
