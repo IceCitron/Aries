@@ -20,7 +20,7 @@ local session={active=true}
 shared_env.AriesSession=session
 -- Local bounded recorder: no network requests, global logs or account data.
 do
-    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="anti-afk-1",exports=0}
+    local D={enabled=true,capacity=2400,buffer={},head=1,count=0,total=0,dropped=0,started=os.clock(),schema=1,build="accelerators-benchmark-1",exports=0}
     session.diagnostics=D
     local function redact(str,needle)
         if type(needle)~="string" or #needle<2 or not str:find(needle,1,true) then return str end
@@ -397,7 +397,7 @@ local nav=make("ScrollingFrame",sidebar,{
     AutomaticCanvasSize=Enum.AutomaticSize.Y,CanvasSize=UDim2.new()
 })
 make("UIListLayout",nav,{Padding=UDim.new(0,5),SortOrder=Enum.SortOrder.LayoutOrder})
-local version=label(sidebar,"v6.6",UDim2.new(1,-20,0,20))
+local version=label(sidebar,"v6.7",UDim2.new(1,-20,0,20))
 version.Position=UDim2.new(0,10,1,-25)
 version.TextSize=10
 version.TextColor3=colors.muted
@@ -7799,6 +7799,7 @@ do
         return {
             field=settings.field,options=options,menu_visible=main.Visible,
             anti_afk=session.antiAFK,
+            benchmark=session.jellyBenchmark,
             navigation={status=navigation_status,detail=navigation_detail,generation=generation,busy=route_cache.busy,warming=route_cache.warming,
                 plans=route_cache.stats.plans,replans=route_cache.stats.replans,stalls=route_cache.stats.stalls,hits=route_cache.stats.hits,prepared=route_cache.stats.prepared},
             tide={phase=facing.tide.phase,power=facing.tide.power,surge_seconds=facing.tide.seconds,
@@ -7901,6 +7902,751 @@ do
         result.Text=status..". Select the report below or save the JSON file."
     end
     button("Copy JSON report",function() copyReport(D.report()) end)
+    -- One-shot Accelerators benchmark. No remote calls, purchases, hotkeys or farm hooks.
+    do
+        local function installBench()
+            local types={"Rad","Hasty","Cool"}
+            local wanted={rad="Rad",hasty="Hasty",cool="Cool",diamond="Diamond"}
+            local report={status="Not run"}
+            local armed,running,spent
+            local GS=game:GetService("GuiService")
+            local function check(ok,why)
+                if not ok then error(why,0) end
+                return ok
+            end
+            local function norm(v)
+                return normalize_name(tostring(v or ""))
+            end
+            local function bee(v)
+                return wanted[(norm(v):gsub("^gifted",""):gsub("bee$",""))]
+            end
+            local function field(node,key)
+                local value=node:GetAttribute(key)
+                if value~=nil then return value end
+                local obj=node:FindFirstChild(key)
+                if obj and obj:IsA("ValueBase") then return obj.Value end
+            end
+            local function gifted(obj)
+                local mark=field(obj,"Gifted")
+                if mark==nil then mark=field(obj,"IsGifted") end
+                if mark==nil then mark=field(obj,"GiftedCell") end
+                if mark~=nil then return mark==true or mark==1 or norm(mark)=="true" end
+                return obj:FindFirstChild("GiftedCell")~=nil or norm(field(obj,"CellType")):match("^gifted")~=nil
+            end
+            local function identity(obj)
+                return bee(field(obj,"CellType") or field(obj,"BeeType") or field(obj,"Type"))
+            end
+            local function partOf(obj)
+                if obj:IsA("BasePart") then return obj end
+                if obj:IsA("Model") and obj.PrimaryPart then return obj.PrimaryPart end
+                return obj:FindFirstChildWhichIsA("BasePart",true)
+            end
+            local function inventory()
+                local cache=game:GetService("ReplicatedStorage"):FindFirstChild("ClientStatCache")
+                check(cache and cache:IsA("ModuleScript"),"Inventory unavailable")
+                local data=require(cache):Get()
+                check(type(data)=="table" and type(data.Eggs)=="table","No inventory counts")
+                local n=data.Eggs.RoyalJelly or data.Eggs["Royal Jelly"] or data.Eggs.Jelly
+                check(type(n)=="number" and n>=0 and n<math.huge and n%1==0,"Cannot read Royal Jelly count")
+                return n,data
+            end
+            local function unique(t,msg)
+                check(#t==1,msg.." ("..#t.." matches)")
+                return t[1]
+            end
+            local function scan(hive)
+                local cells=check(hive:FindFirstChild("Cells"),"No Cells folder on owned hive")
+                local byType={Rad={},Hasty={},Cool={}}
+                local seen=0
+                for _,obj in ipairs(cells:GetChildren()) do
+                    local name=identity(obj)
+                    if name and byType[name] and gifted(obj) then
+                        table.insert(byType[name],obj)
+                    end
+                    if field(obj,"CellType") or field(obj,"BeeType") then seen=seen+1 end
+                end
+                report.cells_read=seen
+                local plan={}
+                for i,name in ipairs(types) do
+                    local obj=unique(byType[name],"Need exactly one Gifted "..name)
+                    local part=check(partOf(obj),"No cell geometry for "..name)
+                    check(cells:FindFirstChild(obj.Name)==obj,"Ambiguous cell ID")
+                    local slot={id=obj.Name,original=name,pos=part.Position,obj=obj}
+                    plan[i]=slot
+                end
+                -- The three adjacent slots form a V. Check world geometry, not an assumed row numbering.
+                local a,b,c=plan[1].pos,plan[2].pos,plan[3].pos
+                local width=(a-c).Magnitude
+                local left,right=(b-a).Magnitude,(b-c).Magnitude
+                local camera=check(workspace.CurrentCamera,"No game camera")
+                check(width>0 and math.abs(a.Y-c.Y)<width*.1 and b.Y<a.Y-width*.08
+                    and math.abs(left-right)<width*.12 and left>width*.45 and left<width*.9
+                    and (c-a):Dot(camera.CFrame.RightVector)>width*.5,
+                    "Face The Accelerators. Expected Rad left, Hasty below, Cool right")
+                local pitch=math.min(left,right)
+                for _,other in ipairs(cells:GetChildren()) do
+                    local part=partOf(other)
+                    if part then
+                        for _,slot in ipairs(plan) do
+                            check(slot.obj==other or (part.Position-slot.pos).Magnitude>=pitch*.82,
+                                "Cells are not adjacent or overlap")
+                        end
+                    end
+                end
+                return plan
+            end
+            local function guard(ctx)
+                check(running==ctx and not ctx.stop and session.active and gui.Parent,"Cancelled")
+                check(os.clock()<ctx.deadline,"Benchmark timed out")
+                check(not (farm_running or settings.farming or settings.dig_test or route_cache.busy
+                    or session.hive_claim_active or session.farm_after_claim or planter_service.running or touch_hold),
+                    "Stop farming, travel, digging and planter jobs first")
+                check(not GS.MenuIsOpen and not UIS:GetFocusedTextBox(),"Close Roblox menus and text input")
+                check(ctx.hive.Parent and hive_owned_by_player(ctx.hive),"Hive ownership changed")
+                check(player.Character==ctx.character and ctx.root.Parent==ctx.character and ctx.hum.Health>0
+                    and (ctx.root.Position-ctx.origin).Magnitude<1.5,"Character moved or respawned")
+                check(workspace.CurrentCamera==ctx.cam,"Camera changed")
+            end
+            local function state(ctx,slot)
+                local cells=check(ctx.hive:FindFirstChild("Cells"),"Lost hive cells")
+                local obj=check(cells:FindFirstChild(slot.id),"Lost cell "..slot.id)
+                local p=check(partOf(obj),"Lost geometry "..slot.id)
+                check((p.Position-slot.pos).Magnitude<.35,"Cell moved "..slot.id)
+                return identity(obj),gifted(obj),obj,p
+            end
+            local function verify(ctx)
+                guard(ctx)
+                for _,slot in ipairs(ctx.slots) do
+                    local name,isGift=state(ctx,slot)
+                    check(name==slot.expected and isGift,"Unexpected bee in "..slot.id..". Expected Gifted "..slot.expected)
+                end
+            end
+            local function elapsed(t)
+                return math.floor((os.clock()-t)*1000+.5)
+            end
+            local function sleepUntil(ctx,seconds,fn,reason)
+                local untilAt=os.clock()+seconds
+                repeat
+                    guard(ctx)
+                    local result=fn()
+                    if result then return result end
+                    task.wait(.04)
+                until os.clock()>untilAt
+                error(reason,0)
+            end
+            local function textOf(obj)
+                if obj:IsA("TextLabel") or obj:IsA("TextButton") then return norm(obj.ContentText) end
+                return ""
+            end
+            local function shown(obj)
+                while obj and obj~=pg do
+                    if obj==gui or (obj:IsA("GuiObject") and not obj.Visible)
+                        or (obj:IsA("LayerCollector") and not obj.Enabled) then return false end
+                    obj=obj.Parent
+                end
+                return obj==pg
+            end
+            local function screen()
+                return check(pg:FindFirstChild("ScreenGui"),"Bee Swarm ScreenGui missing")
+            end
+            local function same(a,b)
+                return a==b or a:IsDescendantOf(b)
+            end
+            local function blocked(hit)
+                return hit.Active or hit:IsA("GuiButton") or hit:IsA("TextBox") or hit.BackgroundTransparency<1
+            end
+            local function reveal(obj)
+                local parent=obj.Parent
+                while parent and parent~=pg do
+                    if parent:IsA("ScrollingFrame") then
+                        local delta=obj.AbsolutePosition.Y+obj.AbsoluteSize.Y*.5-parent.AbsolutePosition.Y
+                        local height=parent.AbsoluteSize.Y
+                        if delta<8 or delta>height-8 then
+                            parent.CanvasPosition=Vector2.new(parent.CanvasPosition.X,
+                                math.max(0,parent.CanvasPosition.Y+delta-height*.5))
+                            task.wait(.06)
+                        end
+                    end
+                    parent=parent.Parent
+                end
+            end
+            local function point(obj)
+                check(shown(obj) and obj.AbsoluteSize.X>=5 and obj.AbsoluteSize.Y>=5,"Hidden control: "..obj.Name)
+                local inset=GS:GetGuiInset()
+                local pos=obj.AbsolutePosition+obj.AbsoluteSize*.5
+                local x,y=math.floor(pos.X),math.floor(pos.Y)
+                for _,hit in ipairs(pg:GetGuiObjectsAtPosition(x,y)) do
+                    if same(hit,obj) and (hit==obj or not hit:IsA("GuiButton")) then
+                        return x+inset.X,y+inset.Y
+                    end
+                    if blocked(hit) then break end
+                end
+                error("Covered control: "..obj.Name,0)
+            end
+            local function dropPoint(ctx,slot)
+                local _,_,obj,part=state(ctx,slot)
+                local pt,visible=ctx.cam:WorldToViewportPoint(part.Position)
+                local x,y=math.floor(pt.X),math.floor(pt.Y)
+                check(visible and pt.Z>0,"Face your hive. Cell off screen: "..slot.id)
+                local ray=ctx.cam:ViewportPointToRay(x,y)
+                local hit=workspace:Raycast(ray.Origin,ray.Direction*55)
+                check(hit and same(hit.Instance,obj),"No clear view of "..slot.id..". Move closer or change camera angle")
+                local inset=GS:GetGuiInset()
+                for _,v in ipairs(pg:GetGuiObjectsAtPosition(x-inset.X,y-inset.Y)) do
+                    check(not blocked(v),"UI covers "..slot.id.." ("..v.Name..")")
+                end
+                return x,y
+            end
+            local function send(ctx,phase,x,y)
+                local vim=game:GetService("VirtualInputManager")
+                if UIS.TouchEnabled then
+                    vim:SendTouchEvent(6,phase.Value,x,y)
+                elseif phase==Enum.UserInputState.Change then
+                    vim:SendMouseMoveEvent(x,y,game)
+                else
+                    vim:SendMouseButtonEvent(x,y,0,phase==Enum.UserInputState.Begin,game,0)
+                end
+            end
+            local function tap(ctx,button)
+                reveal(button)
+                guard(ctx)
+                check(button:IsA("GuiButton") and button.Active and button.Interactable,"Disabled control: "..button.Name)
+                local x,y=point(button)
+                send(ctx,Enum.UserInputState.Begin,x,y)
+                task.wait(.055)
+                send(ctx,Enum.UserInputState.End,x,y)
+                task.wait(.09)
+                guard(ctx)
+            end
+            -- Only use specific controls in Bee Swarm's own screen. Never tap a guessed position.
+            local function find(root,predicate,description)
+                local found={}
+                for _,v in ipairs(root:GetDescendants()) do
+                    if v:IsA("GuiObject") and predicate(v) and shown(v) then table.insert(found,v) end
+                end
+                if #found>1 then error("Ambiguous "..description,0) end
+                return found[1]
+            end
+            local function control(v)
+                return v and (v:IsA("GuiButton") and v or v:FindFirstAncestorWhichIsA("GuiButton"))
+            end
+            local function tab(ctx,system)
+                local name=system and "System" or "Inventory"
+                local names=system and {system=true,settings=true,options=true,config=true}
+                    or {inventory=true,eggs=true,items=true}
+                local btn=find(screen(),function(v)
+                    if not v:IsA("GuiButton") then return false end
+                    local key=norm(v.Name):gsub("button$",""):gsub("tab$",""):gsub("menu$","")
+                    if not names[key] then return false end
+                    local group=norm(v.Parent.Name)
+                    return group:find("menu",1,true) or group:find("tab",1,true) or group:find("bar",1,true)
+                        or group=="buttons" or group=="screengui"
+                end,name.." menu")
+                tap(ctx,check(btn,"Cannot identify the "..name.." menu button"))
+            end
+            local function jelly()
+                return find(screen(),function(v)
+                    if not (v:IsA("GuiButton") or v:IsA("ImageLabel") or v:IsA("Frame")) then return false end
+                    local key=norm(v:GetAttribute("ItemName") or v:GetAttribute("ItemType") or v.Name)
+                    if key~="royaljelly" and key~="jelly" then return false end
+                    local parent=v.Parent
+                    while parent and parent~=pg do
+                        local group=norm(parent.Name)
+                        if group:find("shop",1,true) or group:find("quickbar",1,true) or group:find("hotbar",1,true) then return false end
+                        if group:find("inventory",1,true) or group:find("eggs",1,true) or group=="items" then return true end
+                        parent=parent.Parent
+                    end
+                    return false
+                end,"Royal Jelly inventory entry")
+            end
+            local function openJelly(ctx)
+                local item=jelly()
+                if not item then
+                    tab(ctx,false)
+                    item=sleepUntil(ctx,2,jelly,"Royal Jelly item missing in inventory")
+                end
+                reveal(item)
+                point(item)
+                return item
+            end
+            local function row(key)
+                return find(screen(),function(v)
+                    local caption=textOf(v)
+                    return caption==key or caption:sub(1,#key)==key and #caption<=#key+24
+                end,key.." label")
+            end
+            local function settingsOpen(ctx)
+                local function get() return row("untilbeetype") end
+                if not get() then tab(ctx,true) end
+                local v=sleepUntil(ctx,2,get,"Auto-Jelly settings not visible. Open System at Until Bee Type")
+                reveal(v)
+                return v
+            end
+            local function flag(v)
+                if not v then return nil end
+                for _,k in ipairs({"Checked","IsSelected","Toggled","Value","IsOn"}) do
+                    local value=field(v,k)
+                    if type(value)=="boolean" then return value end
+                end
+                for _,c in ipairs(v:GetChildren()) do
+                    local key=norm(c.Name)
+                    if c:IsA("GuiObject") and (key=="checkmark" or key=="tick" or key=="selectedmark") then return c.Visible end
+                end
+                if v:IsA("GuiButton") then
+                    local value=textOf(v)
+                    if value=="on" or value=="true" or value=="enabled" then return true end
+                    if value=="off" or value=="false" or value=="disabled" then return false end
+                    if v.BackgroundTransparency<.3 then
+                        local color=v.BackgroundColor3
+                        if color.G-color.R>.28 and color.G-color.B>.15 then return true end
+                        if color.R-color.G>.28 and color.R-color.B>.15 then return false end
+                    end
+                end
+            end
+            local function setting(key)
+                local label=row(key)
+                if not label then return nil end
+                local labelText=textOf(label)
+                if labelText==key.."on" or labelText==key.."enabled" then return true end
+                if labelText==key.."off" or labelText==key.."disabled" then return false end
+                local switch=control(label)
+                if not switch then
+                    switch=find(label.Parent,function(o) return o:IsA("GuiButton") end,key.." toggle")
+                end
+                return flag(switch)
+            end
+            local function jellyOptions()
+                local _,data=inventory()
+                local opts=data.AutoJellySettings or data.AutoJelly
+                if type(opts)~="table" and type(data.Settings)=="table" then
+                    opts=data.Settings.AutoJellySettings or data.Settings.AutoJelly
+                end
+                if type(opts)~="table" then return {} end
+                return opts
+            end
+            local function exactType(value)
+                if type(value)~="table" then return bee(value) end
+                local name,count=nil,0
+                for k,v in pairs(value) do
+                    if v then
+                        count=count+1
+                        name=bee(type(k)=="number" and v or k)
+                    end
+                end
+                if count==1 then return name end
+            end
+            local function target(opts,label)
+                local value=opts.BeeTypes or opts.BeeType or opts.TargetBeeTypes or opts.TargetBeeType
+                if value==nil and type(opts.UntilBeeType)~="boolean" then value=opts.UntilBeeType end
+                if value~=nil then return exactType(value) end
+                if not label then return nil end
+                local selected=label:GetAttribute("BeeType") or textOf(label):gsub("^untilbeetype","")
+                if selected~="" then return bee(selected) end
+                local button=find(label.Parent,function(v)
+                    return v:IsA("GuiButton") and bee(textOf(v))~=nil
+                end,"selected bee type")
+                return button and bee(textOf(button))
+            end
+            local function validateSelection(ctx)
+                local options=jellyOptions()
+                if options.BeeType or options.BeeTypes or options.TargetBeeTypes or options.TargetBeeType
+                    or type(options.UntilBeeType)=="string" or type(options.UntilBeeType)=="table" then
+                    check(target(options,nil)==ctx.target,"Auto-Jelly type changed since selection")
+                end
+                check(options.RequireGifted~=false and options.Gifted~=false and options.UntilBeeType~=false
+                    and options.RequireMutation~=true and options.Mutation~=true and options.UntilMythic~=true
+                    and options.UntilLegendary~=true and options.StopOnHigherRarity~=true and options.StopOnHigher~=true,
+                    "Auto-Jelly requirements changed")
+            end
+            local function filters(opts)
+                local function read(key,short)
+                    local value=opts[key]
+                    if value==nil then value=opts[short] end
+                    if type(value)=="boolean" then return value end
+                    return setting(norm(key))
+                end
+                local giftedOnly=read("RequireGifted","Gifted")
+                local mutation=read("RequireMutation","Mutation")
+                local legend=read("UntilLegendary","Legendary")
+                local mythic=read("UntilMythic","Mythic")
+                local higher=read("StopOnHigherRarity","StopOnHigher")
+                if higher==nil then higher=setting("stopifhigher") end
+                if higher==nil then higher=setting("stophigher") end
+                report.filters={gifted=giftedOnly,mutation=mutation,legendary=legend,mythic=mythic,higher=higher}
+                check(giftedOnly==true and mutation==false and legend==false and mythic==false,
+                    "Cannot verify Auto-Jelly. Enable Require Gifted only, disable rarity and mutation filters")
+                check(higher==false,"Cannot verify Stop on higher rarity is off")
+                check(opts.UntilBeeType~=false,"Until Bee Type is off")
+            end
+            local function pickerButton(label,current)
+                local v=find(label.Parent,function(o)
+                    if not o:IsA("GuiButton") then return false end
+                    local n=norm(o.Name)
+                    return bee(textOf(o))==current or n=="beetypebutton" or n=="choosebeetype" or n=="selectbeetype"
+                end,"type selector")
+                return check(v or control(label),"Cannot locate Until Bee Type selector")
+            end
+            local function option(name)
+                return find(screen(),function(v)
+                    if not v:IsA("GuiButton") then return false end
+                    if bee(v:GetAttribute("BeeType") or v.Name)~=name and bee(textOf(v))~=name then return false end
+                    local p=v.Parent
+                    while p and p~=pg do
+                        local key=norm(p.Name)
+                        if key:find("beetype",1,true) or key:find("beeselect",1,true)
+                            or key:find("beepicker",1,true) or key:find("autojelly",1,true) then return true end
+                        p=p.Parent
+                    end
+                    return false
+                end,name.." picker option")
+            end
+            local function choose(ctx,name)
+                local label=settingsOpen(ctx)
+                local opts=jellyOptions()
+                local current=target(opts,label)
+                check(current and current==ctx.target,"Expected only "..ctx.target.." selected under Until Bee Type")
+                filters(opts)
+                if current==name then return end
+                tap(ctx,pickerButton(label,current))
+                local destination=sleepUntil(ctx,1.8,function() return option(name) end,"No "..name.." option found")
+                local previous=option(current)
+                local multi=previous and flag(previous)==true and flag(destination)==false
+                tap(ctx,destination)
+                if multi and previous and shown(previous) and flag(previous)==true and flag(destination)==true then
+                    tap(ctx,previous)
+                end
+                if shown(destination) and option(name) then
+                    local group=destination.Parent
+                    while group and group~=screen() do
+                        local done=find(group,function(o)
+                            local t=textOf(o)
+                            return o:IsA("GuiButton") and (t=="done" or t=="apply" or t=="close")
+                        end,"picker close")
+                        if done then tap(ctx,done);break end
+                        group=group.Parent
+                    end
+                end
+                local ready=sleepUntil(ctx,2,function()
+                    local v=row("untilbeetype")
+                    if v and target(jellyOptions(),v)==name then return v end
+                end,"Could not verify single target "..name)
+                check(shown(ready),"Target panel disappeared")
+                filters(jellyOptions())
+                ctx.target=name
+            end
+            local function drag(ctx,slot,item)
+                verify(ctx)
+                check(ctx.live and spent and ctx.target==slot.next,"Not confirmed for this target")
+                validateSelection(ctx)
+                check(jelly()==item,"Jelly control changed")
+                local x,y=point(item)
+                local tx,ty=dropPoint(ctx,slot)
+                local before=inventory()
+                check(before==ctx.balance and before>0,"Royal Jelly balance changed or empty")
+                local ok,err=pcall(function()
+                    send(ctx,Enum.UserInputState.Begin,x,y)
+                    task.wait(.08)
+                    guard(ctx)
+                    send(ctx,Enum.UserInputState.Change,(x+tx)/2,(y+ty)/2)
+                    task.wait()
+                    send(ctx,Enum.UserInputState.Change,tx,ty)
+                    task.wait(.05)
+                    verify(ctx)
+                    validateSelection(ctx)
+                    local x2,y2=dropPoint(ctx,slot)
+                    check(x2==tx and y2==ty,"Camera moved during drag")
+                end)
+                if not ok then
+                    pcall(send,ctx,Enum.UserInputState.Change,x,y)
+                    pcall(send,ctx,Enum.UserInputState.End,x,y)
+                    error(err,0)
+                end
+                send(ctx,Enum.UserInputState.End,tx,ty)
+                -- A stop event queued with the drop must win over a same-frame prompt.
+                task.wait()
+                guard(ctx)
+            end
+            -- Accept only a new question about this jelly operation. An unrecognized dialog stops the run.
+            local function yes()
+                return find(screen(),function(v)
+                    return v:IsA("GuiButton") and textOf(v)=="yes"
+                end,"confirmation")
+            end
+            local function confirmRoll(ctx,slot,btn,questions)
+                local node=btn.Parent
+                local source=norm(slot.expected).."bee"
+                local destination=norm(slot.next).."bee"
+                for _=1,4 do
+                    if not node or node==screen() then break end
+                    local q=""
+                    for _,v in ipairs(node:GetDescendants()) do
+                        if v:IsA("TextLabel") and shown(v) then q=q..textOf(v) end
+                    end
+                    local function has(key) return q:find(key,1,true)~=nil end
+                    if #q>0 then
+                        local specific=has(source) and (has("royaljelly") or has("transform") or has("autojelly"))
+                        local combo=slot.expected~="Diamond" and has("theaccelerators") and (has("break") or has("remove") or has("deactivate"))
+                        local autowarn=has("autojelly") and has(destination) and has("gifted")
+                        check(#q<520 and not (has("starjelly") or has("robux") or has("purchase")
+                            or has("startreat") or has("mutation") or has("beequip") or has("buy") or has("mythic"))
+                            and (specific or combo or autowarn),"Unrecognized prompt at "..slot.id..". No confirmation sent")
+                        check(not questions[q] and #questions<3,"Repeated jelly prompt")
+                        questions[q]=true
+                        table.insert(questions,true)
+                        task.wait()
+                        verify(ctx)
+                        validateSelection(ctx)
+                        check(yes()==btn and inventory()==ctx.balance,"Dialog or balance changed")
+                        tap(ctx,btn)
+                        return
+                    end
+                    node=node.Parent
+                end
+                error("Unverified confirmation on "..slot.id,0)
+            end
+            local function waitResult(ctx,slot,index,step)
+                local questions={}
+                local lastBtn,lastAt
+                local balance=sleepUntil(ctx,10,function()
+                    local name,gift=state(ctx,slot)
+                    local n=inventory()
+                    check(n<=ctx.balance,"Inventory changed unexpectedly")
+                    if name==slot.next and gift and n<ctx.balance then return n end
+                    if name==slot.expected and gift and n==ctx.balance then
+                        local btn=yes()
+                        if btn and (btn~=lastBtn or os.clock()-lastAt>.55) then
+                            confirmRoll(ctx,slot,btn,questions)
+                            lastBtn,lastAt=btn,os.clock()
+                        elseif not btn then lastBtn=nil end
+                    end
+                    return nil
+                end,"Could not verify Gifted "..slot.next.." in "..slot.id..". Check hive before continuing")
+                step.jelly=ctx.balance-balance
+                step.confirmations=#questions
+                ctx.balance=balance
+                slot.expected=slot.next
+                verify(ctx)
+                report.slots[index].current=slot.expected
+            end
+            local function roundTrip(ctx)
+                local started=os.clock()
+                local phaseStart=started
+                for phase=1,2 do
+                    for i,slot in ipairs(ctx.slots) do
+                        local targetName=phase==1 and "Diamond" or slot.original
+                        local step={cell=slot.id,from=slot.expected,to=targetName,phase=phase,verified=false}
+                        table.insert(report.steps,step)
+                        local at=os.clock()
+                        report.status=(ctx.live and "Rolling " or "Checking ")..slot.id.." > "..targetName
+                        ctx.hint.Text=report.status.."   |   STOP"
+                        verify(ctx)
+                        slot.next=targetName
+                        if ctx.target~=targetName then choose(ctx,targetName) end
+                        local item=openJelly(ctx)
+                        step.setup_ms=elapsed(at)
+                        check(not yes(),"Dismiss the existing confirmation first")
+                        if ctx.live then
+                            drag(ctx,slot,item)
+                            waitResult(ctx,slot,i,step)
+                            step.verified=true
+                        else
+                            dropPoint(ctx,slot)
+                            check(inventory()==ctx.balance,"Inventory changed during check")
+                        end
+                        step.elapsed_ms=elapsed(at)
+                        D.record("benchmark","slot",step)
+                    end
+                    verify(ctx)
+                    if phase==1 then report.out_ms=elapsed(phaseStart) else report.back_ms=elapsed(phaseStart) end
+                    phaseStart=os.clock()
+                end
+                report.round_trip_ms=elapsed(started)
+                report.verified=ctx.live
+                report.jelly_used=report.start_jelly-ctx.balance
+                report.status="Resetting selector"
+                choose(ctx,"Diamond")
+                verify(ctx)
+                check(inventory()==ctx.balance,"Jelly balance changed during reset")
+                report.selector_reset=true
+                report.total_ms=elapsed(started)
+            end
+            local function inspectFailure()
+                -- Report only relevant control names and option keys, never game chat or the player data table.
+                local hints,seen={},{}
+                local function add(name)
+                    if #hints<36 and not seen[name] then
+                        seen[name]=true
+                        table.insert(hints,name:sub(1,68))
+                    end
+                end
+                report.controls=hints
+                for _,v in ipairs(screen():GetDescendants()) do
+                    if v:IsA("GuiObject") then
+                        local n=norm(v.Name)
+                        if v:IsA("GuiButton") and (norm(v.Parent.Name):find("menu",1,true) or norm(v.Parent.Name):find("bar",1,true)) then
+                            add(v.Parent.Name.."/"..v.Name.." "..v.ClassName)
+                        end
+                        if n:find("jelly",1,true) or n:find("beetype",1,true) or n:find("inventory",1,true)
+                            or n:find("system",1,true) or n:find("eggs",1,true) or n:find("requiregift",1,true) then
+                            add(v.Parent.Name.."/"..v.Name.." "..v.ClassName)
+                        end
+                    end
+                end
+                for k in pairs(jellyOptions()) do
+                    if type(k)=="string" then add("Option: "..k) end
+                end
+            end
+            local function setup(ctx,approval)
+                ctx.hive=check(get_owned_hive(),"Claim a hive first")
+                ctx.character=check(player.Character,"No character")
+                ctx.hum=check(ctx.character:FindFirstChildOfClass("Humanoid"),"No humanoid")
+                ctx.root=check(ctx.character:FindFirstChild("HumanoidRootPart"),"No character root")
+                ctx.origin=ctx.root.Position
+                ctx.cam=check(workspace.CurrentCamera,"No game camera")
+                ctx.target="Diamond"
+                guard(ctx)
+                ctx.balance=inventory()
+                report.start_jelly=ctx.balance
+                check(ctx.balance>=6,"Not enough Royal Jelly for six changes")
+                ctx.slots=scan(ctx.hive)
+                if approval then
+                    check(approval.hive==ctx.hive and approval.balance==ctx.balance and approval.character==ctx.character
+                        and os.clock()<approval.expires,"Review expired or inventory changed. Check again")
+                end
+                for i,slot in ipairs(ctx.slots) do
+                    slot.expected=slot.original
+                    report.slots[i]={cell=slot.id,original=slot.original,current=slot.original}
+                    if approval then
+                        local old=approval.slots[i]
+                        check(old.obj==slot.obj and old.id==slot.id and (old.pos-slot.pos).Magnitude<.35,"Slot changed since review")
+                    end
+                    for _,key in ipairs({"Beequip","BeequipID","Mutation","MutationType"}) do
+                        local v=field(slot.obj,key)
+                        check(not v or v==0 or v=="" or norm(v)=="none","Protected "..key.." on "..slot.id)
+                    end
+                end
+                check(not yes(),"Dismiss existing confirmation first")
+                choose(ctx,"Diamond")
+                verify(ctx)
+                if ctx.live then
+                    check(not spent,"One run per load")
+                    spent=true
+                end
+                roundTrip(ctx)
+            end
+            local function summary()
+                local slots={}
+                for _,s in ipairs(report.slots) do
+                    table.insert(slots,s.cell.." "..s.original..(s.current~=s.original and " > "..s.current or ""))
+                end
+                local details=table.concat(slots,"   ")
+                if report.round_trip_ms then
+                    details=details..string.format("\nOut %.2fs   Back %.2fs   Both %.2fs",report.out_ms/1000,
+                        report.back_ms/1000,report.round_trip_ms/1000)
+                    if report.total_ms then details=details..string.format("   With reset %.2fs",report.total_ms/1000) end
+                end
+                if report.jelly_used then details=details.."\nRoyal Jelly used: "..report.jelly_used end
+                return report.status.."\n"..details
+            end
+            local _,help=card(page,"Accelerators speed test   |   Stand still facing your hive. Set Until Bee Type to Diamond only, Require Gifted on, all other filters and Stop Higher off. The check changes selectors, never bees.",100)
+            help.TextSize=11
+            local _,statusLabel=card(page,"Check the slots first. Live test replaces all three bees twice without converting. Costs vary. Auto-Jelly can spend your entire stock. Old mutations may be lost.",114)
+            statusLabel.TextSize=11
+            local review,confirm,abort
+            local function disarm()
+                armed=nil
+                confirm.Visible=false
+            end
+            local function run(approval)
+                if running or spent or not session.active or not main.Visible or not page.Visible then return end
+                if approval and (approval~=armed or os.clock()>=approval.expires) then disarm();return end
+                disarm()
+                local ctx={live=approval~=nil,deadline=os.clock()+100}
+                running=ctx
+                report={mode=ctx.live and "live" or "no_spend",status="Starting",steps={},slots={},verified=false}
+                session.jellyBenchmark=report
+                review.Visible=false
+                abort.Visible=true
+                local hint=make("TextButton",gui,{Text="Checking hive   |   STOP",TextWrapped=true,TextSize=11,
+                    Font=Enum.Font.GothamBold,BackgroundColor3=colors.accent,TextColor3=colors.background,
+                    Size=UDim2.fromOffset(200,36),Position=UDim2.new(.5,-100,1,-42),ZIndex=50})
+                rounded(hint,9)
+                ctx.hint=hint
+                hint.Activated:Connect(function() ctx.stop=true end)
+                main.Visible=false
+                session.gameUI(1)
+                local ok,err=pcall(function()
+                    task.wait(.12)
+                    setup(ctx,approval)
+                end)
+                if not ok then
+                    if spent and session.active and gui.Parent then task.wait(.25) end
+                    report.status=(report.verified and "Bees restored, cleanup failed: " or "Stopped: ")..tostring(err):sub(1,148)
+                    pcall(inspectFailure)
+                    if ctx.slots and ctx.live then
+                        for i,record in ipairs(report.slots) do
+                            local readable,current,isGift=pcall(state,ctx,ctx.slots[i])
+                            record.current=(readable and current and (isGift and "" or "non-gifted ")..current) or "unknown"
+                        end
+                        local read,n=pcall(inventory)
+                        if read then report.jelly_used=report.start_jelly-n end
+                    end
+                elseif ctx.live then
+                    report.status="Verified 3 Gifted Diamonds and all 3 original Gifted types restored"
+                else
+                    report.status="Check only, no rolls. Menu timings exclude rolling and confirmations"
+                end
+                running=nil
+                hint:Destroy()
+                session.gameUI(-1)
+                D.record("benchmark","finish",report)
+                if not session.active or not gui.Parent then return end
+                main.Visible=true
+                select_page("Debug")
+                abort.Visible=false
+                review.Visible=not spent
+                statusLabel.Text=summary()
+                if ok and not ctx.live then
+                    ctx.expires=os.clock()+60
+                    armed=ctx
+                    help.Text="LIVE once, Gifted Rad / Hasty / Cool > 3 Gifted Diamonds > original types. Balance "..ctx.balance..
+                        " RJ. Average ~210k, NO CAP. May lose mutations or run out before restoration. Check slots below."
+                    confirm.Visible=true
+                    task.delay(60,function()
+                        if armed==ctx and session.active and gui.Parent then
+                            disarm()
+                            help.Text="Review expired. Run the no-spend check again."
+                        end
+                    end)
+                elseif ctx.live and spent then
+                    help.Text=report.selector_reset and "One run complete. Auto-Jelly is set to Diamond. Copy benchmark for detailed timings."
+                        or "Stopped. Do not repeat. Check these slots and the Auto-Jelly selector before using any more jelly."
+                else
+                    help.Text="No new rolls. Verify your hive and Auto-Jelly settings. Copy benchmark for control diagnostics."
+                end
+            end
+            review=button("Check Accelerators switch (no jelly)",function() run(nil) end)
+            confirm=button("CONFIRM LIVE TEST   |   Spend Royal Jelly once",function()
+                if armed then run(armed) end
+            end)
+            confirm.Visible=false
+            confirm.BackgroundColor3=Color3.fromRGB(160,47,37)
+            confirm.TextColor3=Color3.new(1,1,1)
+            abort=button("Stop benchmark",function() if running then running.stop=true end end)
+            abort.Visible=false
+            button("Copy benchmark",function()
+                copyReport(game:GetService("HttpService"):JSONEncode({build=D.build,benchmark=report}))
+            end)
+            local function changed()
+                if running and (main.Visible or not page.Visible) then running.stop=true end
+                if armed and (not main.Visible or not page.Visible) then disarm() end
+            end
+            main:GetPropertyChangedSignal("Visible"):Connect(changed)
+            page:GetPropertyChangedSignal("Visible"):Connect(changed)
+        end
+        installBench()
+    end
+    -- End Accelerators benchmark
     button("Copy coconut report",function()
         local events=D.events()
         local recent={}
